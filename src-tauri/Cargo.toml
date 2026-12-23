@@ -1,0 +1,33 @@
+[package]
+name = "tephra"
+version = "1.0.0"
+edition = "2021"
+license = "MIT"
+rust-version = "1.93"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+base64 = "0.23.1"
+flate2 = "1.1.11"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+sha2 = "0.11.3"
+sysinfo = { version = "0.37", default-features = false, features = ["system"] }
+tar = "0.4.47"
+tauri = { version = "2", features = [] }
+tauri-plugin-dialog = "2"
+transcribe-cpp = { version = "0.6.0", default-features = false }
+ureq = { version = "3", default-features = false, features = ["native-tls"] }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true
+
+[target."cfg(windows)".dependencies]
+tauri-winrt-notification = "0.8.1"
+webview2-com = "0.39"
+windows-core = "0.62"
+windows-registry = "0.101.0"

@@ -1,0 +1,6 @@
+[resolver]
+incompatible-rust-versions = "fallback"
+
+[env]
+# The voice library would otherwise be built for this very processor and fail on others.
+TRANSCRIBE_CMAKE_ARGS = "-DGGML_NATIVE=OFF"

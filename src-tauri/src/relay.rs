@@ -1,0 +1,326 @@
+//! Stands between Codex and Basalt and keeps cut-off text out of the history Codex sends back.
+//!
+//! In a long session a model may write a thought or remark of one word, or stop in mid-sentence. Codex resends all of
+//! it, the model copies its own habit, and soon it writes nothing else. What happens to an item depends only on the item
+//! and the one after it, so the start of the prompt stays the same from request to request and Basalt's cache still holds.
+use base64::{engine::general_purpose::STANDARD, Engine};
+use serde_json::Value;
+use std::collections::BTreeMap;
+use std::io::{self, BufRead, BufReader, Read, Write};
+use std::net::{Shutdown, TcpListener, TcpStream};
+use std::sync::{Mutex, OnceLock};
+use std::thread;
+
+/// Thoughts and remarks shorter than this are stubs, unless they are a whole sentence.
+const STUB: usize = 40;
+
+/// The address to give Codex: the relay's, or Basalt's own where the relay cannot stand in between (https).
+pub fn address() -> String {
+    static PORT: OnceLock<Option<u16>> = OnceLock::new();
+    let base = crate::basalt::base();
+    if !base.starts_with("http://") {
+        return base;
+    }
+    let port = PORT.get_or_init(|| {
+        let listener = TcpListener::bind("127.0.0.1:0").ok()?;
+        let port = listener.local_addr().ok()?.port();
+        thread::spawn(move || {
+            for client in listener.incoming().flatten() {
+                thread::spawn(move || serve(client));
+            }
+        });
+        Some(port)
+    });
+    port.map_or(base, |p| format!("http://127.0.0.1:{p}"))
+}
+
+fn serve(mut client: TcpStream) {
+    if let Err(e) = pass(&client) {
+        let body = format!("{{\"error\":{{\"message\":{}}}}}", Value::from(format!("Basalt is not answering: {e}")));
+        let _ = write!(client, "HTTP/1.1 502 Bad Gateway\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+    }
+}
+
+fn pass(client: &TcpStream) -> io::Result<()> {
+    let mut from = BufReader::new(client.try_clone()?);
+    let (mut head, mut length, mut chunked, mut packed) = (String::new(), 0usize, false, false);
+    from.read_line(&mut head)?;
+    if head.is_empty() {
+        return Ok(());
+    }
+    let ours = head.starts_with("POST ") && head.split(' ').nth(1).is_some_and(|p| p.trim_end_matches('/').ends_with("/responses"));
+    loop {
+        let mut line = String::new();
+        if from.read_line(&mut line)? == 0 || line == "\r\n" {
+            break;
+        }
+        let (name, value) = line.split_once(':').unwrap_or((&line, ""));
+        match name.to_ascii_lowercase().as_str() {
+            "content-length" => length = value.trim().parse().map_err(io::Error::other)?,
+            "transfer-encoding" => chunked = true,
+            "connection" | "expect" => {}
+            other => {
+                packed |= other == "content-encoding";
+                head += &line;
+            }
+        }
+    }
+    let mut body = vec![];
+    if chunked {
+        loop {
+            let mut size = String::new();
+            from.read_line(&mut size)?;
+            let size = usize::from_str_radix(size.trim().split(';').next().unwrap_or(""), 16).map_err(io::Error::other)?;
+            let start = body.len();
+            body.resize(start + size, 0);
+            from.read_exact(&mut body[start..])?;
+            from.read_line(&mut String::new())?;
+            if size == 0 {
+                break;
+            }
+        }
+    } else {
+        body.resize(length, 0);
+        from.read_exact(&mut body)?;
+    }
+    let mut request = if ours && !packed { serde_json::from_slice::<Value>(&body).ok() } else { None };
+    // Codex gives only its compaction requests no tools.
+    let compacting = request.as_ref().is_some_and(|r| r["tools"].as_array().is_none_or(|t| t.is_empty()));
+    if let Some(r) = request.as_mut() {
+        if tidy(r) | same_start(r, compacting) {
+            body = serde_json::to_vec(r)?;
+        }
+    }
+    let mut basalt = send(&head, &body)?;
+    let _ = client.set_nodelay(true);
+    // A compaction too big for the context must be cut to fit, or Codex drops a single old item and asks again,
+    // hundreds of times.
+    if let Some(request) = request.as_mut().filter(|_| compacting) {
+        for _ in 0..4 {
+            let mut start = [0; 12];
+            basalt.read_exact(&mut start)?;
+            if &start[9..] != b"400" {
+                (&*client).write_all(&start)?;
+                break;
+            }
+            let mut refusal = start.to_vec();
+            basalt.read_to_end(&mut refusal)?;
+            if !too_big(&String::from_utf8_lossy(&refusal)).is_some_and(|(have, room)| shorten(request, have, room)) {
+                return (&*client).write_all(&refusal);
+            }
+            basalt = send(&head, &serde_json::to_vec(request)?)?;
+        }
+    }
+    // When Codex hangs up, as it does on Stop, Basalt must see that at once and stop working.
+    let gone = basalt.try_clone()?;
+    thread::spawn(move || {
+        let _ = io::copy(&mut from, &mut io::sink());
+        let _ = gone.shutdown(Shutdown::Both);
+    });
+    let mut to = client;
+    let _ = io::copy(&mut basalt, &mut to);
+    let _ = client.shutdown(Shutdown::Both);
+    Ok(())
+}
+
+/// Tools stand at the start of a prompt, so a compaction without them would make Basalt read the whole session again.
+/// It gets the tools its session last used. True if the request was changed.
+fn same_start(request: &mut Value, compacting: bool) -> bool {
+    static SEEN: Mutex<BTreeMap<String, Value>> = Mutex::new(BTreeMap::new());
+    let Some(session) = request["prompt_cache_key"].as_str().map(String::from) else { return false };
+    let mut seen = SEEN.lock().unwrap();
+    if !compacting {
+        seen.insert(session, request["tools"].clone());
+        return false;
+    }
+    let Some(tools) = seen.get(&session) else { return false };
+    request["tools"] = tools.clone();
+    if let Some(Value::String(text)) = request["input"].as_array_mut().and_then(|i| i.last_mut()).and_then(|i| i["content"].as_array_mut()).and_then(|c| c.last_mut()).and_then(|p| p.get_mut("text")) {
+        text.push_str("\n\nAnswer with the summary as plain text. Do not call any tool.");
+    }
+    true
+}
+
+/// Whether text ends the way a finished sentence, list or quote does.
+fn finished(text: &str) -> bool {
+    text.trim_end().ends_with(['.', '!', '?', ':', ')', '`', '"', '\'', '*', ']', '|', '}'])
+}
+
+fn send(head: &str, body: &[u8]) -> io::Result<TcpStream> {
+    let base = crate::basalt::base();
+    let host = base.trim_start_matches("http://").split('/').next().unwrap_or_default().to_string();
+    let mut basalt = TcpStream::connect(if host.contains(':') { host } else { format!("{host}:80") })?;
+    let _ = basalt.set_nodelay(true);
+    write!(basalt, "{head}Content-Length: {}\r\nConnection: close\r\n\r\n", body.len())?;
+    basalt.write_all(body)?;
+    Ok(basalt)
+}
+
+/// The prompt's tokens and the context's, from Basalt's refusal of a prompt that does not fit.
+fn too_big(refusal: &str) -> Option<(usize, usize)> {
+    let number = |after: &str| -> Option<usize> {
+        let rest = &refusal[refusal.find(after)? + after.len()..];
+        rest[..rest.find(|c: char| !c.is_ascii_digit())?].parse().ok()
+    };
+    refusal.contains("context_length_exceeded").then_some(())?;
+    Some((number("prompt (")?, number("in the context (")?))
+}
+
+/// Tokens a picture is taken to use, in characters of text.
+const PICTURE: usize = 4000;
+
+fn size(v: &Value) -> usize {
+    match v {
+        Value::String(s) => s.len(),
+        Value::Array(a) => a.iter().map(size).sum(),
+        Value::Object(o) if o.get("type").is_some_and(|t| t == "input_image") => PICTURE,
+        Value::Object(o) => o.get("text").map_or(0, size),
+        _ => 0,
+    }
+}
+
+fn clip(v: &mut Value, most: usize) {
+    match v {
+        Value::String(s) if s.len() > most + 40 => {
+            *s = s.chars().take(most).collect();
+            s.push_str("\n[shortened to fit]");
+        }
+        Value::Array(a) => {
+            for x in a.iter_mut() {
+                if x["type"] == "input_image" {
+                    *x = serde_json::json!({"type": "input_text", "text": "[picture]"});
+                }
+                clip(x, most);
+            }
+        }
+        Value::Object(o) => {
+            if let Some(t) = o.get_mut("text") {
+                clip(t, most)
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Cuts a compaction request until it fits, starting with what matters least: the oldest command results, then the
+/// oldest commands, then more of both and the remarks. What the user wrote stays whole. False if nothing more can go.
+fn shorten(request: &mut Value, have: usize, room: usize) -> bool {
+    let Some(items) = request["input"].as_array_mut() else { return false };
+    let cost = |i: &Value| ["content", "input", "arguments", "output"].iter().map(|k| size(&i[*k])).sum::<usize>();
+    let total: usize = items.iter().map(cost).sum();
+    // A sixth of the context is left for the summary.
+    let mut over = total.saturating_sub((total as f64 * room as f64 * 0.83 / have.max(1) as f64) as usize);
+    let (wanted, last) = (over, items.len().saturating_sub(1));
+    for (keys, most) in [(&["output"][..], 300), (&["input", "arguments"][..], 300), (&["output", "input", "arguments", "content"][..], 80)] {
+        for item in &mut items[..last] {
+            if over == 0 {
+                return true;
+            }
+            if item["role"] == "user" || item["role"] == "developer" {
+                continue;
+            }
+            let before = cost(item);
+            for k in keys {
+                if let Some(v) = item.get_mut(*k) {
+                    clip(v, most);
+                }
+            }
+            over = over.saturating_sub(before.saturating_sub(cost(item)));
+        }
+    }
+    over < wanted
+}
+
+fn thought(item: &Value) -> Option<String> {
+    if let Some(parts) = item["content"].as_array().filter(|p| !p.is_empty()) {
+        return Some(parts.iter().filter_map(|p| p["text"].as_str()).collect());
+    }
+    // Basalt's own form: base64 of {"text": ...}. Anything else is left alone.
+    let raw = STANDARD.decode(item["encrypted_content"].as_str()?.strip_prefix("basalt.r1:")?).ok()?;
+    serde_json::from_slice::<Value>(&raw).ok()?["text"].as_str().map(str::to_string)
+}
+
+fn tidy(request: &mut Value) -> bool {
+    let Some(items) = request["input"].as_array_mut() else { return false };
+    let short = |s: &str| s.trim().chars().count() < STUB && !s.trim_end().ends_with(['.', '!', '?']);
+    let keep: Vec<bool> = (0..items.len())
+        .map(|i| {
+            let item = &items[i];
+            match item["type"].as_str() {
+                Some("reasoning") => !thought(item).is_some_and(|t| short(&t) || !finished(&t)),
+                // Only a remark on the way to a command: a short final answer stays.
+                Some("message") if item["role"] == "assistant" => {
+                    let text: String = item["content"].as_array().into_iter().flatten().filter_map(|p| p["text"].as_str()).collect();
+                    let working = items.get(i + 1).and_then(|n| n["type"].as_str()).is_some_and(|t| t.ends_with("_call"));
+                    !(working && short(&text))
+                }
+                _ => true,
+            }
+        })
+        .collect();
+    let mut kept = keep.iter();
+    items.retain(|_| *kept.next().unwrap());
+    let mut changed = keep.contains(&false);
+    // A longer remark still says something, so it stays and only its loose end is closed.
+    for item in items.iter_mut().filter(|i| i["type"] == "message" && i["role"] == "assistant") {
+        let Some(Value::String(text)) = item["content"].as_array_mut().and_then(|c| c.last_mut()).and_then(|p| p.get_mut("text")) else { continue };
+        if !text.trim().is_empty() && !finished(text) {
+            text.truncate(text.trim_end_matches(|c: char| c.is_whitespace() || "—–-,;(+=".contains(c)).len());
+            text.push('.');
+            changed = true;
+        }
+    }
+    changed
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn compaction_starts_like_its_session() {
+        let ask = json!({"type": "message", "role": "user", "content": [{"type": "input_text", "text": "Sum up."}]});
+        let mut work = json!({"prompt_cache_key": "a", "tools": [{"name": "exec"}], "input": [ask]});
+        assert!(!same_start(&mut work, false));
+        let mut other = json!({"prompt_cache_key": "b", "tools": [], "input": [ask]});
+        assert!(!same_start(&mut other, true));
+        let mut sum = json!({"prompt_cache_key": "a", "tools": [], "input": [ask]});
+        assert!(same_start(&mut sum, true));
+        assert_eq!(sum["tools"], work["tools"]);
+        assert!(sum["input"][0]["content"][0]["text"].as_str().unwrap().starts_with("Sum up.\n"));
+    }
+
+    #[test]
+    fn oversized_compaction_is_cut_oldest_results_first() {
+        let refusal = r#"{"error": {"message": "request exceeds the context window: prompt (200 tokens) leaves no room to answer in the context (100); requests are never truncated", "code": "context_length_exceeded"}}"#;
+        assert_eq!(too_big(refusal), Some((200, 100)));
+        assert_eq!(too_big("{\"error\": {\"message\": \"bad\"}}"), None);
+        let ask = json!({"type": "message", "role": "user", "content": [{"type": "input_text", "text": "a".repeat(5000)}]});
+        let result = |n: usize| json!({"type": "custom_tool_call_output", "call_id": "c", "output": [{"type": "input_text", "text": "é".repeat(n)}]});
+        let mut r = json!({"input": [ask, result(5000), result(5000), result(5000), ask]});
+        assert!(shorten(&mut r, 200, 150));
+        assert_eq!(r["input"][0], ask);
+        assert!(size(&r["input"][1]["output"]) < 700);
+        assert_eq!(r["input"][3], result(5000));
+        assert!(!shorten(&mut json!({"input": [ask, ask]}), 200, 100));
+    }
+
+    #[test]
+    fn cut_off_text_goes() {
+        let think = |t: &str| json!({"type": "reasoning", "summary": [], "encrypted_content": format!("basalt.r1:{}", STANDARD.encode(json!({"text": t}).to_string()))});
+        let say = |t: &str| json!({"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": t}]});
+        let ask = json!({"type": "message", "role": "user", "content": [{"type": "input_text", "text": "Go"}]});
+        let call = json!({"type": "custom_tool_call", "call_id": "c", "name": "exec", "input": "x"});
+        let long = "The rear axle is used as the centre, so boxes overlap by half a length.";
+        let foreign = json!({"type": "reasoning", "summary": [], "encrypted_content": "gAAAA"});
+        let mut r = json!({"input": [ask, think("Vehicle"), say("Vehicle"), call, think(long), say(long), call, foreign, say("Done.")]});
+        assert!(tidy(&mut r));
+        assert_eq!(r["input"], json!([ask, call, think(long), say(long), call, foreign, say("Done.")]));
+        assert!(!tidy(&mut r));
+        let mut r = json!({"input": [think("The turn lanes 897 and 898 start at z=733.9 (junction 8 +"), say("Both turn lanes start at the same point (−402.95, 574) —"), call]});
+        assert!(tidy(&mut r));
+        assert_eq!(r["input"], json!([say("Both turn lanes start at the same point (−402.95, 574)."), call]));
+        assert!(!tidy(&mut r));
+    }
+}

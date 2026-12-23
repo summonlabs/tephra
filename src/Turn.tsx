@@ -1,0 +1,277 @@
+// One request: what was asked, a single line for the work, the answer, what changed and the checker's verdict.
+import { createEffect, createMemo, createSignal, For, Match, onCleanup, Show, Switch } from "solid-js";
+import { Diff, fileName, openChanges, tally } from "./Changes";
+import { describe, plainCommand } from "./command";
+import { Markdown } from "./Markdown";
+import { Button } from "@opencode/ui/button";
+import { TextShimmer } from "@opencode/ui/text-shimmer";
+import { Fold } from "./parts";
+import { settings } from "./settings";
+import { current, isFix, type Item } from "./store";
+
+const LOOKS = /^(Get-Content|gc|cat|type|head|tail|Get-ChildItem|gci|ls|dir|rg|grep|findstr|Select-String|git (status|diff|log|show))\b/i;
+const HARMLESS = /^(Write-Host|Write-Output|echo|Select-Object|Format-Table|Format-List|Out-String|Measure-Object|Sort-Object|Where-Object|ForEach-Object \{ \$_\.\w+ \}|Get-Location|pwd|cd|wc|sort)\b/i;
+type Look = { reads: string[]; other: boolean };
+
+/** Which files a command only looked at, or that it did something else. */
+function look(i: Item): Look {
+  const actions: any[] = i.commandActions ?? [];
+  if (actions.length && actions.every((a) => a.type !== "unknown")) return { reads: actions.map((a) => a.path ?? a.name ?? a.query ?? "files"), other: false };
+  const command = plainCommand(i.command);
+  const parts = command.split(/\s*(?:;|&&|\|\|?|\n)\s*/).filter(Boolean);
+  const looks = parts.filter((x) => LOOKS.test(x));
+  if (looks.length && !command.replace(/\d>&1/g, "").includes(">") && parts.every((x) => LOOKS.test(x) || HARMLESS.test(x)))
+    return { reads: looks.map((x) => x.match(/[\w./\\-]*\w\.\w+/)?.[0] ?? "files"), other: false };
+  return { reads: [], other: true };
+}
+
+function doing(i: Item | undefined): string {
+  switch (i?.type) {
+    case "commandExecution": {
+      const l = look(i);
+      if (l.other) return describe(plainCommand(i.command));
+      const named = [...new Set(l.reads.filter((r) => r !== "files"))];
+      return !named.length ? "Looking through the files" : named.length > 1 ? `Reading ${named.length} files` : `Reading ${fileName(named[0])}`;
+    }
+    case "fileChange": return i.changes.length === 1 ? `Editing ${fileName(i.changes[0].path)}` : `Editing ${i.changes.length} files`;
+    case "agentMessage": return "Writing";
+    case "check": return "Checking the work";
+    case "webSearch": return "Searching the web";
+    case "contextCompaction": return "Making room for more";
+    case "mcpToolCall": case "dynamicToolCall": return `Using ${i.tool}`;
+    default: return "Thinking";
+  }
+}
+
+const many = (n: number, one: string) => `${n} ${one}${n === 1 ? "" : "s"}`;
+const clock = (s: number) => (s < 60 ? `${Math.round(s)}s` : `${Math.floor(s / 60)}m ${Math.round(s % 60)}s`);
+
+function Command(p: { item: Item; open?: boolean }) {
+  return (
+    <Fold class="row" start={p.open} head={
+      <>
+        <span class={`dot ${p.item.status}`} />
+        <code title={p.item.command}>{plainCommand(p.item.command)}</code>
+        <Show when={p.item.exitCode}><span class="minus">exit {p.item.exitCode}</span></Show>
+      </>
+    }>
+      <pre class="output">{p.item.aggregatedOutput || "No output"}</pre>
+    </Fold>
+  );
+}
+
+function Step(p: { item: Item; open?: boolean }) {
+  return (
+    <Switch>
+      <Match when={isFix(p.item)}><div class="note">Sent back by the checker</div></Match>
+      <Match when={p.item.type === "userMessage"}><div class="note">You added: {p.item.content.map((c: any) => c.text ?? "").join(" ")}</div></Match>
+      <Match when={p.item.type === "agentMessage" || p.item.type === "plan"}><Markdown text={p.item.text} /></Match>
+      <Match when={p.item.type === "reasoning" && p.item.text && !p.item.text.trim().includes("\n") && p.item.text.trim().length <= 200}><div class="note">{p.item.text.trim()}</div></Match>
+      <Match when={p.item.type === "reasoning" && p.item.text}>
+        <Fold class="thought" start={p.open} head={<span class="what">{p.item.text.trim().split("\n")[0].slice(0, 200)}</span>}><div class="text">{p.item.text.trim()}</div></Fold>
+      </Match>
+      <Match when={p.item.type === "commandExecution"}><Command item={p.item} open={p.open} /></Match>
+      <Match when={p.item.type === "fileChange"}><For each={p.item.changes}>{(c) => <Diff change={c} open={p.open} />}</For></Match>
+      <Match when={["mcpToolCall", "dynamicToolCall", "webSearch", "contextCompaction"].includes(p.item.type)}><div class="note">{doing(p.item)}</div></Match>
+    </Switch>
+  );
+}
+
+/** Thoughts that follow each other, as one row: a heading while closed, the words and the time while open. */
+function Thought(p: { items: Item[]; open?: boolean }) {
+  const [open, setOpen] = createSignal(!!p.open);
+  const said = () => p.items.filter((i) => i.text?.trim());
+  const heading = () => said().at(-1)?.text.trim().split("\n")[0].replace(/^#+\s*|\*\*|`/g, "").slice(0, 200);
+  const secs = () => p.items.reduce((n, i) => n + (i.startedAtMs && i.completedAtMs ? (i.completedAtMs - i.startedAtMs) / 1000 : 0), 0);
+  return (
+    <Fold class="thought" open={open()} onOpen={setOpen} head={
+      <>
+        <span class="name">Thought</span>
+        <Show when={!open()}><span class="what faint">{heading()}</span></Show>
+        <Show when={secs() >= (open() ? 1 : 10)}><span class="faint">{clock(secs())}</span></Show>
+      </>
+    }>
+      <div class="text"><For each={said()}>{(i) => <Markdown text={i.text.trim()} />}</For></div>
+    </Fold>
+  );
+}
+
+/** Steps in order, with neighbouring thoughts joined. Rows are keyed by their first step, so an open one stays open. */
+function Steps(p: { items: Item[] }) {
+  const rows = createMemo(() => {
+    const out = new Map<string, Item[]>();
+    let run: Item[] | null = null;
+    for (const i of p.items) {
+      if (i.type === "reasoning" && run) run.push(i);
+      else out.set(i.id, i.type === "reasoning" ? (run = [i]) : ((run = null), [i]));
+    }
+    return out;
+  });
+  return (
+    <For each={[...rows().keys()]}>{(id) => (
+      <Show when={rows().get(id)?.[0].type === "reasoning"} fallback={<Step item={rows().get(id)![0]} />}><Thought items={rows().get(id) ?? []} /></Show>
+    )}</For>
+  );
+}
+
+/** What a stretch of work came to, such as "read 3 files, ran 2 commands". */
+function gist(items: Item[]): string {
+  const looks = items.filter((i) => i.type === "commandExecution").map(look);
+  const reads = new Set(looks.flatMap((l) => l.reads).filter((r) => r !== "files")).size, ran = looks.filter((l) => l.other).length;
+  return [reads && `read ${many(reads, "file")}`, ran && `ran ${many(ran, "command")}`].filter(Boolean).join(", ");
+}
+
+/** Which steps a chat view shows on their own, in a group, or not at all. */
+function place(i: Item, view: string): "alone" | "group" | "" {
+  if (i.type === "userMessage" || view === "everything") return "alone";
+  if (view === "messages") return "";
+  if (view === "quiet") return i.type === "fileChange" ? "group" : "";
+  if (i.type === "agentMessage" || i.type === "plan") return "alone";
+  if (view === "detailed" && (i.type === "fileChange" || (i.type === "commandExecution" && look(i).other))) return "alone";
+  return "group";
+}
+
+function Group(p: { items: Item[] }) {
+  const words = () => {
+    const edits = new Set(p.items.filter((i) => i.type === "fileChange").flatMap((i) => i.changes.map((c: any) => c.path))).size;
+    const s = [edits && `edited ${many(edits, "file")}`, gist(p.items)].filter(Boolean).join(", ") || (p.items.some((i) => i.type === "commandExecution") ? "looked around" : "thought");
+    return s[0].toUpperCase() + s.slice(1);
+  };
+  return (
+    <Show when={p.items.some((i) => i.type !== "reasoning")} fallback={<Thought items={p.items} />}>
+      <Fold class="thought group" head={<span class="what">{words()}</span>}><div class="steps"><Steps items={p.items} /></div></Fold>
+    </Show>
+  );
+}
+
+function Timeline(p: { items: Item[] }) {
+  // Rows are keyed by their first step, so an open row stays open while more work arrives.
+  const rows = createMemo(() => {
+    const out = new Map<string, { how: string; items: Item[] }>();
+    let group: Item[] | null = null;
+    for (const i of p.items) {
+      const how = place(i, settings.view);
+      if (how === "group") { if (group) group.push(i); else out.set(i.id, { how, items: (group = [i]) }); }
+      if (how === "alone") { group = null; out.set(i.id, { how, items: [i] }); }
+    }
+    return out;
+  });
+  return (
+    <For each={[...rows().keys()]}>{(id) => (
+      <Show when={rows().get(id)?.how === "alone"} fallback={<Group items={rows().get(id)?.items ?? []} />}><Step item={rows().get(id)!.items[0]} open /></Show>
+    )}</For>
+  );
+}
+
+const VERDICTS: Record<string, string> = {
+  completed: "Checked", incomplete: "Not finished", stopped: "Check stopped", failed: "Not checked",
+};
+
+function Badge(p: { checks: Item[] }) {
+  const last = () => p.checks.at(-1)!;
+  return (
+    <Fold class={`badge ${last().status}`} head={<><span class={`dot ${last().status}`} />{VERDICTS[last().status]}{p.checks.length > 1 ? ` after ${p.checks.length} rounds` : ""}</>}>
+      <For each={p.checks}>{(c) => (
+        <div class="verdict">
+          <Show when={c.checked} fallback="The checker gave no verdict.">{c.checked}</Show>
+          <Show when={c.missing?.length}><ul><For each={c.missing}>{(m: string) => <li>{m}</li>}</For></ul></Show>
+        </div>
+      )}</For>
+    </Fold>
+  );
+}
+
+const LONG = 600;
+/** A long request shows its first lines, so the work under it stays in view. */
+function Asked(p: { text: string }) {
+  const [all, setAll] = createSignal(false);
+  const long = () => p.text.length > LONG || p.text.split("\n").length > 8;
+  return (
+    <>
+      <div classList={{ clipped: long() && !all() }}>{p.text}</div>
+      <Show when={long()}><Button class="more" size="small" variant="ghost-muted" flush="start" aria-expanded={all()} onClick={() => setAll(!all())}>{all() ? "Show less" : "Show all"}</Button></Show>
+    </>
+  );
+}
+
+export function Turn(p: { id: string; last: boolean }) {
+  const [open, setOpen] = createSignal(false);
+  const [now, setNow] = createSignal(Date.now());
+  const items = createMemo(() => {
+    const all = current()?.items ?? [];
+    const from = all.findIndex((i) => i.id === p.id);
+    if (from < 0) return [];
+    const to = all.findIndex((i, n) => n > from && i.type === "userMessage" && !isFix(i));
+    return all.slice(from, to < 0 ? undefined : to);
+  });
+  const prompt = () => (items()[0]?.type === "userMessage" ? items()[0] : undefined);
+  const rest = createMemo(() => items().slice(prompt() ? 1 : 0));
+  const live = () => p.last && !!(current()?.turn || current()?.checking);
+  const checks = createMemo(() => rest().filter((i) => i.type === "check" && i.status !== "inProgress"));
+  const answer = createMemo(() => {
+    const steps = rest().filter((i) => i.type !== "check");
+    const found = steps.findLast((i) => i.type === "agentMessage");
+    // While working, a message followed by more work was only a remark along the way.
+    return !live() || steps.at(-1) === found ? found : undefined;
+  });
+  const work = createMemo(() => rest().filter((i) => i !== answer() && i.type !== "check" && !(i.type === "reasoning" && !i.text)));
+  const changes = createMemo(() => rest().filter((i) => i.type === "fileChange" && i.status !== "declined").flatMap((i) => i.changes));
+  const files = createMemo(() => new Set(changes().map((c: any) => c.path)).size);
+  const began = createMemo(() => rest().find((i) => i.startedAtMs)?.startedAtMs ?? 0);
+  const took = () => {
+    if (live()) return began() ? (now() - began()) / 1000 : 0;
+    const end = Math.max(0, ...rest().map((i) => i.completedAtMs ?? 0));
+    return began() && end ? (end - began()) / 1000 : 0;
+  };
+  const summary = () => [took() >= 1 ? `Worked for ${clock(took())}` : "Worked", gist(work())].filter(Boolean).join(", ");
+  const folded = () => settings.view === "folded";
+  // Steps opened to watch the work fold away once it is finished; opening them afterwards keeps them open.
+  createEffect((was) => {
+    if (was && !live()) setOpen(false);
+    return live();
+  }, false);
+  createEffect(() => {
+    if (!live()) return;
+    const timer = setInterval(() => setNow(Date.now()), 1000);
+    onCleanup(() => clearInterval(timer));
+  });
+  const Now = () => (
+    <>
+      <TextShimmer class="what" text={live() ? doing(rest().at(-1)) : summary()} active={live()} />
+      <Show when={live() && took() >= 1}><span class="dim">{clock(took())}</span></Show>
+    </>
+  );
+  return (
+    <section class="turn">
+      <Show when={prompt()}>
+        <div class="user">
+          <For each={prompt()!.content.filter((c: any) => c.type === "image" && c.url?.startsWith("data:"))}>{(c: any) => <img src={c.url} alt="Attached image" />}</For>
+          <Asked text={prompt()!.content.map((c: any) => c.text ?? "").filter(Boolean).join("\n")} />
+        </div>
+      </Show>
+      <Show when={!folded()}><Timeline items={work()} /></Show>
+      <Show when={folded() && (live() || work().length)}>
+        <Fold class={live() ? "status live" : "status"} open={open()} onOpen={setOpen} head={<Now />}>
+          <div class="steps"><For each={work()}>{(i) => <Step item={i} />}</For></div>
+        </Fold>
+      </Show>
+      <Show when={live() && current()!.plan.length}>
+        <ul class="plan"><For each={current()!.plan}>{(s) => <li class={s.status}>{s.step}</li>}</For></ul>
+      </Show>
+      <Show when={answer()}><Markdown text={answer()!.text} /></Show>
+      <Show when={!folded() && (live() || (work().length && settings.view !== "messages"))}>
+        <div class="status flat" classList={{ live: live() }}><Now /></div>
+      </Show>
+      <Show when={files() || (checks().length && !live())}>
+        <div class="outcome">
+          <Show when={files()}>
+            <Button class="changed" onClick={() => openChanges(p.id, changes())}>
+              {many(files(), "file")} changed <span class="plus">+{tally(changes(), "add")}</span> <span class="minus">−{tally(changes(), "del")}</span>
+            </Button>
+          </Show>
+          <Show when={checks().length && !live()}><Badge checks={checks()} /></Show>
+        </div>
+      </Show>
+    </section>
+  );
+}

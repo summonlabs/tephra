@@ -1,0 +1,583 @@
+import { invoke } from "@tauri-apps/api/core";
+import { batch } from "solid-js";
+import { createStore, produce } from "solid-js/store";
+import { CHECKER, checkPrompt, fixPrompt, readVerdict, VERDICT, type Verdict } from "./checker";
+import { plainCommand } from "./command";
+import * as engine from "./engine";
+import { save as pickPlace } from "@tauri-apps/plugin-dialog";
+import { notify } from "./notify";
+import { compactLimit, settings } from "./settings";
+
+export type Mode = "ask" | "auto" | "full";
+export type Item = { id: string; type: string; [key: string]: any };
+export type Approval = { id: number | string; kind: "command" | "file"; threadId: string; itemId: string; reason?: string; command?: string };
+/** A message waiting for the current work to finish. */
+export type Queued = { id: number; text: string; images: string[] };
+export type Session = {
+  id: string; title: string; cwd: string; updated: number; loaded: boolean;
+  turn: string | null; items: Item[]; plan: { step: string; status: string }[];
+  tokens: number; window: number; error: string; checking: boolean; queue: Queued[]; checkTokens: number;
+};
+
+export const [state, set] = createStore({
+  phase: "waiting" as "waiting" | "ready" | "stopped",
+  message: "",
+  models: [] as any[],
+  model: "",
+  effort: localStorage.effort ?? "",
+  mode: (localStorage.mode ?? "ask") as Mode,
+  /** Folder for the next session, if the user wants one. */
+  folder: "",
+  chats: "",
+  /** Goes up each time a new session is asked for, so the message box takes the cursor. */
+  fresh: 0,
+  sessions: {} as Record<string, Session>,
+  active: null as string | null,
+  approvals: [] as Approval[],
+  /** Speed of the prompt just read, shown until Basalt lists that request as finished. */
+  prefilled: Number(localStorage.prefilled) || 0,
+  /** The prompt Basalt is reading at this moment, or null. */
+  reading: null as { done: number | null; total: number; speed: number } | null,
+  /** A setting Codex reads only at its start has changed. */
+  restart: false,
+  speed: { tokS: 0, cache: 0, ...JSON.parse(localStorage.speed ?? "{}"), state: "" } as { tokS: number; cache: number; state: string },
+  basalt: { requests: [] as Request[], gpu: null as any, totals: null as any },
+});
+
+export const current = () => (state.active ? state.sessions[state.active] : undefined);
+export const currentModel = () => state.models.find((m) => m.id === state.model);
+
+export const keyOf = (path: string) => path.replace(/^\\\\\?\\/, "").replace(/[\\/]+$/, "").toLowerCase();
+/** True for sessions that were started without a folder. */
+export const isChat = (path: string) => !!state.chats && keyOf(path).startsWith(`${keyOf(state.chats)}\\`);
+
+export function newSession(folder = "") {
+  set({ active: null, folder, fresh: state.fresh + 1 });
+}
+
+export function choose(key: "effort" | "mode", value: string) {
+  localStorage[key] = value;
+  set(key, value as any);
+}
+
+const blank = (id: string, cwd: string): Session => ({
+  id, cwd, title: "New session", updated: Date.now() / 1000, loaded: false,
+  turn: null, items: [], plan: [], tokens: 0, window: 0, error: "", checking: false, queue: [], checkTokens: 0,
+});
+
+// Streamed text is collected and applied once per frame, so a fast model never floods the window.
+const pending = new Map<string, { thread: string; item: string; field: string; text: string }>();
+let frame = 0;
+
+function flush() {
+  cancelAnimationFrame(frame);
+  frame = 0;
+  if (!pending.size) return;
+  const parts = [...pending.values()];
+  pending.clear();
+  batch(() => {
+    for (const p of parts)
+      set("sessions", p.thread, "items", (i) => i.id === p.item, p.field, (old: string) => (old ?? "") + p.text);
+  });
+}
+
+function append(p: any, field: string) {
+  if (!state.sessions[p.threadId]) return;
+  const key = `${p.itemId}/${field}`;
+  const have = pending.get(key);
+  if (have) have.text += p.delta;
+  else pending.set(key, { thread: p.threadId, item: p.itemId, field, text: p.delta });
+  // Hidden windows get no frames, so fall back to a timer there.
+  frame ||= document.hidden ? (setTimeout(flush, 200), 1) : requestAnimationFrame(flush);
+}
+
+/** Reasoning arrives as text pieces; keep it as one string like every other streamed field. */
+function normal(item: Item): Item {
+  if (item.type === "reasoning") return { ...item, text: [...(item.summary ?? []), ...(item.content ?? [])].join("\n") };
+  return { ...item };
+}
+
+function putItem(thread: string, raw: Item) {
+  flush();
+  const item = normal(raw);
+  set("sessions", thread, "items", produce((items: Item[]) => {
+    let i = items.findIndex((x) => x.id === item.id);
+    // The engine's copy of a prompt replaces the one shown the moment Send was pressed.
+    if (i < 0 && item.type === "userMessage") i = items.findIndex((x) => x.local);
+    if (i < 0) items.push(item);
+    else {
+      if (item.type === "reasoning" && !item.text) item.text = items[i].text;
+      Object.assign(items[i], item, { local: false });
+    }
+  }));
+}
+
+function onEvent(method: string, p: any, id?: number | string) {
+  if (id !== undefined) return onRequest(method, p, id);
+  if (method === "tephra/engineStopped") {
+    set({ phase: "stopped", message: "Codex stopped. Reconnecting…", approvals: [] });
+    for (const s of Object.values(state.sessions)) set("sessions", s.id, { turn: null, loaded: false });
+    for (const c of checks.values()) c.done("");
+    return void setTimeout(connect, 1500);
+  }
+  if (method === "serverRequest/resolved") return set("approvals", (a) => a.filter((x) => x.id !== p.requestId));
+  const t = p?.threadId;
+  const c = checks.get(t);
+  if (c) {
+    if (method === "turn/started") c.turn = p.turn.id;
+    if (method === "item/completed" && p.item.type === "agentMessage") c.text = p.item.text;
+    if (method === "thread/tokenUsage/updated") {
+      const owner = [...running].find(([, thread]) => thread === t)?.[0];
+      if (owner && state.sessions[owner]) set("sessions", owner, "checkTokens", (n) => n + p.tokenUsage.last.totalTokens);
+    }
+    if (method === "turn/completed") c.done(p.turn.status === "completed" ? c.text : "");
+    return;
+  }
+  if (!t || !state.sessions[t]) return;
+  switch (method) {
+    case "turn/started":
+      return set("sessions", t, { turn: p.turn.id, error: "", plan: [] });
+    case "turn/completed":
+      flush();
+      set("sessions", t, { turn: null, updated: Date.now() / 1000, error: p.turn.error ? sentence(p.turn.error) : "" });
+      if (compacting.delete(t)) return drain(t);
+      if (p.turn.status === "completed") check(t).then((settled) => {
+        if (!settled || !state.sessions[t]) return;
+        if (!state.sessions[t].queue.length) finished(t);
+        drain(t);
+      });
+      else if (p.turn.status === "failed") notify(t, `Stopped: ${state.sessions[t].title}`, p.turn.error ? sentence(p.turn.error) : "Something went wrong.");
+      return;
+    case "turn/diff/updated":
+      return void diffs.set(t, p.diff);
+    case "item/started":
+    case "item/completed":
+      return putItem(t, p.item);
+    case "item/agentMessage/delta":
+    case "item/plan/delta":
+    case "item/reasoning/textDelta":
+    case "item/reasoning/summaryTextDelta":
+      return append(p, "text");
+    case "item/commandExecution/outputDelta":
+      return append(p, "aggregatedOutput");
+    case "item/fileChange/patchUpdated":
+      return set("sessions", t, "items", (i) => i.id === p.itemId, "changes", p.changes);
+    case "turn/plan/updated":
+      return set("sessions", t, "plan", p.plan);
+    case "thread/tokenUsage/updated":
+      return set("sessions", t, { tokens: p.tokenUsage.last.totalTokens, window: p.tokenUsage.modelContextWindow ?? 0 });
+    case "thread/name/updated":
+      return p.threadName && set("sessions", t, "title", p.threadName);
+    case "error":
+      return set("sessions", t, "error", p.willRetry ? `${sentence(p.error)} Retrying…` : sentence(p.error));
+  }
+}
+
+function finished(id: string) {
+  const { items, title } = state.sessions[id];
+  const lastCheck = items.findLast((i) => i.type === "check");
+  const unfinished = lastCheck?.status === "incomplete" && items.at(-1) === lastCheck;
+  notify(id, `${unfinished ? "Not finished" : "Finished"}: ${title}`, items.findLast((i) => i.type === "agentMessage")?.text ?? "");
+}
+
+function onRequest(method: string, p: any, id: number | string) {
+  const add = (kind: Approval["kind"]) => {
+    set("approvals", (a) => [...a, { id, kind, threadId: p.threadId, itemId: p.itemId, reason: p.reason, command: p.command }]);
+    const title = state.sessions[p.threadId]?.title;
+    if (title) notify(p.threadId, `Needs you: ${title}`, kind === "command" ? `Run this command? ${plainCommand(p.command ?? "")}` : "Apply this change?");
+  };
+  if (method === "item/commandExecution/requestApproval") return add("command");
+  if (method === "item/fileChange/requestApproval") return add("file");
+  engine.refuse(id, `Tephra does not support ${method}`);
+}
+
+export function decide(a: Approval, decision: "accept" | "acceptForSession" | "decline") {
+  set("approvals", (all) => all.filter((x) => x.id !== a.id));
+  engine.reply(a.id, { decision });
+}
+
+export const loadedModel = (list: any) => (list.data ?? []).find((m: any) => m.status?.value === "loaded");
+
+/** Any error as a proper sentence. */
+export function sentence(e: any) {
+  let s = String(e?.message ?? e).trim();
+  // Basalt's refusals arrive as JSON; only their message is for people.
+  const inside = s.match(/\{.*"message"[\s\S]*\}/)?.[0];
+  if (inside) try { const o = JSON.parse(inside); s = String(o.error?.message ?? o.message ?? s).trim(); } catch {}
+  return s.charAt(0).toUpperCase() + s.slice(1) + (/[.!?…]$/.test(s) ? "" : ".");
+}
+
+export const idle = () => Object.values(state.sessions).every((s) => !s.turn && !s.checking);
+
+let connecting = false;
+export async function connect() {
+  if (connecting) return;
+  connecting = true;
+  try {
+    await invoke("basalt_address", { url: settings.address });
+    const list = await invoke<any>("basalt_models");
+    const model = loadedModel(list);
+    if (!model) throw "Waiting for Basalt to finish loading a model.";
+    set("restart", false);
+    await engine.start(list, model.id, onEvent, null, compactLimit(model.context_length ?? 0));
+    for (const s of Object.values(state.sessions)) set("sessions", s.id, { turn: null, loaded: false, checking: false });
+    set({ phase: "ready", message: "", models: list.data, model: model.id, approvals: [] });
+    const efforts: string[] = model.reasoning?.supported_efforts ?? [];
+    if (!efforts.includes(state.effort)) choose("effort", model.reasoning?.default_effort ?? "");
+    set("chats", await invoke<string>("chats_root"));
+    await loadSessions();
+    if (state.active) await open(state.active);
+  } catch (e) {
+    set({ phase: "waiting", message: sentence(e) });
+    setTimeout(connect, 2000);
+  } finally {
+    connecting = false;
+  }
+}
+
+/** What Codex is told about a model at its start. */
+const facts = (m: any) => JSON.stringify([m?.id, m?.context_length, m?.architecture?.input_modalities, m?.reasoning]);
+
+/** Follow Basalt: when it serves a different model, or the same one with another context length, restart Codex on it. */
+export async function followModel() {
+  if (state.phase !== "ready" || connecting) return;
+  if (state.restart && idle()) return connect();
+  const model = loadedModel(await invoke<any>("basalt_models").catch(() => ({})));
+  if (model && (model.id !== state.model || (idle() && facts(model) !== facts(currentModel())))) connect();
+}
+
+export const restartSoon = () => set("restart", true);
+
+const compacting = new Set<string>();
+export async function compactNow() {
+  const s = current();
+  if (!s || s.turn || s.checking) return;
+  compacting.add(s.id);
+  await engine.request("thread/compact/start", { threadId: s.id }).catch((e) => {
+    compacting.delete(s.id);
+    set("sessions", s.id, "error", sentence(e));
+  });
+}
+
+export async function exportSession(id: string) {
+  const title = state.sessions[id].title;
+  const name = title.replace(/[<>:"/\\|?*\x00-\x1f]/g, " ").replace(/\s+/g, " ").trim().slice(0, 60).replace(/[. ]+$/, "") || "Session";
+  try {
+    const path = await pickPlace({ defaultPath: `${name}.md`, filters: [{ name: "Readable text", extensions: ["md"] }, { name: "Full Codex log", extensions: ["jsonl"] }] });
+    if (path) await invoke("session_export", { id, title, path });
+  } catch (e) {
+    set("sessions", id, "error", sentence(e));
+  }
+}
+
+async function loadSessions() {
+  const { data } = await engine.request("thread/list", { limit: 200, sortKey: "updated_at", sourceKinds: ["appServer", "vscode", "cli"] });
+  batch(() => {
+    for (const t of data)
+      if (!state.sessions[t.id])
+        set("sessions", t.id, { ...blank(t.id, t.cwd), title: t.name || firstLine(t.preview ?? "") || "New session", updated: t.updatedAt });
+  });
+}
+
+const approvals = () => ({ approvalPolicy: state.mode === "ask" ? "on-request" : "never" });
+const sandbox = () => (state.mode === "full" ? "danger-full-access" : "workspace-write");
+const turnPolicy = () => ({
+  ...approvals(),
+  sandboxPolicy: state.mode === "full"
+    ? { type: "dangerFullAccess" }
+    : { type: "workspaceWrite", writableRoots: [], networkAccess: false, excludeTmpdirEnvVar: false, excludeSlashTmp: false },
+});
+
+// ---- The separate checker: a fresh session that decides whether the work is really finished.
+
+const MAX_ROUNDS = 3;
+const checks = new Map<string, { turn: string; text: string; done: (text: string) => void }>();
+const diffs = new Map<string, string>();
+const rounds = new Map<string, number>();
+
+const READS = new Set(["read", "listFiles", "search"]);
+/** Answers and plain look-ups need no check; edits and commands that may change something do. */
+const changedSomething = (items: Item[]) =>
+  items.some((i) => i.type === "fileChange" ||
+    (i.type === "commandExecution" && !(i.commandActions?.length && i.commandActions.every((a: any) => READS.has(a.type)))));
+
+const isPrompt = (i: Item) => i.type === "userMessage";
+const textOf = (i: Item) => i.content.map((c: any) => c.text ?? "").join("\n");
+export const isFix = (i: Item) => isPrompt(i) && textOf(i).startsWith(fixPrompt([]).split("\n")[0]);
+
+/** True once the work is settled, so a queued message may start. */
+async function check(id: string): Promise<boolean> {
+  const s = state.sessions[id];
+  if (!settings.checker) return true;
+  const last = s.items.findLastIndex(isPrompt);
+  const asked = s.items.findLastIndex((i) => isPrompt(i) && !isFix(i));
+  if (!changedSomething(s.items.slice(last + 1))) return true;
+  const work = s.items.slice(asked + 1);
+  const note = `check-${Date.now()}`;
+  const show = (fields: object) =>
+    state.sessions[id] && set("sessions", id, "items", (i) => i.id === note, fields as any);
+  set("sessions", id, { checking: true });
+  set("sessions", id, "items", (i) => [...i, { id: note, type: "check", status: "inProgress", missing: [] }]);
+  let verdict: Verdict | null = null;
+  let thread = "";
+  try {
+    const r = await engine.request("thread/start", {
+      cwd: s.cwd, model: state.model, sandbox: sandbox(), approvalPolicy: "never", ephemeral: true, developerInstructions: CHECKER,
+    });
+    thread = r.thread.id;
+    const text = await new Promise<string>((done, fail) => {
+      checks.set(thread, { turn: "", text: "", done });
+      running.set(id, thread);
+      engine.request("turn/start", {
+        threadId: thread, model: state.model, effort: state.effort || null, outputSchema: VERDICT,
+        input: [...s.items.filter(isPrompt).flatMap((i) => i.content.filter((c: any) => c.type === "image")), { type: "text", text_elements: [], text: checkPrompt({
+          requests: s.items.filter((i) => isPrompt(i) && !isFix(i)).map(textOf),
+          answer: work.findLast((i) => i.type === "agentMessage")?.text ?? "",
+          commands: work.filter((i) => i.type === "commandExecution").map((i) => ({ command: i.command, exit: i.exitCode })),
+          diff: diffs.get(id) ?? "",
+        }) }],
+      }).catch(fail);
+    });
+    verdict = readVerdict(text);
+  } catch (e) {
+    console.error("check failed", e);
+  }
+  checks.delete(thread);
+  const stopped = running.get(id) !== thread;
+  if (!stopped) running.delete(id);
+  if (!stopped) set("sessions", id, { checking: false });
+  if (!verdict || stopped) {
+    show({ status: stopped ? "stopped" : "failed" });
+    return !stopped;
+  }
+  const round = (rounds.get(id) ?? 0) + 1;
+  rounds.set(id, round);
+  show({ status: verdict.complete ? "completed" : "incomplete", missing: verdict.missing, checked: verdict.checked, last: round >= MAX_ROUNDS });
+  saveChecks(id);
+  if (verdict.complete || round >= MAX_ROUNDS || state.sessions[id].turn) return true;
+  await send(id, fixPrompt(verdict.missing));
+  return false;
+}
+
+// Codex does not know about checks, so Tephra keeps the verdicts: which prompt they followed, and what they said.
+function saveChecks(id: string) {
+  let prompt = 0;
+  const kept = [];
+  for (const i of state.sessions[id].items) {
+    if (isPrompt(i)) prompt++;
+    else if (i.type === "check" && i.status !== "inProgress") kept.push({ prompt, item: { ...i } });
+  }
+  localStorage[`checks/${id}`] = JSON.stringify(kept);
+}
+
+function withChecks(id: string, items: Item[]): Item[] {
+  const kept: { prompt: number; item: Item }[] = JSON.parse(localStorage[`checks/${id}`] ?? "[]");
+  const out: Item[] = [];
+  let prompt = 0;
+  const flushChecks = () => out.push(...kept.filter((k) => k.prompt === prompt).map((k) => k.item));
+  for (const i of items) {
+    if (isPrompt(i)) { if (prompt) flushChecks(); prompt++; }
+    out.push(i);
+  }
+  if (prompt) flushChecks();
+  return out;
+}
+
+const running = new Map<string, string>(); // session -> its checker's thread
+function stopCheck(id: string) {
+  const thread = running.get(id);
+  if (!thread) return;
+  running.delete(id);
+  set("sessions", id, { checking: false });
+  const c = checks.get(thread);
+  if (c?.turn) engine.request("turn/interrupt", { threadId: thread, turnId: c.turn }).catch(() => {});
+  c?.done("");
+}
+
+export async function open(id: string) {
+  set("active", id);
+  const s = state.sessions[id];
+  if (s.loaded) return;
+  try {
+    const r = await engine.request("thread/resume", { threadId: id, model: state.model, modelProvider: "basalt", ...approvals() });
+    const items = r.thread.turns.flatMap((t: any) => t.items).map(normal);
+    set("sessions", id, { items: withChecks(id, items), loaded: true });
+    // Codex counts again only with the next answer; until then the log knows how full the session was.
+    const size = await invoke<number>("session_size", { id }).catch(() => 0);
+    if (size && !state.sessions[id]?.tokens) set("sessions", id, "tokens", size);
+  } catch (e) {
+    set("sessions", id, "error", sentence(e));
+  }
+}
+
+const firstLine = (text: string) => text.trim().split("\n")[0].slice(0, 80);
+
+export async function rename(id: string, title: string) {
+  const old = state.sessions[id].title;
+  if (!title || title === old) return;
+  set("sessions", id, "title", title);
+  await engine.request("thread/name/set", { threadId: id, name: title }).catch((e) => {
+    set("sessions", id, { title: old, error: sentence(e) });
+  });
+}
+
+export async function remove(id: string) {
+  const s = state.sessions[id];
+  stopCheck(id);
+  if (s.turn) await engine.request("turn/interrupt", { threadId: id, turnId: s.turn }).catch(() => {});
+  try {
+    await engine.request("thread/delete", { threadId: id });
+  } catch (e) {
+    return set("sessions", id, "error", sentence(e));
+  }
+  invoke("chat_close", { path: s.cwd });
+  localStorage.removeItem(`checks/${id}`);
+  diffs.delete(id);
+  batch(() => {
+    if (state.active === id) set("active", null);
+    set("approvals", (a) => a.filter((x) => x.threadId !== id));
+    set("sessions", id, undefined!);
+  });
+}
+
+const CLUTTER = /(^|[\\/])(__pycache__|node_modules|\.git|\.venv)([\\/]|$)/;
+/** Project files matching what follows an @ in the message box. */
+export async function findFiles(query: string): Promise<string[]> {
+  const root = current()?.cwd ?? state.folder;
+  if (!root || !query) return [];
+  const r = await engine.request("fuzzyFileSearch", { query, roots: [root], cancellationToken: "at-files" });
+  return r.files.map((f: any) => f.path).filter((path: string) => !CLUTTER.test(path)).slice(0, 8);
+}
+
+let queued = 0;
+export function enqueue(text: string, images: string[]) {
+  const s = current();
+  if (s) set("sessions", s.id, "queue", (q) => [...q, { id: ++queued, text, images }]);
+}
+export function unqueue(id: string, item: number) {
+  set("sessions", id, "queue", (q) => q.filter((x) => x.id !== item));
+}
+
+/** Start the next queued message, if nothing is running. A stop leaves the queue waiting. */
+function drain(id: string) {
+  const s = state.sessions[id];
+  if (!s || s.turn || s.checking || !s.queue.length || state.phase !== "ready") return;
+  const next = s.queue[0];
+  unqueue(id, next.id);
+  rounds.delete(id);
+  send(id, next.text, [...next.images]);
+}
+
+const NO_FOLDER = "The user started this session without choosing a project. The current folder is an empty one made for it. \
+When the user names a file or folder elsewhere, work on it there. Put new files in the current folder unless told otherwise, \
+and say where you put them. If the request needs no files, just answer.";
+/** Now, as a folder name: 2026-12-22-143205. */
+const stamp = () => {
+  const d = new Date(Date.now() - new Date().getTimezoneOffset() * 60_000).toISOString();
+  return `${d.slice(0, 10)}-${d.slice(11, 19).replace(/:/g, "")}`;
+};
+
+export async function submit(text: string, images: string[] = []) {
+  let s = current();
+  if (!s) {
+    const folder = state.folder;
+    const cwd = folder || (await invoke<string>("chat_open", { name: stamp() }));
+    const r = await engine.request("thread/start", {
+      cwd, model: state.model, sandbox: sandbox(), ...approvals(), ...(folder ? {} : { developerInstructions: NO_FOLDER }),
+    });
+    const id = r.thread.id;
+    set("sessions", id, { ...blank(id, r.cwd), title: firstLine(text) || "Image", loaded: true });
+    set("active", id);
+    s = state.sessions[id];
+  }
+  stopCheck(s.id);
+  rounds.delete(s.id);
+  await send(s.id, text, images);
+}
+
+async function send(id: string, text: string, images: string[] = []) {
+  const s = state.sessions[id];
+  const input = [...images.map((url) => ({ type: "image", url })), ...(text ? [{ type: "text", text, text_elements: [] }] : [])];
+  set("sessions", id, "items", (i) => [...i, { id: `local-${Date.now()}`, type: "userMessage", local: true, content: input }]);
+  try {
+    // A message sent while the agent works steers the work in progress.
+    if (s.turn) {
+      try {
+        await engine.request("turn/steer", { threadId: id, expectedTurnId: s.turn, input });
+      } catch {
+        // The work ended, or cannot be steered, at that moment: send it next instead of losing it.
+        set("sessions", id, "items", (i) => i.filter((x) => !x.local));
+        set("sessions", id, "queue", (q) => [{ id: ++queued, text, images }, ...q]);
+        drain(id);
+      }
+    } else {
+      const r = await engine.request("turn/start", { threadId: id, input, model: state.model, effort: state.effort || null, ...turnPolicy() });
+      if (r.turn.status === "inProgress") set("sessions", id, "turn", r.turn.id);
+    }
+  } catch (e) {
+    set("sessions", id, "error", sentence(e));
+  }
+}
+
+export function stop() {
+  const s = current();
+  if (s) stopCheck(s.id);
+  if (s?.turn) engine.request("turn/interrupt", { threadId: s.id, turnId: s.turn }).catch((e) => set("sessions", s.id, "error", sentence(e)));
+}
+
+/** Basalt's record of recent requests, newest first. */
+export type Request = {
+  id: string; time: number; duration_s: number; finish: string; prompt_tokens: number; reused: number; output_tokens: number;
+  prompt_ms: number; decode_tok_s: number; ttft_s: number | null; drafts_offered: number | null; drafts_accepted: number | null;
+};
+
+// Basalt lists only its latest requests; the ones seen are kept so the timeline can show their prefill too.
+const past = new Map<string, Request>();
+export const pastRequest = (input: number, output: number) => past.get(`${input}/${output}`);
+
+/** Basalt's own count of the prompt it is reading now. Tokens it already had count as read. */
+let from: { id: number; at: number; done: number } | null = null;
+/** A prompt that is mostly cached is read in a blink. Showing that would only make the numbers flicker. */
+const BLINK = 600;
+let seen = { id: 0, at: 0 };
+export async function pollReading() {
+  if (state.phase !== "ready" || document.hidden) return;
+  try {
+    const rows = await invoke<any[]>("basalt_slots");
+    const row = rows.find((r) => r.state === "prefill");
+    if (!row) { from = null; if (state.reading) set({ prefilled: state.reading.speed || state.prefilled, reading: null }); return; }
+    const done: number | null = row.prefill_done, now = Date.now();
+    if (seen.id !== row.started) seen = { id: row.started, at: now };
+    // Speed counts from the first figure seen, since what came before it was mostly reused.
+    if (from?.id !== row.started) from = null;
+    if (done !== null && !from) from = { id: row.started, at: now, done };
+    const speed = from && done! > from.done ? ((done! - from.done) / (now - from.at)) * 1000 : 0;
+    if (now - seen.at >= BLINK) set("reading", { done, total: row.prompt_tokens, speed: speed || (state.reading?.speed ?? 0) });
+  } catch {
+    set("reading", null);
+  }
+}
+
+export async function pollSpeed() {
+  if (state.phase !== "ready" || document.hidden) return;
+  try {
+    const m = await invoke<any>("basalt_metrics");
+    const requests: Request[] = [...(m.requests ?? [])].sort((a, b) => b.time - a.time);
+    for (const r of requests) past.set(`${r.prompt_tokens}/${r.output_tokens}`, r);
+    const last = requests[0];
+    // The last prefill speed stays on screen too. A request that ended unseen brings its own.
+    if (last && last.id !== state.basalt.requests[0]?.id && !state.reading) {
+      const speed = last.prompt_ms ? ((last.prompt_tokens - last.reused) / last.prompt_ms) * 1000 : 0;
+      if (speed) set("prefilled", speed);
+    }
+    if (state.prefilled) localStorage.prefilled = String(state.prefilled);
+    // Between requests Basalt reports no speed, so the last one stays on screen, even after a restart.
+    const tokS = m.live.tok_s || last?.decode_tok_s || state.speed.tokS;
+    const cache = last?.prompt_tokens ? last.reused / last.prompt_tokens : state.speed.cache;
+    if (tokS !== state.speed.tokS || cache !== state.speed.cache) localStorage.speed = JSON.stringify({ tokS, cache });
+    set("speed", { tokS, cache, state: m.live.state ?? "" });
+    set("basalt", { requests, gpu: m.hardware?.gpus?.[0] ?? null, totals: m.totals });
+  } catch {
+    set("speed", "state", "offline");
+  }
+}

@@ -1,0 +1,48 @@
+// What the user has chosen in Settings, kept between launches.
+import { createStore, unwrap } from "solid-js/store";
+
+export const VIEWS = [
+  { value: "folded", label: "Folded", hint: "One line for the work; one click opens all of it" },
+  { value: "messages", label: "Messages only", hint: "No activity at all" },
+  { value: "quiet", label: "Quiet", hint: "Edits only, grouped" },
+  { value: "compact", label: "Compact", hint: "Work and thoughts in closed rows, in order" },
+  { value: "detailed", label: "Detailed", hint: "Commands and edits open, the rest grouped" },
+  { value: "everything", label: "Everything", hint: "Every step on its own, all open" },
+];
+export const BAR = [
+  { value: "speed", label: "Writing speed" }, { value: "cache", label: "Cache" }, { value: "context", label: "Context" },
+  { value: "prefill", label: "Prefill speed" }, { value: "gpu", label: "GPU memory" },
+] as const;
+
+const DEFAULTS = {
+  view: "folded",
+  /** Which number was typed decides what stays fixed when a model with another context length is loaded. */
+  compactBy: "" as "" | "percent" | "tokens",
+  compactAt: 0,
+  bar: { speed: true, cache: true, context: true, prefill: true, gpu: false },
+  checker: true,
+  brightness: 50,
+  zoom: 100,
+  /** Widths the panels were dragged to, or 0 for their own. */
+  sidebar: 0,
+  panel: 0,
+  address: "",
+};
+const saved = JSON.parse(localStorage.settings ?? "{}");
+export const [settings, put] = createStore({ ...DEFAULTS, ...saved, bar: { ...DEFAULTS.bar, ...saved.bar } });
+
+export const change: typeof put = ((...args: any[]) => {
+  (put as any)(...args);
+  localStorage.settings = JSON.stringify(unwrap(settings));
+}) as any;
+
+/** Codex never waits past 90% of the context, and below this a session would do little but compact. */
+export const LEAST = 16_000;
+export const most = (context: number) => Math.floor(context * 0.9);
+export const clampTokens = (n: number, context: number) => Math.round(Math.min(most(context), Math.max(Math.min(LEAST, most(context)), n)));
+
+/** The token count to compact at, or null for Codex's own choice. */
+export function compactLimit(context: number): number | null {
+  if (!settings.compactBy || !context) return null;
+  return clampTokens(settings.compactBy === "percent" ? (context * settings.compactAt) / 100 : settings.compactAt, context);
+}

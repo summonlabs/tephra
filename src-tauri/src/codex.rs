@@ -1,0 +1,245 @@
+//! The only module that knows about Codex: finding it, configuring it for Basalt and passing
+//! its app-server messages (one JSON object per line) to and from the window.
+
+use serde_json::{json, Value};
+use std::collections::HashMap;
+use std::fs;
+use std::io::{BufRead, BufReader, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::Mutex;
+use tauri::ipc::Channel;
+use tauri::{AppHandle, Manager, State};
+
+/// Running engines by name: "main" for the user's work, "trial" while a new version is tested.
+#[derive(Default)]
+pub struct Engine(Mutex<HashMap<String, Running>>);
+
+struct Running {
+    child: Child,
+    stdin: ChildStdin,
+}
+
+impl Engine {
+    pub fn stop(&self, name: &str) {
+        if let Some(mut r) = self.0.lock().unwrap().remove(name) {
+            let _ = r.child.kill();
+            let _ = r.child.wait();
+        }
+    }
+}
+
+const INSTRUCTIONS: &str = "You are the engineer inside Tephra, a coding harness for Basalt, sharing one local workspace with the user. \
+Work until the request is fully handled. Read the relevant code before changing it, keep changes to what was \
+asked, and follow the style already there. \
+Every round trip costs time: decide everything you need to look at next, then read and search all of it in one step, \
+and combine commands that do not depend on each other. \
+Never edit a file you have not read in this session. If a file may have changed since you read it, because a command, \
+a formatter or the user touched it, read it again first. \
+Before you finish, run the project's own tests or build when it has them, and fix what your change broke. \
+If something could not be checked, say so. Finish with a short plain summary of what changed.";
+
+/// Mistakes that cost local models a round trip in real runs.
+const TOOL_NOTES: &str = " In exec scripts only what you pass to text(...) comes back to you, so end every script with \
+text(...) on each result. If a script returns nothing, you left that out; the command itself did not come back empty.";
+const WINDOWS_NOTES: &str = " Commands run in Windows PowerShell 5.1. Join commands with ; because && and || are errors there, \
+and use PowerShell's own commands and options, such as Get-ChildItem -Force instead of ls -la. \
+When you start a separate or background program, keep its window hidden: Start-Process -WindowStyle Hidden, or windowsHide: true in Node. \
+Never add 2>$null or 2>&1 to a program such as node, npm, git or python: PowerShell 5.1 then reports exit code 1 for any \
+warning, even when the program succeeded. Its errors are captured for you without that.";
+
+fn instructions() -> String {
+    [INSTRUCTIONS, TOOL_NOTES, if cfg!(windows) { WINDOWS_NOTES } else { "" }].concat()
+}
+
+/// The user's own Codex. The native program inside an npm install starts faster than its Node wrapper.
+pub fn installed_codex() -> Option<PathBuf> {
+    let exe = if cfg!(windows) { "codex.exe" } else { "codex" };
+    if let Some(appdata) = std::env::var_os("APPDATA") {
+        let scope = Path::new(&appdata).join("npm/node_modules/@openai");
+        for base in [scope.join("codex/node_modules/@openai"), scope] {
+            for (pkg, triple) in [
+                ("codex-win32-x64", "x86_64-pc-windows-msvc"),
+                ("codex-win32-arm64", "aarch64-pc-windows-msvc"),
+            ] {
+                let p = base.join(pkg).join("vendor").join(triple).join("bin").join(exe);
+                if p.is_file() {
+                    return Some(p);
+                }
+            }
+        }
+    }
+    std::env::var_os("PATH").and_then(|path| std::env::split_paths(&path).map(|d| d.join(exe)).find(|p| p.is_file()))
+}
+
+/// Codex without a console window, and without the folder of Store aliases such as pwsh.exe: its sandbox is
+/// sometimes refused access to those, so it uses the PowerShell that ships with Windows.
+pub fn command(codex: &Path) -> Command {
+    let mut cmd = Command::new(codex);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+        if let Some(path) = std::env::var_os("PATH") {
+            let dirs = std::env::split_paths(&path)
+                .filter(|d| !d.to_string_lossy().to_lowercase().trim_end_matches('\\').ends_with("microsoft\\windowsapps"));
+            if let Ok(clean) = std::env::join_paths(dirs) {
+                cmd.env("PATH", clean);
+            }
+        }
+    }
+    cmd
+}
+
+fn catalog_entry(model: &Value, priority: usize) -> Option<Value> {
+    let id = model["id"].as_str()?;
+    let context = model["context_length"].as_u64().unwrap_or(131_072);
+    let efforts: Vec<&str> = model["reasoning"]["supported_efforts"]
+        .as_array()
+        .map(|a| a.iter().filter_map(Value::as_str).filter(|e| *e != "none").collect())
+        .unwrap_or_default();
+    let default = model["reasoning"]["default_effort"].as_str().unwrap_or("high");
+    // Codex rejects the whole catalog if it meets an input type it does not know, such as video.
+    let images = model["architecture"]["input_modalities"]
+        .as_array()
+        .is_some_and(|a| a.iter().any(|m| m == "image"));
+    let modalities = if images { json!(["text", "image"]) } else { json!(["text"]) };
+    Some(json!({
+        "slug": id,
+        "display_name": id,
+        "description": "Served by Basalt.",
+        "default_reasoning_level": default,
+        "supported_reasoning_levels": efforts.iter().map(|e| json!({"effort": e, "description": e})).collect::<Vec<_>>(),
+        "shell_type": "unified_exec",
+        "visibility": "list",
+        "supported_in_api": true,
+        "priority": priority,
+        "additional_speed_tiers": [],
+        "service_tiers": [],
+        "available_access_programs": {"cyber": ["standard"]},
+        "availability_nux": null,
+        "upgrade": null,
+        "model_messages": null,
+        "include_skills_usage_instructions": false,
+        "include_plugin_usage_instructions": false,
+        "include_apps_usage_instructions": false,
+        "default_reasoning_summary": "none",
+        "support_verbosity": false,
+        "default_verbosity": "low",
+        "apply_patch_tool_type": "freeform",
+        "web_search_tool_type": "text",
+        "truncation_policy": {"mode": "tokens", "limit": 10000},
+        "supports_image_detail_original": false,
+        "context_window": context,
+        "max_context_window": context,
+        "effective_context_window_percent": 95,
+        "experimental_supported_tools": [],
+        "input_modalities": modalities,
+        "supports_search_tool": false,
+        "supports_experimental_context": false,
+        "use_responses_lite": false,
+        "supports_reasoning_effort_updates": true,
+        "tool_mode": "code_mode_only",
+        "multi_agent_version": "v2",
+        "base_instructions": instructions()
+    }))
+}
+
+/// Tephra keeps its own Codex home, so the user's Codex settings are never touched.
+fn write_home(home: &Path, models: &Value, model: &str, compact: Option<u64>) -> Result<(), String> {
+    let entries: Vec<Value> = models["data"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .enumerate()
+        .filter_map(|(i, m)| catalog_entry(m, i))
+        .collect();
+    let first = entries
+        .iter()
+        .find(|e| e["slug"] == model)
+        .ok_or("Basalt has no model loaded")?;
+    let catalog = home.join("catalog.json");
+    let config = format!(
+        r#"model = {model}
+model_provider = "basalt"
+model_catalog_json = {catalog}
+model_reasoning_effort = {effort}
+approval_policy = "on-request"
+sandbox_mode = "workspace-write"
+{compact}
+[model_providers.basalt]
+name = "Basalt"
+base_url = "{base}/v1"
+wire_api = "responses"
+requires_openai_auth = false
+supports_websockets = false
+
+[features]
+apps = false
+plugins = false
+remote_plugin = false
+plugin_sharing = false
+tool_suggest = false
+image_generation = false
+browser_use = false
+browser_use_external = false
+browser_use_full_cdp_access = false
+in_app_browser = false
+computer_use = false
+memories = false
+
+[windows]
+sandbox = "unelevated"
+"#,
+        base = crate::relay::address(),
+        compact = compact.map(|n| format!("model_auto_compact_token_limit = {n}\n")).unwrap_or_default(),
+        model = first["slug"],
+        effort = first["default_reasoning_level"],
+        catalog = json!(catalog.to_string_lossy()),
+    );
+    fs::create_dir_all(home)
+        .and_then(|_| fs::write(&catalog, json!({ "models": entries }).to_string()))
+        .and_then(|_| fs::write(home.join("config.toml"), config))
+        .map_err(|e| format!("could not write Tephra's settings: {e}"))
+}
+
+#[tauri::command(async)]
+pub fn engine_start(app: AppHandle, engine: State<Engine>, name: String, version: Option<String>, models: Value, model: String, compact: Option<u64>, events: Channel<String>) -> Result<(), String> {
+    engine.stop(&name);
+    let codex = crate::engines::find(&app, version.as_deref())?;
+    let data = app.path().app_data_dir().map_err(|e| e.to_string())?;
+    let (home, log) = if name == "main" { ("codex", "engine.log") } else { ("codex-trial", "trial.log") };
+    let home = data.join(home);
+    write_home(&home, &models, &model, compact)?;
+    let log = fs::File::create(data.join(log)).map_err(|e| e.to_string())?;
+    let mut cmd = command(&codex);
+    cmd.arg("app-server")
+        .env("CODEX_HOME", &home)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(log);
+    let mut child = cmd.spawn().map_err(|e| format!("Codex could not start: {e}"))?;
+    let stdin = child.stdin.take().unwrap();
+    let stdout = child.stdout.take().unwrap();
+    std::thread::spawn(move || {
+        for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+            if events.send(line).is_err() {
+                return;
+            }
+        }
+        let _ = events.send(r#"{"method":"tephra/engineStopped"}"#.into());
+    });
+    engine.0.lock().unwrap().insert(name, Running { child, stdin });
+    Ok(())
+}
+
+#[tauri::command]
+pub fn engine_send(engine: State<Engine>, name: String, message: String) -> Result<(), String> {
+    let mut guard = engine.0.lock().unwrap();
+    let running = guard.get_mut(&name).ok_or("the engine is not running")?;
+    running
+        .stdin
+        .write_all(format!("{message}\n").as_bytes())
+        .and_then(|_| running.stdin.flush())
+        .map_err(|e| format!("Codex stopped: {e}"))
+}

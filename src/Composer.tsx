@@ -1,0 +1,236 @@
+// The message box: text, images, @ files, and Send, Steer, Queue or Stop depending on what is running.
+import { open as pickFolder } from "@tauri-apps/plugin-dialog";
+import { createEffect, createSignal, For, Index, onCleanup, onMount, Show } from "solid-js";
+import { fileName } from "./Changes";
+import { Button } from "@opencode/ui/button";
+import { DockShell, DockTray } from "@opencode/ui/dock-surface";
+import { Icon } from "@opencode/ui/icon";
+import { IconButton } from "@opencode/ui/icon-button";
+import { Pick, Tool } from "./parts";
+import { finish, getVoice, quiet, speaking, talk, voice } from "./voice";
+import { choose, current, currentModel, enqueue, findFiles, isChat, newSession, type Queued, sentence, state, stop, submit, unqueue } from "./store";
+
+const MODES = [
+  { value: "ask", label: "Ask first", hint: "Works in the folder, asks before going further" },
+  { value: "auto", label: "Auto", hint: "Works in the folder without asking" },
+  { value: "full", label: "Full", hint: "Any file, any command, internet, never asks" },
+];
+const LONGEST = 2048;
+
+/** PNG and JPEG go as they are; anything larger or in another format becomes a JPEG every model can read. */
+async function readImage(file: File): Promise<string> {
+  const picture = await createImageBitmap(file);
+  const scale = Math.min(1, LONGEST / Math.max(picture.width, picture.height));
+  if (scale === 1 && /^image\/(png|jpeg)$/.test(file.type))
+    return new Promise((done, fail) => {
+      const r = new FileReader();
+      r.onload = () => done(r.result as string);
+      r.onerror = () => fail(r.error);
+      r.readAsDataURL(file);
+    });
+  const canvas = document.createElement("canvas");
+  canvas.width = Math.round(picture.width * scale);
+  canvas.height = Math.round(picture.height * scale);
+  const g = canvas.getContext("2d")!;
+  g.fillStyle = "#fff";
+  g.fillRect(0, 0, canvas.width, canvas.height);
+  g.drawImage(picture, 0, 0, canvas.width, canvas.height);
+  return canvas.toDataURL("image/jpeg", 0.9);
+}
+
+export function Composer() {
+  const [text, setText] = createSignal("");
+  const [images, setImages] = createSignal<string[]>([]);
+  const [note, setNote] = createSignal("");
+  const [files, setFiles] = createSignal<string[] | null>(null);
+  const [at, setAt] = createSignal(0);
+  let box!: HTMLTextAreaElement;
+  let search = 0;
+
+  const busy = () => !!(current()?.turn || current()?.checking);
+  const filled = () => !!(text().trim() || images().length);
+  const ready = () => state.phase === "ready" && filled() && !speaking();
+
+  const fit = () => { box.style.height = "auto"; box.style.height = `${Math.min(box.scrollHeight, 260)}px`; };
+  const fill = (value: string) => { setText(value); box.value = value; fit(); box.focus(); };
+  const clear = () => { setImages([]); setNote(""); setFiles(null); fill(""); };
+  const fail = (e: any) => setNote(sentence(e));
+  const send = () => {
+    if (!ready()) return;
+    const words = text(), pictures = images();
+    submit(words.trim(), pictures).catch((e) => {
+      // Nothing was sent, so what was typed comes back.
+      if (!filled()) { setImages(pictures); fill(words); }
+      fail(e);
+    });
+    clear();
+  };
+  const queue = () => {
+    if (!ready() || !busy()) return;
+    enqueue(text().trim(), images());
+    clear();
+  };
+  const sendNow = (q: Queued) => {
+    const { text, images } = q;
+    unqueue(current()!.id, q.id);
+    submit(text, [...images]).catch(fail);
+  };
+  const edit = (q: Queued) => {
+    if (speaking()) return;
+    const { text: words, images: pictures } = q;
+    unqueue(current()!.id, q.id);
+    setImages([...images(), ...pictures]);
+    fill([text(), words].filter(Boolean).join("\n"));
+  };
+
+  const add = async (list: Iterable<File>) => {
+    const pictures = [...list].filter((f) => f.type.startsWith("image/"));
+    if (!pictures.length) return;
+    if (!currentModel()?.architecture?.input_modalities?.includes("image")) return void setNote("The loaded model cannot see images.");
+    setNote("");
+    try {
+      const read = await Promise.all(pictures.map(readImage));
+      setImages((have) => [...have, ...read]);
+    } catch {
+      setNote("That image could not be read.");
+    }
+    box.focus();
+  };
+
+  // The @word the caret is in, if any.
+  const mention = () => box.value.slice(0, box.selectionStart).match(/(?:^|\s)@([^\s@]*)$/);
+  const look = async () => {
+    const m = mention(), mine = ++search;
+    if (!m || !(current() || state.folder)) return void setFiles(null);
+    const found = await findFiles(m[1]).catch(() => []);
+    if (mine !== search) return;
+    setAt(0);
+    setFiles(found);
+  };
+  const pick = (path: string) => {
+    const m = mention();
+    if (!m) return;
+    const end = box.selectionStart, start = end - m[1].length - 1;
+    const word = `${/\s/.test(path) ? `"${path}"` : path} `;
+    fill(box.value.slice(0, start) + word + box.value.slice(end));
+    box.selectionStart = box.selectionEnd = start + word.length;
+    search++;
+    setFiles(null);
+  };
+
+  /** Marks where the caret is and returns what shows the spoken words there, with a space on either side where one is missing. */
+  const begin = () => {
+    const { value, selectionStart: from, selectionEnd: to } = box;
+    const before = value.slice(0, from), after = value.slice(to);
+    return (words: string) => {
+      const text = words && `${/\S$/.test(before) ? " " : ""}${words}${/^\S/.test(after) ? " " : ""}`;
+      fill(words ? before + text + after : value);
+      box.selectionStart = box.selectionEnd = from + text.length;
+      if (!after) box.scrollTop = box.scrollHeight;
+    };
+  };
+  const listening = () => voice.stage === "listening";
+  const MIC = <svg viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-linecap="round" aria-hidden="true"><path d="M8 1.5a2.25 2.25 0 0 0-2.25 2.25v3.5a2.25 2.25 0 0 0 4.5 0v-3.5A2.25 2.25 0 0 0 8 1.5M3.5 7.25a4.5 4.5 0 0 0 9 0M8 11.75v2.75" /></svg>;
+
+  const keys = (e: KeyboardEvent) => {
+    if (e.isComposing) return;
+    // While you speak, Enter ends the recording and Esc throws it away.
+    if (listening() && (e.key === "Enter" || e.key === "Escape")) { e.preventDefault(); return finish(e.key === "Enter"); }
+    const list = files();
+    if (list?.length) {
+      const step = e.key === "ArrowDown" ? 1 : e.key === "ArrowUp" ? -1 : 0;
+      if (step) { e.preventDefault(); return void setAt((at() + step + list.length) % list.length); }
+      if (e.key === "Enter" || e.key === "Tab") { e.preventDefault(); return pick(list[at()]); }
+    }
+    if (e.key === "Escape") return list ? void setFiles(null) : stop();
+    if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); send(); }
+    if (e.key === "Tab" && !e.shiftKey && busy() && filled()) { e.preventDefault(); queue(); }
+  };
+  const folder = async () => {
+    const dir = await pickFolder({ directory: true, defaultPath: state.folder || undefined });
+    if (typeof dir === "string") newSession(dir);
+  };
+
+  onMount(() => {
+    const over = (e: DragEvent) => e.preventDefault();
+    const drop = (e: DragEvent) => { e.preventDefault(); add(e.dataTransfer?.files ?? []); };
+    const shortcut = (e: KeyboardEvent) => { if (e.ctrlKey && e.key.toLowerCase() === "m") { e.preventDefault(); if (!e.repeat) talk(begin); } };
+    addEventListener("keydown", shortcut);
+    addEventListener("dragover", over);
+    addEventListener("drop", drop);
+    onCleanup(() => { removeEventListener("keydown", shortcut); removeEventListener("dragover", over); removeEventListener("drop", drop); });
+  });
+  createEffect(() => { state.active; state.fresh; box.focus(); });
+
+  return (
+    <div class="composer">
+      <Show when={files()}>
+        <div class="files-found" role="listbox" aria-label="Files">
+          <For each={files()} fallback={<div class="dim">{mention()?.[1] ? "No matching files" : "Type part of a file name"}</div>}>{(path, i) => (
+            <div role="option" aria-selected={i() === at()} classList={{ at: i() === at() }} onPointerEnter={() => setAt(i())} onPointerDown={(e) => { e.preventDefault(); pick(path); }}>
+              <span>{fileName(path)}</span><small>{path}</small>
+            </div>
+          )}</For>
+        </div>
+      </Show>
+      <DockShell>
+      <Show when={current()?.queue.length}>
+        <ul class="queue" aria-label="Queued messages">
+          <For each={current()!.queue}>{(q) => (
+            <li>
+              <span class="dim">Queued</span>
+              <button class="words" onClick={() => edit(q)} title="Edit">{q.text || "Image"}</button>
+              <Button size="small" onClick={() => sendNow(q)}>{busy() ? "Steer" : "Send"}</Button>
+              <Tool icon="close" label="Remove from queue" onClick={() => unqueue(current()!.id, q.id)} />
+            </li>
+          )}</For>
+        </ul>
+      </Show>
+      <Show when={images().length}>
+        <div class="images">
+          <For each={images()}>{(url, i) => (
+            <button onClick={() => setImages(images().filter((_, n) => n !== i()))} aria-label="Remove image" title="Remove"><img src={url} alt="" /><Icon name="close" /></button>
+          )}</For>
+        </div>
+      </Show>
+      <textarea
+        ref={box} rows={1} aria-label="Message" readOnly={speaking()}
+        placeholder={busy() ? "Enter steers the work, Tab queues for after" : "What should Tephra do?"}
+        onInput={(e) => { setText(e.currentTarget.value); setNote(""); quiet(); fit(); look(); }}
+        onPaste={(e) => { if (e.clipboardData?.files.length) { e.preventDefault(); add(e.clipboardData.files); } }}
+        onBlur={() => { search++; setFiles(null); }}
+        onKeyDown={keys}
+      />
+      <Show when={note() || voice.problem}><div class="note">{note() || voice.problem}</div></Show>
+      <div class="go">
+        <Show when={voice.stage === "offer"}><span class="hint">Voice needs a 528 MB download, once.</span><Button onClick={getVoice}>Get it</Button></Show>
+        <Show when={voice.stage === "download"}><span class="hint">Getting voice: {Math.round(voice.done / 1e6)} of {Math.round((voice.total || 527_797_280) / 1e6)} MB</span></Show>
+        <Show when={listening()}><span class="wave" aria-hidden="true"><Index each={voice.wave}>{(x) => <i style={{ transform: `scaleY(${0.08 + x() * 0.92})` }} />}</Index></span><span class="hint">Listening {Math.floor(voice.seconds / 60)}:{String(voice.seconds % 60).padStart(2, "0")}</span></Show>
+        <Show when={voice.stage === "writing"}><span class="hint">Writing it down</span></Show>
+        <span class="ear" style={{ "--level": `${voice.level}` }}>
+        <Show when={listening()}><i /><i /><i /></Show>
+        <IconButton size="large" variant="ghost-muted" class="mic" classList={{ on: listening() }} icon={MIC} disabled={voice.stage === "download" || voice.stage === "writing"}
+          onClick={() => talk(begin)} aria-label={listening() ? "Stop and write it down" : "Talk"} aria-pressed={listening()} title={listening() ? "Stop and write it down (Enter), or throw it away (Esc)" : "Talk (Ctrl+M)"} />
+        </span>
+        <Show when={busy()} fallback={<IconButton size="large" variant="submit" icon={<Icon name="arrow-up" />} disabled={!ready()} onClick={send} aria-label="Send" title="Send (Enter)" />}>
+          <Show when={filled()} fallback={<IconButton size="large" class="stop" icon={<Icon name="stop" />} onClick={stop} aria-label="Stop" title="Stop (Esc)" />}>
+            <Button onClick={queue} title="Tab: send after this finishes">Queue</Button>
+            <Button variant="contrast" onClick={send} title="Enter: add to the work now">Steer</Button>
+          </Show>
+        </Show>
+      </div>
+      </DockShell>
+      <DockTray attach="top">
+        <Show when={!current()} fallback={<Show when={!isChat(current()!.cwd)}><span class="where" title={current()!.cwd}>{fileName(current()!.cwd)}</span></Show>}>
+          <Button variant="ghost" icon="folder" onClick={folder} title={state.folder || "Optional: work in one project"}>{fileName(state.folder) || "Add folder"}</Button>
+        </Show>
+        <Pick up label="Permissions" value={state.mode} choices={MODES} onPick={(v) => choose("mode", v as any)} />
+        <Show when={currentModel()?.reasoning?.supported_efforts?.length}>
+          <Pick up label="Reasoning effort" value={state.effort} onPick={(v) => choose("effort", v)}
+            choices={currentModel().reasoning.supported_efforts.map((x: string) => ({ value: x, label: `Thinking: ${x}` }))} />
+        </Show>
+        <span class="model" title={state.model}>{state.model}</span>
+      </DockTray>
+    </div>
+  );
+}
