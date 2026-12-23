@@ -21,8 +21,9 @@ code, pre { font-family: var(--font-family-mono); font-size: 13px; }
 .app { --left: min(var(--side, 320px), 45vw); display: grid; grid-template: 40px minmax(0, 1fr) / var(--left) minmax(0, 1fr); position: relative; }
 .app.split { grid-template-columns: var(--left) minmax(0, 1fr) min(var(--panel, max(320px, 40vw)), 100vw - var(--left) - 300px); }
 .titlebar { grid-column: 1 / -1; display: flex; align-items: center; user-select: none; }
-.titlebar img { width: 18px; height: 18px; margin-left: 14px; } .titlebar .name { flex: 1; padding: 0 10px; color: var(--dim); font-size: 13px; }
+.titlebar img { width: 18px; height: 18px; margin-left: 14px; } .titlebar .name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; padding: 0 10px; color: var(--dim); font-size: 13px; }
 .titlebar button { display: grid; place-items: center; align-self: stretch; width: 46px; color: var(--dim); }
+.titlebar .export { display: flex; align-items: center; gap: 6px; flex: none; width: auto; padding: 0 12px; font-size: 13px; }
 .titlebar button:hover { background: var(--hover); color: var(--text); } .titlebar .quit:hover { background: #c42b3a; color: #fff; }
 
 aside { position: relative; display: flex; flex-direction: column; min-width: 0; min-height: 0; container-type: inline-size; }
@@ -90,6 +91,7 @@ main.start { background: linear-gradient(rgb(0 0 0 / calc(1 - var(--light, .5)))
 .composer textarea { display: block; width: 100%; min-height: 28px; resize: none; background: none; outline: 0; } .composer textarea::placeholder { color: var(--dim); }
 .go { display: flex; align-items: center; justify-content: flex-end; gap: 6px; } .hint { color: var(--dim); font-size: 13px; font-variant-numeric: tabular-nums; } .mic.on { position: relative; border-radius: 50% !important; background: var(--hot) !important; color: #180700 !important; }
 /* Rings that run outward from the mic, wider and brighter the louder you speak. */
+.end { background: var(--hot) !important; color: #000 !important; }
 .ear { position: relative; display: flex; } .ear i { position: absolute; inset: 0; border-radius: 50%; background: var(--hot); pointer-events: none; animation: ripple 1.8s ease-out infinite; } .ear i:nth-of-type(2) { animation-delay: -.6s; } .ear i:nth-of-type(3) { animation-delay: -1.2s; }
 @keyframes ripple { from { transform: scale(1); opacity: calc(.3 + var(--level) * .5); } to { transform: scale(calc(1.6 + var(--level) * .8)); opacity: 0; } }
 .wave { display: flex; align-items: center; gap: 2px; height: 28px; } .wave i { width: 3px; height: 100%; border-radius: 2px; background: var(--hot); transition: transform 70ms linear; } .wave + .hint { margin: 0 12px 0 4px; }

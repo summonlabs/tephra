@@ -54,7 +54,7 @@ export class Engine {
     };
     await invoke("engine_start", { name: this.name, version, models, model, compact, events });
     await this.request("initialize", {
-      clientInfo: { name: "tephra", title: "Tephra", version: "1.0.0" },
+      clientInfo: { name: "tephra", title: "Tephra", version: "1.1.0" },
       capabilities: { experimentalApi: true, requestAttestation: false },
     });
     await this.send({ method: "initialized" });

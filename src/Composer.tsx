@@ -7,7 +7,7 @@ import { DockShell, DockTray } from "@opencode/ui/dock-surface";
 import { Icon } from "@opencode/ui/icon";
 import { IconButton } from "@opencode/ui/icon-button";
 import { Pick, Tool } from "./parts";
-import { finish, getVoice, quiet, speaking, talk, voice } from "./voice";
+import { finish, getVoice, quiet, sendSpoken, speaking, talk, voice } from "./voice";
 import { choose, current, currentModel, enqueue, findFiles, isChat, newSession, type Queued, sentence, state, stop, submit, unqueue } from "./store";
 
 const MODES = [
@@ -55,8 +55,8 @@ export function Composer() {
   const fill = (value: string) => { setText(value); box.value = value; fit(); box.focus(); };
   const clear = () => { setImages([]); setNote(""); setFiles(null); fill(""); };
   const fail = (e: any) => setNote(sentence(e));
-  const send = () => {
-    if (!ready()) return;
+  const post = () => {
+    if (state.phase !== "ready" || !filled()) return;
     const words = text(), pictures = images();
     submit(words.trim(), pictures).catch((e) => {
       // Nothing was sent, so what was typed comes back.
@@ -65,6 +65,7 @@ export function Composer() {
     });
     clear();
   };
+  const send = () => { if (!speaking()) post(); };
   const queue = () => {
     if (!ready() || !busy()) return;
     enqueue(text().trim(), images());
@@ -130,12 +131,15 @@ export function Composer() {
     };
   };
   const listening = () => voice.stage === "listening";
+  const dictating = () => listening() && !voice.free;
   const MIC = <svg viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-linecap="round" aria-hidden="true"><path d="M8 1.5a2.25 2.25 0 0 0-2.25 2.25v3.5a2.25 2.25 0 0 0 4.5 0v-3.5A2.25 2.25 0 0 0 8 1.5M3.5 7.25a4.5 4.5 0 0 0 9 0M8 11.75v2.75" /></svg>;
+
+  const TALK = <svg viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-linecap="round" stroke-width="1.25" aria-hidden="true"><path d="M2 6.75v2.5M5 4.25v7.5M8 1.75v12.5M11 4.25v7.5M14 6.75v2.5" /></svg>;
 
   const keys = (e: KeyboardEvent) => {
     if (e.isComposing) return;
-    // While you speak, Enter ends the recording and Esc throws it away.
-    if (listening() && (e.key === "Enter" || e.key === "Escape")) { e.preventDefault(); return finish(e.key === "Enter"); }
+    // While you speak, Enter ends the recording and Esc throws it away. Hands-free, Enter sends at once and the mic stays on.
+    if (listening() && (e.key === "Enter" || e.key === "Escape")) { e.preventDefault(); return e.key === "Enter" && voice.free ? sendSpoken() : finish(e.key === "Enter"); }
     const list = files();
     if (list?.length) {
       const step = e.key === "ArrowDown" ? 1 : e.key === "ArrowUp" ? -1 : 0;
@@ -154,7 +158,7 @@ export function Composer() {
   onMount(() => {
     const over = (e: DragEvent) => e.preventDefault();
     const drop = (e: DragEvent) => { e.preventDefault(); add(e.dataTransfer?.files ?? []); };
-    const shortcut = (e: KeyboardEvent) => { if (e.ctrlKey && ["m", "d"].includes(e.key.toLowerCase())) { e.preventDefault(); if (!e.repeat) talk(begin); } };
+    const shortcut = (e: KeyboardEvent) => { const k = e.key.toLowerCase(); if (e.ctrlKey && !e.shiftKey && !e.altKey && ["m", "d", "h"].includes(k)) { e.preventDefault(); if (!e.repeat) talk(begin, post, k === "h"); } };
     addEventListener("keydown", shortcut);
     addEventListener("dragover", over);
     addEventListener("drop", drop);
@@ -205,15 +209,21 @@ export function Composer() {
       <div class="go">
         <Show when={voice.stage === "offer"}><span class="hint">Voice needs a 528 MB download, once.</span><Button onClick={getVoice}>Get it</Button></Show>
         <Show when={voice.stage === "download"}><span class="hint">Getting voice: {Math.round(voice.done / 1e6)} of {Math.round((voice.total || 527_797_280) / 1e6)} MB</span></Show>
-        <Show when={listening()}><span class="wave" aria-hidden="true"><Index each={voice.wave}>{(x) => <i style={{ transform: `scaleY(${0.08 + x() * 0.92})` }} />}</Index></span><span class="hint">Listening {Math.floor(voice.seconds / 60)}:{String(voice.seconds % 60).padStart(2, "0")}</span></Show>
+        <Show when={listening()}><span class="wave" aria-hidden="true"><Index each={voice.wave}>{(x) => <i style={{ transform: `scaleY(${0.08 + x() * 0.92})` }} />}</Index></span><span class="hint">{voice.free ? "Hands-free: pause to send" : `Listening ${Math.floor(voice.seconds / 60)}:${String(voice.seconds % 60).padStart(2, "0")}`}</span></Show>
         <Show when={voice.stage === "writing"}><span class="hint">Writing it down</span></Show>
         <span class="ear" style={{ "--level": `${voice.level}` }}>
-        <Show when={listening()}><i /><i /><i /></Show>
-        <IconButton size="large" variant="ghost-muted" class="mic" classList={{ on: listening() }} icon={MIC} disabled={voice.stage === "download" || voice.stage === "writing"}
-          onClick={() => talk(begin)} aria-label={listening() ? "Stop and write it down" : "Talk"} aria-pressed={listening()} title={listening() ? "Stop and write it down (Enter), or throw it away (Esc)" : "Talk (Ctrl+M or Ctrl+D)"} />
+          <Show when={dictating()}><i /><i /><i /></Show>
+          <IconButton size="large" variant="ghost-muted" class="mic" classList={{ on: dictating() }} icon={MIC} disabled={!!voice.stage && !dictating() && voice.stage !== "offer"}
+            onClick={() => talk(begin, post)} aria-label={dictating() ? "Stop and write it down" : "Talk"} aria-pressed={dictating()} title={dictating() ? "Stop and write it down (Enter), or throw it away (Esc)" : "Talk (Ctrl+M or Ctrl+D)"} />
         </span>
+        <Show when={listening() && voice.free} fallback={
+          <IconButton size="large" variant="ghost-muted" class="free" icon={TALK} disabled={!!voice.stage && voice.stage !== "offer"}
+            onClick={() => talk(begin, post, true)} aria-label="Talk hands-free" title="Talk hands-free (Ctrl+H): the mic stays on and sends when you pause" />
+        }>
+          <Button class="end" onClick={() => finish()} title="Turn the mic off (Ctrl+H)">End</Button>
+        </Show>
         <Show when={busy()} fallback={<IconButton size="large" variant="submit" icon={<Icon name="arrow-up" />} disabled={!ready()} onClick={send} aria-label="Send" title="Send (Enter)" />}>
-          <Show when={filled()} fallback={<IconButton size="large" class="stop" icon={<Icon name="stop" />} onClick={stop} aria-label="Stop" title="Stop (Esc)" />}>
+          <Show when={filled() && !speaking()} fallback={<IconButton size="large" class="stop" icon={<Icon name="stop" />} onClick={stop} aria-label="Stop" title="Stop (Esc)" />}>
             <Button onClick={queue} title="Tab: send after this finishes">Queue</Button>
             <Button variant="contrast" onClick={send} title="Enter: add to the work now">Steer</Button>
           </Show>

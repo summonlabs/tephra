@@ -45,7 +45,9 @@ Each request lists the files it changed. Pages that you are building open in a p
 ## Talk instead of typing
 
 Press Ctrl+M or Ctrl+D, or the mic, to start, and again to stop. The words appear as you speak, and nothing is sent until you send
-it. Esc throws them away. The voice model is
+it. Esc throws them away.
+
+Press Ctrl+H, or the button beside the mic, to talk hands-free: the mic stays on and each message is sent when you pause, a little later if you stop in the middle of a sentence. Press Ctrl+H again, or End, to stop. The voice model is
 [Cohere Transcribe 2 Nano](https://huggingface.co/CohereLabs/cohere-transcribe-2.0-nano), which Tephra downloads once
 (528 MB). It writes 14 languages and uses the one Windows is set to.
 

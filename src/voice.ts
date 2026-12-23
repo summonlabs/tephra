@@ -1,14 +1,20 @@
 // Talking instead of typing: records the microphone and turns it into text on this PC.
 import { Channel, invoke } from "@tauri-apps/api/core";
 import { createStore } from "solid-js/store";
+import { hearing, unfinished } from "./hearing";
 import { sentence } from "./store";
 
 export type Stage = "" | "offer" | "download" | "listening" | "writing";
-export const [voice, set] = createStore({ stage: "" as Stage, done: 0, total: 0, seconds: 0, level: 0, wave: [] as number[], problem: "" });
+export const [voice, set] = createStore({ stage: "" as Stage, free: false, done: 0, total: 0, seconds: 0, level: 0, wave: [] as number[], problem: "" });
 export const speaking = () => voice.stage === "listening" || voice.stage === "writing";
 
 /** The model wants 16,000 samples a second. */
 const RATE = 16_000;
+const PIECE = 1024;
+/** Hands-free sends after this long without a voice, and waits longer when the words stop in the middle of a sentence. */
+const wait = (words: string) => ((unfinished(words) ? 3 : 1.5) * RATE) / PIECE;
+/** How much was said. A new reading may change a word or a comma without anything new being said. */
+const size = (words: string) => words.replace(/[^\p{L}\p{N}]+/gu, "").length;
 /** Past this length the start of a recording is settled, so that each new reading stays quick. */
 const LONG = 20 * RATE;
 /** How many moments of sound the wave shows. */
@@ -37,33 +43,31 @@ function quietest(sound: Float32Array): number {
 }
 
 let end: ((write: boolean) => void) | null = null;
+let hurry = false;
 
-async function listen(begin: () => Write) {
+async function listen(begin: () => Write, post: () => void, free: boolean) {
   const stream = await navigator.mediaDevices.getUserMedia({ audio: { channelCount: 1 } });
   const context = new AudioContext({ sampleRate: RATE });
-  const from = context.createMediaStreamSource(stream), ear = context.createScriptProcessor(1024, 1, 1);
-  let parts: Float32Array[] = [], hush = 0.01, peak = 0.02, heard = 0;
+  const from = context.createMediaStreamSource(stream), ear = context.createScriptProcessor(PIECE, 1, 1);
+  const voiced = hearing();
+  let parts: Float32Array[] = [], count = 0, more = () => {};
   ear.onaudioprocess = (e) => {
     const sound = e.inputBuffer.getChannelData(0).slice();
     parts.push(sound);
-    const loud = Math.sqrt(sound.reduce((n, x) => n + x * x, 0) / sound.length);
-    // Measured between this room's silence and this voice at its loudest, so a quiet microphone moves the wave as much as a loud one.
-    hush = Math.min(loud, hush * 1.01 + 1e-5);
-    // The first half second holds the click of the key that started this, so it neither shows nor counts.
-    if (++heard <= 8) return;
-    // A single knock moves the measure only a little, and speech at its usual loudness stays below the top.
-    peak = Math.max(loud > peak ? peak + (loud - peak) * 0.3 : peak * 0.99, hush * 6, 0.002);
-    const now = Math.min(1, Math.max(0, (loud - hush * 2) / (peak * 1.3 - hush * 2)));
-    // Rises at once and falls slowly, so the ripples follow the voice without flickering.
-    set({ level: Math.max(now, voice.level * 0.85), wave: [...voice.wave, now].slice(-WAVE) });
+    if (voiced.take(sound))
+      // Rises at once and falls slowly, so the ripples follow the voice without flickering.
+      set({ level: Math.max(voiced.level, voice.level * 0.85), wave: [...voice.wave, voiced.level].slice(-WAVE) });
+    // Until somebody speaks, hands-free keeps only the last half second, so the first word is whole.
+    if (free && !voiced.spoken) parts = parts.slice(-8);
+    if (++count % 5 === 0) more();
   };
   from.connect(ear);
   ear.connect(context.destination);
 
-  const write = begin();
-  let settled = "", shown = "", on = true, keep = false;
+  let write: Write | null = null, settled = "", shown = "", on = true, keep = false, whole = false, most = 0, grew = 0;
   const text = (sound: Float32Array) => (sound.length < RATE / 3 ? Promise.resolve("") : invoke<string>("voice_text", sound.slice().buffer, { headers: { language: navigator.language.split("-")[0] } }));
   const read = async () => {
+    write ??= begin();
     const count = parts.length;
     let sound = joined(parts);
     if (sound.length > LONG) {
@@ -76,11 +80,37 @@ async function listen(begin: () => Write) {
     if (words !== shown) write((shown = words));
   };
 
-  set({ stage: "listening", seconds: 0, level: 0, wave: Array(WAVE).fill(0) });
+  hurry = false;
+  set({ stage: "listening", free, seconds: 0, level: 0, wave: Array(WAVE).fill(0) });
   const clock = setInterval(() => set("seconds", voice.seconds + 1), 1000);
   const ended = new Promise<void>((done) => { end = (write) => { on = false; keep = write; done(); }; });
+  // A microphone that is unplugged ends the recording, and what was said stays.
+  stream.getTracks().forEach((t) => (t.onended = () => finish()));
+  const over = () => hurry || voiced.silent >= wait(shown);
   // Reads again and again while you speak. A reading that fails here is made up for by the last one.
-  const live = (async () => { while (on) { await read().catch(() => {}); if (on) await Promise.race([pause(350), ended]); } })();
+  const live = (async () => {
+    while (on) {
+      if (!free) await read().catch(() => {});
+      else if (voiced.spoken) {
+        const asked = hurry, voices = voiced.voices, hushed = voiced.silent >= 5, from = count;
+        let failed = "";
+        await read().catch((e) => { failed = sentence(e); });
+        // New words after a reading that held them all mean somebody was still talking, too softly to be noticed.
+        const added = size(shown) > most + 2;
+        if (added) { most = size(shown); grew = from; }
+        if (whole && added) voiced.silent = 0;
+        // A reading holds every word if it began after the last one was spoken. It then goes out as soon as the pause is long enough.
+        whole = !failed && hushed && voices === voiced.voices;
+        // Noise in the room may sound like a voice for ever, but it adds no words.
+        const stuck = !!shown && from - grew >= wait(shown) + RATE / PIECE;
+        if (on && (stuck || (over() && (whole || asked || failed)))) {
+          if (failed) set("problem", failed); else if (shown) post();
+          parts = parts.slice(-8); settled = shown = ""; most = 0; grew = count; write = null; whole = voiced.spoken = hurry = false;
+        }
+      } else if (hurry) { hurry = false; post(); }
+      if (on) await Promise.race([new Promise<void>((r) => { more = r; }), ended]);
+    }
+  })();
   await ended;
   end = null;
   clearInterval(clock);
@@ -89,29 +119,32 @@ async function listen(begin: () => Write) {
   context.close();
   set({ stage: "writing", level: 0 });
   await live;
-  if (!keep) write("");
-  else try {
+  if (!keep) (write as Write | null)?.("");
+  else if (!free || voiced.spoken) try {
     await read();
-    if (!shown) set("problem", "No words were heard.");
+    if (!shown && !free) set("problem", "No words were heard.");
   } catch (e) {
     set("problem", sentence(e));
   }
   set("stage", "");
 }
 
+/** Hands-free: sends what was said so far without waiting for the pause. */
+export const sendSpoken = () => { hurry = true; };
+
 /** Ends a recording; its words stay unless it is thrown away. */
 export const finish = (write = true) => end?.(write);
 
 let starting = false;
-/** The mic button: starts listening, or stops. Words appear while you speak. */
-export async function talk(begin: () => Write) {
+/** The mic button: starts listening, or stops. Words appear while you speak. Hands-free, the mic stays open and sends whenever you pause. */
+export async function talk(begin: () => Write, post: () => void, free = false) {
   if (voice.stage === "listening") return finish();
   if (voice.stage === "offer") return void set("stage", "");
   if (voice.stage || starting) return;
   starting = true;
   set("problem", "");
   try {
-    if (await invoke<boolean>("voice_ready")) await listen(begin); else set("stage", "offer");
+    if (await invoke<boolean>("voice_ready")) await listen(begin, post, free); else set("stage", "offer");
   } catch (e: any) {
     set("problem", e?.name === "NotFoundError" ? "No microphone was found." : e?.name === "NotAllowedError" ? "Windows is not letting Tephra use the microphone." : e?.name === "NotReadableError" ? "The microphone could not be started." : sentence(e?.message ?? e));
   }
