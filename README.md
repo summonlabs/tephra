@@ -16,7 +16,7 @@ read everything after that again, and a long session can take minutes. Tephra is
   counts up while a prompt is read.
 - **It checks its own work.** A second session looks over finished work and sends it back if something is missing.
 - **It updates with care.** A new Codex is tried on your own model first. Tephra switches only if it passes.
-- **It listens.** Press Ctrl+M and talk. Speech becomes text on your PC, on the processor, so the GPU stays with Basalt.
+- **It listens.** Press Ctrl+M or Ctrl+D and talk. Speech becomes text on your PC, on the processor, so the GPU stays with Basalt.
 
 ## Download
 
@@ -44,7 +44,7 @@ Each request lists the files it changed. Pages that you are building open in a p
 
 ## Talk instead of typing
 
-Press Ctrl+M, or the mic, to start, and again to stop. The words appear as you speak, and nothing is sent until you send
+Press Ctrl+M or Ctrl+D, or the mic, to start, and again to stop. The words appear as you speak, and nothing is sent until you send
 it. Esc throws them away. The voice model is
 [Cohere Transcribe 2 Nano](https://huggingface.co/CohereLabs/cohere-transcribe-2.0-nano), which Tephra downloads once
 (528 MB). It writes 14 languages and uses the one Windows is set to.

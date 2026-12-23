@@ -154,7 +154,7 @@ export function Composer() {
   onMount(() => {
     const over = (e: DragEvent) => e.preventDefault();
     const drop = (e: DragEvent) => { e.preventDefault(); add(e.dataTransfer?.files ?? []); };
-    const shortcut = (e: KeyboardEvent) => { if (e.ctrlKey && e.key.toLowerCase() === "m") { e.preventDefault(); if (!e.repeat) talk(begin); } };
+    const shortcut = (e: KeyboardEvent) => { if (e.ctrlKey && ["m", "d"].includes(e.key.toLowerCase())) { e.preventDefault(); if (!e.repeat) talk(begin); } };
     addEventListener("keydown", shortcut);
     addEventListener("dragover", over);
     addEventListener("drop", drop);
@@ -210,7 +210,7 @@ export function Composer() {
         <span class="ear" style={{ "--level": `${voice.level}` }}>
         <Show when={listening()}><i /><i /><i /></Show>
         <IconButton size="large" variant="ghost-muted" class="mic" classList={{ on: listening() }} icon={MIC} disabled={voice.stage === "download" || voice.stage === "writing"}
-          onClick={() => talk(begin)} aria-label={listening() ? "Stop and write it down" : "Talk"} aria-pressed={listening()} title={listening() ? "Stop and write it down (Enter), or throw it away (Esc)" : "Talk (Ctrl+M)"} />
+          onClick={() => talk(begin)} aria-label={listening() ? "Stop and write it down" : "Talk"} aria-pressed={listening()} title={listening() ? "Stop and write it down (Enter), or throw it away (Esc)" : "Talk (Ctrl+M or Ctrl+D)"} />
         </span>
         <Show when={busy()} fallback={<IconButton size="large" variant="submit" icon={<Icon name="arrow-up" />} disabled={!ready()} onClick={send} aria-label="Send" title="Send (Enter)" />}>
           <Show when={filled()} fallback={<IconButton size="large" class="stop" icon={<Icon name="stop" />} onClick={stop} aria-label="Stop" title="Stop (Esc)" />}>
