@@ -7,6 +7,7 @@ import { Pick, SidePanel } from "./parts";
 import { PanelTabs } from "./PanelTabs";
 import { BAR, change, clampTokens, compactLimit, most, settings, VIEWS } from "./settings";
 import { compactNow, current, currentModel, idle, restartSoon, sentence, state, useAddress } from "./store";
+import { restore } from "./restore";
 import { forget, remote, switchPhone, switchRemote } from "./remote";
 import { goBack, runUpdate, update } from "./update";
 import { Copy } from "./chat";
@@ -132,6 +133,25 @@ function Remote() {
   );
 }
 
+function Restore() {
+  const [sure, setSure] = createSignal(false), [wrong, setWrong] = createSignal("");
+  const go = () => { setSure(false); setWrong(""); restore().catch((e) => setWrong(sentence(e))); };
+  return (
+    <section>
+      <h3>Start over</h3>
+      <div class="card">
+        <Row name="Original settings" hint={WEB ? "Puts the look of Tephra on this device back to how it was at first. The PC's settings stay as they are."
+          : "Puts everything here back to how it was when you first opened Tephra. Your chats stay. Linked devices are removed, and Tephra restarts if it runs as administrator."}>
+          <Show when={sure()} fallback={<Button onClick={() => setSure(true)}>Restore</Button>}>
+            <Button variant="danger" onClick={go}>Restore</Button><Button onClick={() => setSure(false)}>Cancel</Button>
+          </Show>
+        </Row>
+        <Show when={wrong()}><p class="error">{wrong()}</p></Show>
+      </div>
+    </section>
+  );
+}
+
 export function SettingsPanel() {
   const [wrong, setWrong] = createSignal("");
   const address = async (url: string) => {
@@ -152,6 +172,10 @@ export function SettingsPanel() {
         <Show when={!WEB}><section>
           <h3>Use this PC</h3>
           <div class="card"><Admin /></div>
+        </section></Show>
+        <Show when={!WEB}><section>
+          <h3>Window</h3>
+          <div class="card"><Toggle name="Close to tray" hint="Closing the window leaves Tephra running beside the clock, so work goes on and your phone stays connected. Right-click its icon there to quit." on={settings.tray} set={(v) => change("tray", v)} /></div>
         </section></Show>
         <Show when={!WEB}><Remote /></Show>
         <section>
@@ -184,6 +208,7 @@ export function SettingsPanel() {
           </Row>
           </div>
         </section>
+        <Restore />
       </div>
     </SidePanel>
   );

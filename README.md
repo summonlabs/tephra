@@ -49,6 +49,9 @@ Only devices you have linked get in, and you can remove one at any time. Both sw
 connection is plain http, meant for your own Wi-Fi at home. Phones give their microphone only to https pages, so on the phone
 use the mic of its keyboard.
 
+Turn on **Close to tray** in Settings, and closing the window leaves Tephra running beside the clock. Work goes on and the phone
+stays connected. Click its icon, or start Tephra again, to bring the window back; right-click the icon to quit.
+
 With Local address on, Tephra also opens in a browser on the PC, at `http://127.0.0.1:7777`. A script can send it a message there:
 
 ```powershell

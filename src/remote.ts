@@ -3,6 +3,7 @@ import { Channel, deeds, invoke, OPEN, WEB } from "./bridge";
 import { createStore } from "solid-js/store";
 import { change, settings } from "./settings";
 import { newSession, open, sentence, state, stop, submit } from "./store";
+import { notify } from "./notify";
 import { share } from "./sync";
 
 export const [remote, setRemote] = createStore({ link: "", phone: "", error: "", asking: false, knocks: [] as Knock[] });
@@ -18,7 +19,10 @@ function knock(k: Omit<Knock, "until"> & { left: number }) {
   const now = { id: k.id, name: k.name, number: k.number, until: Date.now() + k.left * 1000 }, at = remote.knocks.findIndex((x) => x.id === k.id);
   if (at >= 0) return void (remote.knocks[at].number !== k.number && setRemote("knocks", at, now));
   // No more than a few at a time, so that nobody can fill the window with them.
-  if (remote.knocks.length < 3) setRemote("knocks", (a) => [...a, now]);
+  if (remote.knocks.length >= 3) return;
+  setRemote("knocks", (a) => [...a, now]);
+  // The number is typed in the window, which may be in the tray or behind others.
+  notify("", `${k.name} wants to link to Tephra`, "Click here and type the number it shows.");
 }
 export function admit(k: Knock, yes: boolean) {
   setRemote("knocks", (a) => a.filter((x) => x.id !== k.id));
@@ -95,7 +99,7 @@ export async function openRemote() {
   quit = share();
 }
 
-async function again() {
+export async function again() {
   quit?.();
   quit = undefined;
   setRemote({ link: "", phone: "", error: "" });

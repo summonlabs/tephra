@@ -11,6 +11,7 @@ mod links;
 mod logs;
 mod relay;
 mod remote;
+mod tray;
 mod notify;
 mod patch;
 mod voice;
@@ -22,10 +23,18 @@ fn main() {
     if let (Some("--computer"), Some(folder)) = (std::env::args().nth(1).as_deref(), std::env::args_os().nth(2)) {
         return computer::serve(folder.into());
     }
-    if admin::hand_over() {
+    let context = tauri::generate_context!();
+    if tray::wake(&context.config().identifier) || admin::hand_over() {
         return;
     }
     tauri::Builder::default()
+        .on_window_event(|window, event| {
+            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                if tray::closing(window.app_handle()) {
+                    api.prevent_close();
+                }
+            }
+        })
         .plugin(tauri_plugin_dialog::init())
         .plugin(links::init())
         .manage(codex::Engine::default())
@@ -73,6 +82,7 @@ fn main() {
             links::forget_pages,
             links::explore,
             notify::notify,
+            tray::tray,
             remote::remote_start,
             remote::remote_stop,
             remote::remote_let_in,
@@ -83,7 +93,7 @@ fn main() {
             voice::voice_download,
             voice::voice_text
         ])
-        .build(tauri::generate_context!())
+        .build(context)
         .expect("Tephra could not start")
         .run(|app, event| {
             if let RunEvent::Exit = event {

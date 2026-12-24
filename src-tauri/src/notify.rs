@@ -5,7 +5,7 @@ use tauri::AppHandle;
 #[cfg(windows)]
 #[tauri::command(async)]
 pub fn notify(app: AppHandle, session: String, title: String, body: String) -> Result<(), String> {
-    use tauri::{Emitter, Manager};
+    use tauri::Emitter;
     use tauri_winrt_notification::Toast;
 
     let id = app.config().identifier.clone();
@@ -15,10 +15,7 @@ pub fn notify(app: AppHandle, session: String, title: String, body: String) -> R
         .title(&title)
         .text1(&body)
         .on_activated(move |_| {
-            if let Some(window) = handle.get_webview_window("main") {
-                let _ = window.unminimize();
-                let _ = window.set_focus();
-            }
+            crate::tray::show(&handle);
             let _ = handle.emit("notification-clicked", &session);
             Ok(())
         })

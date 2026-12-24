@@ -194,7 +194,7 @@ const parts = {
     same("a message goes back into the phone's box", draft?.text, "hello from the phone"); same("and not into the PC's", await js(`document.querySelector("textarea").value`), ""); await check("and that can be undone", (await seen((x) => x.parts.extra.undo)) && !(await call("undoEdit")).error && await seen((x) => x.chat === v.chat));
     await call("choose", "mode", "ask"); await call("submit", "ask: Write-Output allowed", []); const asked = await seen((x) => x.asks.length, 20000); await check("a request for permission shows", !!asked); await call("decide", { id: asked?.asks[0]?.id }, "accept"); await check("and can be given", await seen((x) => !x.busy && x.said.at(-1).text === "Done asking.", 20000)); await call("choose", "mode", "full");
     await call("change", "reopen", true); await check("settings can be changed", (await saved()).reopen === true); await call("change", "reopen", false);
-    for (const [name, ...args] of [["change", "phone", true], ["change", { devices: [] }], ["change", "zoom", 200], ["invoke", "set_admin", { on: true }], ["invoke", "engine_send", {}], ["constructor"], ["open", "nowhere"]]) await check(`${name} ${args.map((a) => JSON.stringify(a)).join(" ")} is refused`, !!(await call(name, ...args)).error);
+    for (const [name, ...args] of [["change", "view", "detailed"], ["change", "phone", true], ["change", { devices: [] }], ["change", "zoom", 200], ["invoke", "set_admin", { on: true }], ["invoke", "engine_send", {}], ["constructor"], ["open", "nowhere"]]) await check(`${name} ${args.map((a) => JSON.stringify(a)).join(" ")} is refused`, !!(await call(name, ...args)).error);
     await check("the whole chat can be saved", /hello from the phone/.test((await call("invoke", "session_text", { id: v.chat, title: "x" })).value));
     same("a file of the interface comes", await fetch(url).then((r) => r.text()).then((t) => /<div id="root">/.test(t)), true); for (const path of ["/Cargo.toml", "/..%2f..%2fCargo.toml", "/C:/Windows/win.ini"]) await check("no file of the PC does", await fetch(url + path).then((r) => r.text()).then((t) => !t || /<div id="root">/.test(t)), path);
     const phone = () => js(`[...document.querySelectorAll(".settings .link code")][1]?.textContent ?? ""`), mine = "a1".repeat(24), knock = async (key = mine, mark = { "X-Tephra": "1" }) => fetch(`${at}/state?since=0`, { headers: { ...mark, Authorization: `Bearer ${key}` } }).then((r) => r.status, () => 0);
@@ -209,13 +209,38 @@ const parts = {
     await link(shown === "111 111" ? "222222" : "111111"); await check("a wrong number links nothing", /not the number/.test(await read(".knock")) && (await knock()) === 401); await link(shown.replace(" ", "")); await goes(".knock", 2000); same("the right one links it", await knock(), 200); same("another web page cannot use it", await knock(mine, {}), 403);
     same("another device is still out", await knock("b2".repeat(24)), 401); await appears(".knock", 3000); await click(".knock button=Don't link"); same("Don't link keeps it out", await knock("b2".repeat(24)), 401); await sleep(400); await check("and it is not asked about again", !(await has(".knock")));
     for (const bad of ["k", "function key() { [native code] }", "z".repeat(48)]) same("only a real key is taken", await knock(bad), 400);
-    await reload(); await ready(); await sleep(500); same("it stays linked after a restart", await knock(), 200); await settings(); await click(".settings button=Remove"); await sleep(200); same("Remove shuts it out", await knock(), 401); await appears(".knock", 3000); const next = await number(mine); await check("with a number that was not used before", next !== shown, next); await link(shown); same("the used one is worth nothing", await knock(), 401); await link(next); same("and it can link again", await knock(), 200);
+    await reload(); await ready(); await sleep(500); same("it stays linked after a restart", await knock(), 200); await settings(); await click(".settings button=Remove"); await sleep(200); same("Remove shuts it out", await knock(), 401); await appears(".knock", 3000); const next = await number(mine); await check("with a number that was not used before", next !== shown, next); await link(shown); same("the used one is worth nothing", await knock(), 401); await link(next); same("and it can link again", await knock(), 200); const two = ["d4".repeat(24), "e5".repeat(24)], numbers = [await number(two[0]), await number(two[1])]; await appears(".knock", 3000); for (const n of numbers) await link(n); same("two devices link one after the other", [await knock(two[0]), await knock(two[1])].join(), "200,200");
      same("this PC's still works", (await ask("state?since=0")).status, 200);
     await flip("Phone too"); await until(`document.querySelectorAll(".settings .link code").length === 1`, 5000); await sleep(300); same("off shuts phones out", await knock(), 0); same("but not this PC", (await ask("state?since=0")).status, 200);
     await flip("Phone too"); await until(`document.querySelectorAll(".settings .link code").length === 2`, 5000); const told = await fetch(`${await phone()}/state?since=0&page=9`, { headers: { "X-Tephra": "1", Authorization: `Bearer ${"c3".repeat(24)}` } }).then((r) => r.json());
     await check("the device is told the time left", told.left > 110 && told.left <= 120, told.left); await appears(".knock", 3000); await check("and the PC counts down too", /^[12]:\d\d$/.test(await read(".knock .left span")), await read(".knock .left span")); await click(".knock button=Don't link"); await flip("Phone too"); await sleep(400);
     await reload(); await ready(); await check("the address survives a restart", await seen((x) => x.ready));
     await settings(); await appears(".settings .link code", 5000); await flip(); await sleep(700); await check("off means unreachable", await fetch(url).then(() => false, () => true)); await closePanel();
+  },
+  async tray() {
+    await js(`localStorage.settings = JSON.stringify({ ...JSON.parse(localStorage.settings), remote: true, tray: true })`); await reload(); await ready(); await settings(); await appears(".settings .link code", 5000);
+    // The address is read from this very window. Another Tephra must never get what is sent here.
+    const url = await read(".settings .link code"); await closePanel(); const H = { "X-Tephra": "1" };
+    const model = await fetch(`${url}/state?since=0`, { headers: H }).then((r) => r.json()).then((r) => r.parts.base.model); if (model !== "stand-in-30b") throw new Error(`${url} is not the test copy`);
+    /** How a long answer reaches another device. */
+    const stream = async () => {
+      await fetch(`${url}/do`, { method: "POST", headers: H, body: '{"do":"new"}' }); await sleep(400);
+      await fetch(`${url}/do`, { method: "POST", headers: H, body: '{"do":"send","text":"slow: 60"}' });
+      let since = 0, run = "", last = 0, gap = 0, count = 0;
+      for (const end = Date.now() + 15000; Date.now() < end; ) {
+        const r = await fetch(`${url}/state?since=${since}&run=${run}`, { headers: H }).then((x) => x.json()); ({ version: since, run } = r);
+        const text = Object.values(r.parts).find((v) => v?.type === "agentMessage")?.text; if (!text) continue;
+        const now = Date.now(); if (last) gap = Math.max(gap, now - last); last = now; count++;
+        if (text.includes("word59")) return { gap, count, done: true };
+      }
+      return { gap, count, done: false };
+    };
+    const open = await stream(); await check("an answer streams with the window open", open.done && open.gap < 600, JSON.stringify(open));
+    await click('[aria-label="Close"]'); await sleep(1200); await check("closing leaves Tephra running", await fetch(`${url}/state?since=0`, { headers: H }).then((r) => r.ok, () => false));
+    const hidden = await stream(); await check("and answers stream as fast in the tray", hidden.done && hidden.gap < 600 && hidden.count > open.count / 2, JSON.stringify({ open, hidden })); console.log("  open", JSON.stringify(open), "in the tray", JSON.stringify(hidden));
+    if (args.includes("--long")) { await sleep(6.5 * 60_000); const late = await stream(); await check("also after minutes in the tray", late.done && late.gap < 600, JSON.stringify(late)); console.log("  after 6.5 minutes", JSON.stringify(late)); }
+    const again = await w.second(); same("starting it again opens no second one", again, "exited 0");
+    await js(`localStorage.settings = JSON.stringify({ address: "http://127.0.0.1:9911" })`); await reload(); await ready();
   },
   async asking() {
     await inProject(); await mode("Ask first");
@@ -332,6 +357,10 @@ const parts = {
     for (const [typed, want] of [["120", "120"], ["999", "200"], ["10", "70"], ["100", "100"]]) { await enter('[aria-label="Text size"]', typed); await sleep(250); same(`text size ${typed}`, await value("Text size"), want); if (typed !== "10") await layout(`text ${want}%`); }
     await reload(); await ready(); await settings(); same("settings are kept", await value("Text size"), "100");
     await check("the context length row never shows code", !/[{}]|undefined|NaN/.test(await read(".settings")));
+    await js(`localStorage.settings = JSON.stringify({ ...JSON.parse(localStorage.settings), view: "detailed", zoom: 130, checker: true, reopen: true, remote: true, compactBy: "percent", compactAt: 50, pinned: ["kept"], bar: { speed: false } })`); await reload(); await ready(); await settings();
+    await click(".settings button=Restore"); await layout("restore"); await click(".settings button=Cancel"); same("Cancel changes nothing", (await saved()).zoom, 130); await click(".settings button=Restore"); await click(".settings button=Restore"); await sleep(1500);
+    const back = await saved(); same("restoring puts everything back", JSON.stringify([back.view, back.zoom, back.checker, back.reopen, back.remote, back.compactBy, back.bar.speed, back.address, back.computer]), JSON.stringify(["folded", 100, false, false, false, "", true, "", false])); same("but the pinned chats stay", back.pinned[0], "kept"); same("and permissions ask again", await js("localStorage.mode"), "ask");
+    await js(`localStorage.settings = JSON.stringify({ address: "http://127.0.0.1:9911" })`); await reload(); await ready();
   },
   async context() {
     const held = async () => (await read(".stats")).match(/(\S+) of 131k/)?.[1];
@@ -356,6 +385,9 @@ const parts = {
     for (let k = 0; k < 7; k++) { await js(`document.querySelectorAll(".kind > [data-slot=collapsible-trigger]")[${k}].click()`); await sleep(60); } await check("every kind opens", (await js(`document.querySelectorAll(".kind[data-expanded]").length`)) === 7);
     await js(`document.querySelector(".kind .part [data-slot=collapsible-trigger]").click()`); await check("a part shows its text", await until(`(document.querySelector(".kind .part .output")?.innerText.length ?? 0) > 20 && document.querySelector(".kind .part .output").innerText !== "Reading…"`));
     await click(".stats"); await check("the numbers close it", !(await has(".context"))); await click('[aria-label="All sessions"]'); await check("the bars open All sessions", await has(".side-panel [role=tab][aria-selected=true]=All sessions")); await appears(".days"); await layout("all sessions");
+    if (!(await has(".bars.days"))) await click('[aria-label="All sessions"]'); await appears(".bars.days", 5000); const said = () => read(".readout"), now = await said(), day = (n) => `.bars.days button:nth-child(${n})`;
+    await js(`document.querySelectorAll(".bars.days button")[4].click()`); await sleep(150); const picked = await said(); await check("a day that is clicked shows", picked !== now, picked); await hover(".readout"); await sleep(200); same("and stays when the mouse leaves", await said(), picked); await check("it is marked", await has(day(5) + ".on"));
+    await js(`document.querySelectorAll(".bars.days button")[4].click()`); await sleep(150); same("another click lets it go", await said(), now);
     await check("today is counted", !/: 0 read/.test(await read(".days + .readout")), await read(".days + .readout")); await click(".side-panel [role=tab]=Context"); await check("tabs switch", await appears(".kind")); await closePanel(); await check("the cross closes", !(await has(".side-panel")));
   },
   async compacting() {
@@ -408,7 +440,7 @@ try {
   await w.launch(hears); await appears("aside", 15000); await reload();
   if (only.length && !only.includes("start")) { await js(`localStorage.settings = JSON.stringify({ address: "http://127.0.0.1:9911" })`); await reload(); await ready(); }
   for (const [name, run] of Object.entries(parts)) {
-    if (only.length ? !only.includes(name) : name === "voice") continue;
+    if (only.length ? !only.includes(name) : name === "voice" || name === "tray") continue;
     if (name !== "start" && !(await saved()).address?.includes("9911")) throw new Error("Not on the pretend Basalt, so the test stops here.");
     part = name; const t = Date.now(), errors = pageErrors.length;
     try { await run(); } catch (e) { await check("ran to the end", false, e.message); await closePanel().catch(() => {}); Object.assign(b, { up: true, refuse: 0, images: true, context: 131072, model: "stand-in-30b" }); }

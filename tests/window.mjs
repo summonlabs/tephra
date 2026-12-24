@@ -50,8 +50,17 @@ const STUBS = `(() => {
   };
 })()`;
 
+/** Never beside a Tephra in use: a test could reach that one, whose model may act on the PC. */
+function alone() {
+  const others = execFileSync("powershell.exe", ["-NoProfile", "-Command", "Get-CimInstance Win32_Process -Filter \"name='tephra.exe'\" | ForEach-Object { \"$($_.ProcessId) $($_.ExecutablePath)\" }"]).toString().split(/\r?\n/)
+    // One that runs as administrator does not tell its path. It is not the test copy either.
+    .filter((l) => l.trim() && !l.toLowerCase().includes("\\target\\ui\\debug\\"));
+  if (others.length) throw new Error("Tephra is open. Tests run only while it is closed.");
+}
+
 /** With a sound file, the window hears that file in place of the microphone. */
 export async function launch(hears) {
+  alone();
   const exe = fs.readdirSync(path.join(root, "src-tauri/target/ui/debug")).find((f) => /^tephra.*\.exe$/i.test(f));
   app = spawn(path.join(root, "src-tauri/target/ui/debug", exe), [], { stdio: "ignore", env: { ...process.env, WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS: `--remote-debugging-port=${PORT} --disable-features=CalculateNativeWinOcclusion --mute-audio${hears ? ` --use-fake-device-for-media-stream --use-file-for-fake-audio-capture=${hears}` : ""}` } });
   let page;
@@ -120,3 +129,11 @@ export const type = async (text) => { await cmd("Input.insertText", { text }); a
 /** Replaces what a box holds, as a person would: click, select all, type, Enter. */
 export async function enter(s, text, last = "Enter") { await click(s); await key("a", CTRL); await js("document.execCommand('selectAll')"); if (text) await type(text); else await key("Backspace"); if (last) await key(last); await sleep(120); }
 export async function say(text, how = "Enter") { await click("textarea"); await type(text); if (how) await key(how); }
+/** Starts the test copy once more, and says what became of that. */
+export async function second() {
+  const exe = fs.readdirSync(path.join(root, "src-tauri/target/ui/debug")).find((f) => /^tephra.*\.exe$/i.test(f));
+  const other = spawn(path.join(root, "src-tauri/target/ui/debug", exe), [], { stdio: "ignore" });
+  const end = await Promise.race([new Promise((r) => other.once("exit", (code) => r(`exited ${code}`))), sleep(6000).then(() => "still running")]);
+  if (end === "still running") other.kill();
+  return end;
+}

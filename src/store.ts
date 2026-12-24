@@ -72,11 +72,12 @@ const blank = (id: string, cwd: string): Session => ({
 
 // Streamed text is collected and applied once per frame, so a fast model never floods the window.
 const pending = new Map<string, { thread: string; item: string; field: string; text: string }>();
-let frame = 0;
+let frame = 0, late = 0;
 
 function flush() {
   cancelAnimationFrame(frame);
-  frame = 0;
+  clearTimeout(late);
+  frame = late = 0;
   if (!pending.size) return;
   const parts = [...pending.values()];
   pending.clear();
@@ -92,8 +93,8 @@ function append(p: any, field: string) {
   const have = pending.get(key);
   if (have) have.text += p.delta;
   else pending.set(key, { thread: p.threadId, item: p.itemId, field, text: p.delta });
-  // Hidden windows get no frames, so fall back to a timer there.
-  frame ||= document.hidden ? (setTimeout(flush, 200), 1) : requestAnimationFrame(flush);
+  // A window that is hidden or in the tray gets no frames, and does not always know it. A timer does it there.
+  if (!frame && !late) { frame = requestAnimationFrame(flush); late = window.setTimeout(flush, 100); }
 }
 
 /** Reasoning arrives as text pieces; keep it as one string like every other streamed field. */
@@ -694,6 +695,9 @@ function stopHere() {
   if (s?.turn) engine.request("turn/interrupt", { threadId: s.id, turnId: s.turn }).catch((e) => set("sessions", s.id, "error", sentence(e)));
 }
 
+/** Whether nobody can see the numbers: the window is hidden and no other device is let in. */
+const unseen = () => document.hidden && !settings.remote;
+
 /** Basalt's record of recent requests, newest first. */
 export type Request = {
   id: string; time: number; duration_s: number; finish: string; prompt_tokens: number; reused: number; output_tokens: number;
@@ -711,7 +715,7 @@ let from: { id: number; at: number; done: number } | null = null;
 const BLINK = 600;
 let seen = { id: 0, at: 0 };
 export async function pollReading() {
-  if (state.phase !== "ready" || document.hidden) return;
+  if (state.phase !== "ready" || unseen()) return;
   try {
     const rows = await invoke<any[]>("basalt_slots");
     const row = rows.find((r) => r.state === "prefill");
@@ -729,7 +733,7 @@ export async function pollReading() {
 }
 
 export async function pollSpeed() {
-  if (WEB || state.phase !== "ready" || document.hidden) return;
+  if (WEB || state.phase !== "ready" || unseen()) return;
   try {
     const m = await invoke<any>("basalt_metrics");
     const requests: Request[] = [...(m.requests ?? [])].sort((a, b) => b.time - a.time);

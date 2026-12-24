@@ -194,6 +194,8 @@ const DAYS = 14;
 function Everything() {
   const [all] = createResource(() => invoke<{ sessions: number; hours: Record<string, number[]> }>("all_sessions"));
   const [over, setOver] = createSignal<number | null>(null);
+  /** The day that was clicked, which stays until another one is or it is clicked again. */
+  const [chosen, setChosen] = createSignal("");
   const days = createMemo(() => {
     const map = new Map<string, number[]>();
     for (const [hour, v] of Object.entries(all()?.hours ?? {})) {
@@ -207,7 +209,8 @@ function Everything() {
   });
   const total = (i: number) => sum(Object.values(all()?.hours ?? {}), (v) => v[i]);
   const top = createMemo(() => Math.max(1, ...days().map((d) => d.v[0] + d.v[2])));
-  const shown = () => days()[over() ?? DAYS - 1];
+  const place = () => days().findIndex((d) => d.day.toDateString() === chosen());
+  const shown = () => days()[over() ?? (place() < 0 ? DAYS - 1 : place())];
   return (
     <Show when={all()} fallback={<p class="note">{all.error ? String(all.error) : "Reading every session…"}</p>}>
       <section>
@@ -221,7 +224,9 @@ function Everything() {
         <h3>Tokens per day <span>last {DAYS} days</span></h3>
         <div class="bars days" onPointerLeave={() => setOver(null)}>
           <For each={days()}>{(d, i) => (
-            <button aria-label={`${d.day.toDateString()}, ${n(d.v[0] + d.v[2])} tokens`} onPointerEnter={() => setOver(i())} onFocus={() => setOver(i())} onBlur={() => setOver(null)}>
+            <button aria-label={`${d.day.toDateString()}, ${n(d.v[0] + d.v[2])} tokens`} aria-pressed={place() === i()} classList={{ on: place() === i() }}
+              onPointerEnter={() => setOver(i())} onFocus={() => setOver(i())} onBlur={() => setOver(null)}
+              onClick={() => { setOver(null); setChosen(place() === i() ? "" : d.day.toDateString()); }}>
               <div style={{ height: `${((d.v[0] + d.v[2]) / top()) * 100}%`, background: "var(--k0)" }} />
             </button>
           )}</For>

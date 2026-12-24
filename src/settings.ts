@@ -15,7 +15,7 @@ export const BAR = [
   { value: "prefill", label: "Prefill speed" }, { value: "gpu", label: "GPU memory" },
 ] as const;
 
-const DEFAULTS = {
+export const DEFAULTS = {
   view: "folded",
   /** Which number was typed decides what stays fixed when a model with another context length is loaded. */
   compactBy: "" as "" | "percent" | "tokens",
@@ -32,6 +32,8 @@ const DEFAULTS = {
   sidebar: 0,
   panel: 0,
   address: "",
+  /** Whether closing the window leaves Tephra running beside the clock. */
+  tray: false,
   /** Whether Tephra can also be used from a browser on this PC. */
   remote: false,
   /** Whether devices the user allows may use it too, over the home network. */
@@ -45,10 +47,10 @@ const DEFAULTS = {
 const saved = JSON.parse(localStorage.settings ?? "{}");
 export const [settings, put] = createStore({ ...DEFAULTS, ...saved, bar: { ...DEFAULTS.bar, ...saved.bar } });
 
-/** What each device keeps for itself, as it depends on its screen. */
-export const OWN = ["zoom", "brightness", "sidebar", "panel"] as const;
+/** What each device keeps for itself: how the chat looks there. */
+export const OWN = ["view", "zoom", "brightness", "sidebar", "panel"] as const;
 /** What another device may not change. */
-const LOCKED = ["remote", "phone", "devices"];
+const LOCKED = ["tray", "remote", "phone", "devices"];
 const keep = (...args: any[]) => {
   (put as any)(...args);
   localStorage.settings = JSON.stringify(unwrap(settings));
@@ -61,7 +63,8 @@ const changeFar = far("change", (...args: any[]) => {
 export const change: typeof put = ((...args: any[]) => {
   // It shows at once, and the window's word follows.
   keep(...args);
-  if (WEB && !(OWN as readonly string[]).includes(args[0])) Promise.resolve(changeFar(...args) as unknown).catch((e) => console.warn(e));
+  const names = typeof args[0] === "string" ? [args[0]] : Object.keys(args[0] ?? {});
+  if (WEB && !names.every((n) => (OWN as readonly string[]).includes(n))) Promise.resolve(changeFar(...args) as unknown).catch((e) => console.warn(e));
 }) as any;
 
 /** Codex never waits past 90% of the context, and below this a session would do little but compact. */

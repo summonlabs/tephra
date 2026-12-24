@@ -35,8 +35,9 @@ function Knocks() {
     setWrong(false);
     if (digits.length < 6) return;
     const found = remote.knocks.find((k) => k.number.replace(/\D/g, "") === digits);
-    if (found) return void admit(found, true);
+    // Another device may be waiting too, so the box is empty for its number.
     box.value = "";
+    if (found) return void admit(found, true);
     setWrong(true);
   };
   return (
@@ -130,6 +131,7 @@ export function App() {
     if (WEB) document.documentElement.style.setProperty("zoom", `${settings.zoom / 100}`);
     else getCurrentWebview().setZoom(settings.zoom / 100).catch(() => {});
   });
+  createEffect(() => { const on = settings.tray; if (!WEB) invoke("tray", { on }).catch((e) => console.error(e)); });
   // On a phone the list and the panels cover the chat, so choosing something uncovers it again.
   createEffect(on(() => [state.active, state.fresh, panel()], () => setMenu(false), { defer: true }));
 
