@@ -64,7 +64,8 @@ Press Ctrl+H, or the button beside the mic, to talk hands-free: the mic stays on
 
 Press Ctrl+U, or **Use this PC** under the message box, and the model can see your screen, click, drag, scroll and type. It
 works through the Windows controller of [NVIDIA NOCA](https://github.com/NVIDIA/NOCA), which Tephra downloads once (79 MB),
-and needs a model that can see images.
+and needs a model that can see images. It can do several actions in one go, stops to look when something gets in the way, and
+knows a remembered button again when the window has another size.
 
 It is off until you turn it on. In Ask first, Tephra asks before each click and key press; in Auto and Full it does not, and
 the model can then use any app. For apps that run as administrator, turn on Run as administrator in Settings; the commands

@@ -37,11 +37,55 @@ impl Patch {
         None
     }
 
+    pub fn parts(&self) -> (usize, usize, &[u8]) { (self.wide, self.high, &self.pixels) }
+
+    /// The same button in a window of another size.
+    pub fn resized(&self, by_x: f64, by_y: f64) -> Option<Self> {
+        let (wide, high) = ((self.wide as f64 * by_x).round() as usize, (self.high as f64 * by_y).round() as usize);
+        if wide < 8 || high < 6 { return None; }
+        Patch::new(shrink(&self.pixels, self.wide, self.high, wide, high), wide, high)
+    }
+
+    /// The middle of the place that looks most like it, for a picture that was resized and so never matches exactly.
+    pub fn find_like(&self, picture: &[u8], wide: usize, high: usize) -> Option<(usize, usize)> {
+        if wide < self.wide || high < self.high { return None; }
+        let spot = |n: &usize| (n / self.wide * wide + n % self.wide) * 4;
+        let probes: Vec<(usize, &[u8])> = self.probes.iter().map(|n| (spot(n), &self.pixels[n * 4..n * 4 + 4])).collect();
+        let count = self.wide * self.high;
+        let mut best = (count * 80 / 100, None);
+        for y in 0..=high - self.high {
+            for x in 0..=wide - self.wide {
+                let start = (y * wide + x) * 4;
+                let mut off = 0;
+                if probes.iter().any(|(o, p)| { off += !close(&picture[start + o..], p, 70) as usize; off > 7 }) { continue; }
+                let same = (0..count).filter(|n| close(&picture[start + spot(n)..], &self.pixels[n * 4..], 60)).count();
+                if same > best.0 { best = (same, Some((x + self.wide / 2, y + self.high / 2))); }
+            }
+        }
+        best.1
+    }
+
     fn matches(&self, picture: &[u8], wide: usize, start: usize) -> bool {
         let count = self.wide * self.high;
         let same = (0..count).filter(|n| close(&picture[start + (n / self.wide * wide + n % self.wide) * 4..], &self.pixels[n * 4..], 24)).count();
         same * 100 >= count * 96
     }
+}
+
+/// A smaller copy of a picture, each pixel the average of those it stands for.
+pub fn shrink(from: &[u8], wide: usize, high: usize, to_wide: usize, to_high: usize) -> Vec<u8> {
+    let mut to = vec![0; to_wide * to_high * 4];
+    for y in 0..to_high {
+        let (top, end) = (y * high / to_high, ((y + 1) * high / to_high).max(y * high / to_high + 1).min(high));
+        for x in 0..to_wide {
+            let (left, stop) = (x * wide / to_wide, ((x + 1) * wide / to_wide).max(x * wide / to_wide + 1).min(wide));
+            let mut sum = [0u32; 3];
+            for j in top..end { for i in left..stop { for c in 0..3 { sum[c] += from[(j * wide + i) * 4 + c] as u32; } } }
+            let n = ((end - top) * (stop - left)).max(1) as u32;
+            for c in 0..3 { to[(y * to_wide + x) * 4 + c] = (sum[c] / n) as u8; }
+        }
+    }
+    to
 }
 
 /// How much of two equally large pictures differs, from 0 to 1.
@@ -85,5 +129,17 @@ mod tests {
         assert!(Patch::new(cut(&scene(None), (50, 60)), 60, 24).is_none());
         assert_eq!(change(&scene(None), &scene(None)), 0.0);
         assert!(change(&scene(None), &scene(Some((50, 60)))) > 0.005);
+    }
+
+    #[test]
+    fn a_button_is_found_in_a_window_of_another_size() {
+        let button = Patch::new(cut(&scene(Some((50, 60))), (50, 60)), 60, 24).unwrap();
+        for (wide, high) in [(280, 210), (200, 150), (332, 249)] {
+            let by = wide as f64 / 400.0;
+            let small = button.resized(by, by).unwrap();
+            let (x, y) = small.find_like(&shrink(&scene(Some((233, 111))), 400, 300, wide, high), wide, high).unwrap();
+            assert!((x as f64 - 263.0 * by).abs() < 3.0 && (y as f64 - 123.0 * by).abs() < 3.0, "{x} {y} at {by}");
+            assert_eq!(small.find_like(&shrink(&scene(None), 400, 300, wide, high), wide, high), None);
+        }
     }
 }

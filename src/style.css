@@ -141,3 +141,4 @@ main { position: relative; } .find-bar { position: absolute; top: 8px; right: 20
 .latest { position: relative; z-index: 4; height: 0; display: flex; justify-content: center; } .latest button { position: absolute; bottom: 10px; border-radius: 50%; } .latest svg { rotate: 180deg; }
 .went-back { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding-bottom: 8px; color: var(--dim); font-size: 13px; }
 .send { background: var(--hot) !important; color: #180700 !important; opacity: 1 !important; text-shadow: none !important; } .send:hover:not(:disabled) { background: #ff8a57 !important; }
+.sending { margin-right: 6px; }

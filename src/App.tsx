@@ -20,7 +20,7 @@ import { IconButton } from "@opencode/ui/icon-button";
 import { Composer } from "./Composer";
 import { Sidebar, Start } from "./Sidebar";
 import { TitleBar } from "./TitleBar";
-import { type Approval, connect, current, decide, followModel, isFix, newSession, open, pollReading, pollSpeed, state } from "./store";
+import { type Approval, connect, current, decide, followModel, isFix, newSession, open, pollReading, pollSpeed, sentCount, state } from "./store";
 
 function Ask(p: { a: Approval }) {
   return (
@@ -41,12 +41,19 @@ function Ask(p: { a: Approval }) {
 export function App() {
   let scroller!: HTMLDivElement;
   let content!: HTMLDivElement;
-  let pinned = true;
+  let pinned = true, lastTop = 0;
   const [far, setFar] = createSignal(false), [finding, setFinding] = createSignal(false);
-  const scrolled = () => {
+  const howFar = () => {
     const below = scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight;
-    pinned = below < 60;
     setFar(below > Math.max(400, scroller.clientHeight));
+    return below;
+  };
+  const scrolled = () => {
+    const below = howFar();
+    // Only the reader going up stops the following. New text arriving also moves the end away, and that must not.
+    if (below < 60) pinned = true;
+    else if (scroller.scrollTop < lastTop - 2) pinned = false;
+    lastTop = scroller.scrollTop;
   };
   const latest = () => scroller.scrollTo({ top: scroller.scrollHeight, behavior: "smooth" });
   /** To the message above or below the one at the top of the view. Past the last one is the end. */
@@ -70,8 +77,9 @@ export function App() {
     lookForUpdate();
     const updates = setInterval(lookForUpdate, 6 * 3600_000);
     // Follow new output only while the reader is at the bottom.
-    const watch = new ResizeObserver(() => pinned && scroller.scrollTo(0, scroller.scrollHeight));
+    const watch = new ResizeObserver(() => { if (pinned) scroller.scrollTo(0, scroller.scrollHeight); howFar(); });
     watch.observe(content);
+    watch.observe(scroller);
     const keys = (e: KeyboardEvent) => {
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "n") { e.preventDefault(); newSession(); }
       if (e.ctrlKey && !e.shiftKey && !e.altKey && e.key.toLowerCase() === "e") { e.preventDefault(); if (!e.repeat) invoke("explore", { folder: current()?.cwd ?? state.folder }).catch(() => {}); }
@@ -84,7 +92,8 @@ export function App() {
     const clicks = onNotificationClick((id) => state.sessions[id] && open(id));
     onCleanup(() => { clearInterval(timer); clearInterval(follow); clearInterval(updates); watch.disconnect(); removeEventListener("keydown", keys); removeEventListener("click", copyCode); clicks.then((off) => off()); });
   });
-  createEffect(on(() => state.active, () => { pinned = true; setFar(false); setFinding(false); closeChanges(); }));
+  createEffect(on(() => state.active, () => { pinned = true; lastTop = 0; setFar(false); setFinding(false); closeChanges(); }));
+  createEffect(on(sentCount, () => { pinned = true; requestAnimationFrame(() => scroller.scrollTo(0, scroller.scrollHeight)); }, { defer: true }));
   createEffect(() => { getCurrentWebview().setZoom(settings.zoom / 100).catch(() => {}); });
 
   return (

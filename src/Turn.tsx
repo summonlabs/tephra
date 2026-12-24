@@ -122,7 +122,7 @@ function Steps(p: { items: Item[] }) {
 function gist(items: Item[]): string {
   const looks = items.filter((i) => i.type === "commandExecution").map(look);
   const reads = new Set(looks.flatMap((l) => l.reads).filter((r) => r !== "files")).size, ran = looks.filter((l) => l.other).length;
-  const acts = items.filter((i) => i.type === "mcpToolCall" && i.server === "computer").length;
+  const acts = items.filter((i) => i.type === "mcpToolCall" && i.server === "computer").reduce((n, i) => n + (i.arguments?.steps?.length ?? 1), 0);
   return [reads && `read ${many(reads, "file")}`, ran && `ran ${many(ran, "command")}`, acts && `used the screen ${many(acts, "time")}`].filter(Boolean).join(", ");
 }
 
@@ -258,6 +258,7 @@ export function Turn(p: { id: string; last: boolean }) {
           <Asked text={prompt()!.content.map((c: any) => c.text ?? "").filter(Boolean).join("\n")} />
         </div>
         <div class="acts mine">
+          <Show when={prompt()!.local || prompt()!.failed}><span class="sending" classList={{ minus: !!prompt()!.failed }}>{prompt()!.failed ? "Not sent" : "Sending…"}</span></Show>
           <Show when={sent()}><time title={new Date(sent()).toLocaleString()}>{ago(sent(), now())}</time></Show>
           <Copy text={() => textOf(prompt()!)} label="Copy message" />
           <Show when={first() && !current()?.turn}>

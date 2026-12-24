@@ -56,6 +56,7 @@ needs it, do not write scripts that click or take pictures of the screen: ask th
 /// Older notes in a session may say that the tools are gone, and every summary carries that on.
 const SCREEN: &str = " Use this PC is switched on: the mcp__computer tools see and use the user's screen. They work now, whatever earlier \
 messages or summaries in this session say. Use them for everything on the screen and never your own scripts for clicks, keys or pictures. \
+When you know the next two or more actions, do them in one call of steps instead of one at a time. \
 You run inside the window titled Tephra. Its square Stop button ends your own work, so never press it; End only turns the microphone off.";
 
 fn instructions(screen: bool) -> String {

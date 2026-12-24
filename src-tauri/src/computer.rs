@@ -4,18 +4,18 @@
 use base64::{prelude::BASE64_STANDARD, Engine};
 use image::codecs::jpeg::JpegEncoder;
 use serde_json::{json, Value};
-use std::{fs, io::{BufRead, Write}, net::TcpListener, path::{Path, PathBuf}, process::{Child, Command, Stdio}, sync::{atomic::{AtomicBool, Ordering}, mpsc, Arc, Mutex}, thread::{sleep, JoinHandle}, time::{Duration, Instant}};
-use crate::patch::{change, Patch};
+use std::{collections::HashSet, fs, hash::{DefaultHasher, Hash, Hasher}, io::{BufRead, Write}, net::TcpListener, path::{Path, PathBuf}, process::{Child, Command, Stdio}, sync::{atomic::{AtomicBool, Ordering}, mpsc, Arc, Mutex}, thread::{sleep, JoinHandle}, time::{Duration, Instant}};
+use crate::patch::{change, shrink, Patch};
 use tauri::{ipc::Channel, AppHandle, Manager};
 use ureq::tls::{Certificate, RootCerts, TlsConfig, TlsProvider};
 use windows_sys::Win32::{
     Foundation::{CloseHandle, HANDLE, LPARAM, POINT, RECT},
     Graphics::Gdi::*,
-    System::JobObjects::*,
+    System::{JobObjects::*, Threading::{OpenProcess, QueryFullProcessImageNameW, PROCESS_QUERY_LIMITED_INFORMATION}},
     UI::{
         HiDpi::{SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2},
         Input::KeyboardAndMouse::{GetAsyncKeyState, SendInput, INPUT, INPUT_KEYBOARD, INPUT_MOUSE, KEYEVENTF_KEYUP, MOUSEEVENTF_LEFTUP, VK_CONTROL, VK_LBUTTON, VK_LWIN, VK_MENU, VK_SHIFT},
-        WindowsAndMessaging::{AllowSetForegroundWindow, DrawIconEx, GetCursorInfo, GetCursorPos, GetForegroundWindow, GetIconInfo, CURSORINFO, CURSOR_SHOWING, DI_NORMAL, ICONINFO, MONITORINFOF_PRIMARY, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, IsWindow, SetForegroundWindow, WindowFromPoint, ASFW_ANY},
+        WindowsAndMessaging::{AllowSetForegroundWindow, GetAncestor, GetClientRect, GA_ROOT, DrawIconEx, GetCursorInfo, GetCursorPos, GetForegroundWindow, GetIconInfo, CURSORINFO, CURSOR_SHOWING, DI_NORMAL, ICONINFO, MONITORINFOF_PRIMARY, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, IsWindow, SetForegroundWindow, WindowFromPoint, ASFW_ANY},
     },
 };
 
@@ -90,6 +90,10 @@ const KEY_GAP: u64 = 15;
 /// after the last action serves for the next one, unless it is older than this.
 const FRESH: Duration = Duration::from_secs(20);
 /// How long a click or a key is held, in milliseconds. A game looks at the mouse once per frame and misses a shorter one.
+const STEPS: usize = 10;
+const PAUSED: Duration = Duration::from_secs(8);
+/// What the controller needs between two actions of one request.
+const GAP: Duration = Duration::from_millis(60);
 const HOLD: u64 = 80;
 /// The most text typed at once, so that it ends well before the controller gives up after two minutes.
 const TYPED: usize = 2000;
@@ -105,7 +109,7 @@ impl From<Fault> for String { fn from(f: Fault) -> String { match f { Fault::Ref
 struct Controller { child: Child, line: Line, secrets: PathBuf, hold: Option<fs::File>, job: isize }
 
 /// What the model saw last: which screen, where it lies on the desktop, how much it was shrunk and which window was in front.
-struct Seen { screen: usize, x: f64, y: f64, width: f64, height: f64, scale: f64, front: usize }
+struct Seen { screen: usize, x: f64, y: f64, width: f64, height: f64, scale: f64, front: usize, lies: [f64; 4], look: Vec<u8> }
 
 type Answer = Result<Value, Fault>;
 struct Computer {
@@ -122,6 +126,8 @@ struct Computer {
     /// The user pressed Stop, or Codex is gone.
     stopped: Arc<AtomicBool>,
     buttons: Vec<Button>,
+    /// Where the last click was, and how many in a row there changed nothing.
+    dull: (f64, f64, u8),
 }
 
 /// The controller's job, so that Stop can end it in the middle of an action.
@@ -370,8 +376,50 @@ fn owner(window: usize) -> u32 {
     id
 }
 
-/// A button the model clicked once and wants pressed whenever it shows up in the same program.
-struct Button { name: String, program: u32, looks: Vec<Patch> }
+/// The file name of the program a window belongs to. It stays the same when the program is started again.
+fn program(window: usize) -> String {
+    let mut path = [0u16; 1024];
+    let mut size = path.len() as u32;
+    unsafe {
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, owner(window));
+        if handle.is_null() { return String::new(); }
+        if QueryFullProcessImageNameW(handle, 0, path.as_mut_ptr(), &mut size) == 0 { size = 0; }
+        CloseHandle(handle);
+    }
+    String::from_utf16_lossy(&path[..size as usize]).rsplit('\\').next().unwrap_or_default().to_lowercase()
+}
+/// The inside of a window, without its title bar and edges, on the desktop.
+fn inside(window: usize) -> [i32; 4] {
+    unsafe {
+        let mut r: RECT = std::mem::zeroed();
+        let mut at = POINT { x: 0, y: 0 };
+        GetClientRect(window as _, &mut r);
+        ClientToScreen(window as _, &mut at);
+        [at.x, at.y, r.right.max(1), r.bottom.max(1)]
+    }
+}
+
+/// A button the model clicked once and wants pressed whenever it shows up in the same program. The size of the window
+/// it was in is kept, because a game draws everything larger or smaller with its window.
+struct Button { name: String, program: String, size: [i32; 2], looks: Vec<Patch> }
+
+/// Remembered buttons outlast a restart, so they are kept beside the controller.
+fn load_buttons(folder: &Path) -> Vec<Button> {
+    let kept: Value = folder.parent().and_then(|f| fs::read(f.join("buttons.json")).ok()).and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+    kept.as_array().into_iter().flatten().filter_map(|b| {
+        let looks: Vec<Patch> = b["looks"].as_array()?.iter().filter_map(|l| {
+            let (wide, high, pixels) = (l[0].as_u64()? as usize, l[1].as_u64()? as usize, BASE64_STANDARD.decode(l[2].as_str()?).ok()?);
+            if pixels.len() == wide.checked_mul(high)?.checked_mul(4)? { Patch::new(pixels, wide, high) } else { None }
+        }).collect();
+        if looks.is_empty() { return None; }
+        Some(Button { name: b["name"].as_str()?.into(), program: b["program"].as_str()?.into(), size: [b["size"][0].as_i64()?.max(1) as i32, b["size"][1].as_i64()?.max(1) as i32], looks })
+    }).collect()
+}
+fn save_buttons(folder: &Path, buttons: &[Button]) {
+    let list: Vec<Value> = buttons.iter().map(|b| json!({ "name": b.name, "program": b.program, "size": b.size,
+        "looks": b.looks.iter().map(|l| { let (wide, high, pixels) = l.parts(); json!([wide, high, BASE64_STANDARD.encode(pixels)]) }).collect::<Vec<_>>() })).collect();
+    if let Some(to) = folder.parent() { let _ = fs::write(to.join("buttons.json"), json!(list).to_string()); }
+}
 
 impl Computer {
     /// Starts the controller in the background, unless it runs.
@@ -414,10 +462,17 @@ impl Computer {
         unsafe { GetCursorPos(&mut tip); }
         let (x, y) = ((tip.x - place[0]) as f64 / scale, (tip.y - place[1]) as f64 / scale);
         let mouse = if x >= 0.0 && y >= 0.0 && x < width as f64 && y < height as f64 { format!(" The tip of the mouse is at {x:.0}, {y:.0}.") } else { String::new() };
-        self.seen = Some(Seen { screen: at, x: place[0] as f64, y: place[1] as f64, width: width as f64, height: height as f64, scale, front });
+        let r = self::place(front);
+        let lies = [(r[0] - place[0]) as f64 / scale, (r[1] - place[1]) as f64 / scale, r[2] as f64 / scale, r[3] as f64 / scale];
+        let mut lay = format!(" The window in front is at {:.0}, {:.0} and {:.0} x {:.0} in size.", lies[0], lies[1], lies[2], lies[3]);
+        if let Some(s) = self.seen.as_ref().filter(|s| s.front == front && s.screen == at && s.lies.iter().zip(lies).any(|(a, b)| (a - b).abs() > 3.0)) {
+            let (by_x, by_y) = (lies[2] / s.lies[2], lies[3] / s.lies[3]);
+            lay += &format!(" It moved or changed size since your last picture. If everything in it grew or shrank with it, what was at x, y is now near x * {by_x:.3} + {:.0}, y * {by_y:.3} + {:.0}.", lies[0] - s.lies[0] * by_x, lies[1] - s.lies[1] * by_y);
+        }
+        self.seen = Some(Seen { lies, screen: at, x: place[0] as f64, y: place[1] as f64, width: width as f64, height: height as f64, scale, front, look: copy(place, width as i32, height as i32) });
         Ok(json!([
             { "type": "image", "mimeType": "image/jpeg", "data": BASE64_STANDARD.encode(jpeg) },
-            { "type": "text", "text": format!("Screen {} of {}, {width} x {height} pixels.{mouse} {IN_FRONT} {}", at + 1, screens.len(), title(front)) }
+            { "type": "text", "text": format!("Screen {} of {}, {width} x {height} pixels.{mouse}{lay} {IN_FRONT} {}", at + 1, screens.len(), title(front)) }
         ]))
     }
 
@@ -465,7 +520,11 @@ impl Computer {
     }
 
     /// Returns what went wrong, in words, or nothing.
-    fn carry(&mut self, action: Value, times: usize) -> Result<String, String> {
+    fn carry(&mut self, action: Value, times: usize) -> Result<String, String> { self.carry_all(&vec![action; times]) }
+
+    /// Several at once cost the controller a single picture of the desktop, which takes it longer than most actions.
+    fn carry_all(&mut self, actions: &[Value]) -> Result<String, String> {
+        let Some(action) = actions.first() else { return Ok(String::new()) };
         // Windows drops clicks and keys for a program with more rights than ours, and tells nobody.
         let point = action["target"]["point"].as_object().or(action["from"]["point"].as_object()).map(|p| POINT { x: p["x"].as_f64().unwrap_or(0.0) as i32, y: p["y"].as_f64().unwrap_or(0.0) as i32 });
         let owner = owner(point.map_or_else(front, |p| unsafe { WindowFromPoint(p) as usize }));
@@ -479,18 +538,18 @@ impl Computer {
             None => None,
         }.unwrap_or_default();
         let kept = self.state.take().filter(|(_, at)| at.elapsed() < FRESH).map(|(id, _)| id);
-        let takes = SETTLE + match action["action"].as_str() {
-            Some("type_text") => Duration::from_millis(KEY_GAP) * action["text"].as_str().map_or(0, |t| t.chars().count()) as u32,
-            Some("drag") => Duration::from_millis(action["duration_ms"].as_u64().unwrap_or(800)) * times as u32,
+        let takes = SETTLE + GAP * (actions.len() as u32 - 1) + actions.iter().map(|a| match a["action"].as_str() {
+            Some("type_text") => Duration::from_millis(KEY_GAP) * a["text"].as_str().map_or(0, |t| t.chars().count()) as u32,
+            Some("drag") => Duration::from_millis(a["duration_ms"].as_u64().unwrap_or(800)),
             Some("hold_key") => Duration::from_millis(HOLD),
             _ => Duration::ZERO,
-        };
+        }).sum::<Duration>();
         let mut again = kept.is_some();
         let mut state = match kept { Some(id) => id, None => line.picture()? };
         loop {
             let (tell, told) = mpsc::channel();
             let mut watch = Watch::new();
-            let (to, body, began) = (line.clone(), json!({ "state_id": state, "deadline_ms": 120_000, "actions": vec![&action; times] }), Instant::now());
+            let (to, body, began) = (line.clone(), json!({ "state_id": state, "deadline_ms": 120_000, "actions": actions }), Instant::now());
             std::thread::spawn(move || tell.send(to.call("/actions", Some(&body))));
             // A refusal comes at once. Otherwise the action is done by the time the window has settled, and the controller
             // only takes its own picture, which it can finish while the model thinks.
@@ -526,9 +585,12 @@ impl Computer {
         looks.push(look());
         let looks: Vec<Patch> = looks.into_iter().flatten().collect();
         if looks.is_empty() { return Ok(format!("{name} was not remembered: there is nothing to recognise at that point. ")); }
-        let program = owner(unsafe { WindowFromPoint(POINT { x: at("x"), y: at("y") }) as usize });
-        self.buttons.retain(|b| b.name != name);
-        self.buttons.push(Button { name: name.into(), program, looks });
+        let window = unsafe { GetAncestor(WindowFromPoint(POINT { x: at("x"), y: at("y") }), GA_ROOT) as usize };
+        let (program, [_, _, wide, high]) = (program(window), inside(window));
+        self.buttons.retain(|b| b.name != name || b.program != program);
+        if self.buttons.len() >= 60 { self.buttons.remove(0); }
+        self.buttons.push(Button { name: name.into(), program, size: [wide, high], looks });
+        save_buttons(&self.folder, &self.buttons);
         Ok(format!("{name} is remembered. "))
     }
 
@@ -536,20 +598,33 @@ impl Computer {
     fn wait(&mut self, seconds: f64, names: &[&str]) -> Result<Value, String> {
         /// How much of the window has to change within a second, for example by a message that opens.
         const MUCH: f64 = 0.06;
-        for name in names {
-            if !self.buttons.iter().any(|b| b.name == *name) { return Err(format!("No button is remembered as {name}. Click it once with remember.")); }
+        if !names.is_empty() {
+            let program = program(front());
+            let known: Vec<&str> = self.buttons.iter().filter(|b| b.program == program).map(|b| b.name.as_str()).collect();
+            if let Some(name) = names.iter().find(|n| !known.contains(n)) {
+                let known = if known.is_empty() { String::new() } else { format!(" Remembered in this app: {}.", known.join(", ")) };
+                return Err(format!("No button is remembered as {name} in the app in front. Click it once with remember.{known}"));
+            }
         }
+        self.wake()?;
         let limit = Duration::from_secs_f64(seconds.clamp(1.0, 120.0));
         let began = Instant::now();
         let first = front();
         let mut seen: Vec<(Instant, Vec<u8>)> = vec![];
         let (mut stirred, mut still): (Option<Instant>, Instant) = (None, Instant::now());
+        // A paused game may still blink, but it soon shows only what it has shown before. One that runs shows something new.
+        let mut shown = HashSet::new();
+        let mut fresh = Instant::now();
         let (mut presses, mut idle, mut last): (Vec<&str>, usize, Option<(i32, i32)>) = (vec![], 0, None);
         let why = loop {
             if self.stopped.load(Ordering::Relaxed) { return Err("Stopped.".into()); }
             if began.elapsed() >= limit { break "the time was up"; }
             let (window, now) = glance();
             if window != first { break "another window came to the front"; }
+            let mut sum = DefaultHasher::new();
+            now.hash(&mut sum);
+            if shown.insert(sum.finish()) { fresh = Instant::now(); }
+            if !names.is_empty() && fresh.elapsed() >= PAUSED { break "nothing new had shown for 8 seconds. The app is probably paused or waits for you, so do not just wait again"; }
             // One that is still moving is pressed only once it has come to rest.
             let found = if names.is_empty() { None } else { self.look_for(window, names) };
             if let Some((name, x, y)) = found {
@@ -559,8 +634,9 @@ impl Computer {
                     if !note.is_empty() { return self.show(&note); }
                     presses.push(name);
                     idle = if change(&now, &glance().1) < 0.001 { idle + 1 } else { 0 };
-                    if idle == 3 { break "pressing the button changes nothing"; }
+                    if idle == 3 { break "pressing the button changed nothing, so try a key such as enter instead"; }
                     seen.clear();
+                    fresh = Instant::now();
                     (stirred, last) = (None, None);
                     continue;
                 }
@@ -588,12 +664,25 @@ impl Computer {
     }
 
     fn look_for<'a>(&self, window: usize, names: &[&'a str]) -> Option<(&'a str, i32, i32)> {
-        let program = owner(window);
+        let program = program(window);
         let wanted: Vec<_> = names.iter().filter_map(|n| self.buttons.iter().find(|b| b.name == *n && b.program == program).map(|b| (*n, b))).collect();
         if wanted.is_empty() { return None; }
-        let at = place(window);
+        let at = inside(window);
         let picture = copy(at, at[2], at[3]);
-        wanted.into_iter().find_map(|(name, b)| b.looks.iter().find_map(|l| l.find(&picture, at[2] as usize, at[3] as usize)).map(|(x, y)| (name, at[0] + x as i32, at[1] + y as i32)))
+        // As it was first, which is also right for an app that keeps its size when its window changes. Then by proportion.
+        let exact = wanted.iter().find_map(|(name, b)| b.looks.iter().find_map(|l| l.find(&picture, at[2] as usize, at[3] as usize)).map(|(x, y)| (*name, at[0] + x as i32, at[1] + y as i32)));
+        exact.or_else(|| wanted.iter().find_map(|(name, b)| {
+            let by = (at[2] as f64 / b.size[0] as f64, at[3] as f64 / b.size[1] as f64);
+            if b.size == [at[2], at[3]] || (by.0 / by.1 - 1.0).abs() > 0.05 { return None; }
+            // Compared at the smaller of the two sizes, where neither has more detail than the other.
+            let found = if by.0 < 1.0 {
+                b.looks.iter().filter_map(|l| l.resized(by.0, by.1)).find_map(|l| l.find_like(&picture, at[2] as usize, at[3] as usize))
+            } else {
+                let small = shrink(&picture, at[2] as usize, at[3] as usize, b.size[0] as usize, b.size[1] as usize);
+                b.looks.iter().find_map(|l| l.find_like(&small, b.size[0] as usize, b.size[1] as usize)).map(|(x, y)| ((x as f64 * by.0) as usize, (y as f64 * by.1) as usize))
+            };
+            found.map(|(x, y)| (*name, at[0] + x as i32, at[1] + y as i32))
+        }))
     }
 
     /// Whether an action was carried out. Keeps the controller's picture from after it for the next one.
@@ -609,40 +698,110 @@ impl Computer {
         Err(if status == "refused" { Fault::Refused(why) } else { Fault::Broken(why) })
     }
 
+    /// Whether a point no longer looks as it did in the last picture, for example because a message covers it.
+    fn differs(&self, a: &Value) -> bool {
+        let (Some(s), Some(x), Some(y)) = (&self.seen, a["x"].as_f64(), a["y"].as_f64()) else { return false };
+        let Some(at) = screens().get(s.screen).copied() else { return true };
+        let (wide, high) = (s.width as usize, s.height as usize);
+        let now = copy(at, wide as i32, high as i32);
+        let (left, top) = ((x as usize).saturating_sub(24).min(wide.saturating_sub(48)), (y as usize).saturating_sub(10).min(high.saturating_sub(20)));
+        let part = |p: &[u8]| (top..(top + 20).min(high)).flat_map(|j| p[(j * wide + left) * 4..(j * wide + (left + 48).min(wide)) * 4].to_vec()).collect::<Vec<u8>>();
+        change(&part(&s.look), &part(&now)) > 0.5
+    }
+
+    /// Several actions the model already knows, one after another, with one picture at the end.
+    fn steps(&mut self, list: &[Value]) -> Result<Value, String> {
+        if list.is_empty() || list.len() > STEPS { return Err(format!("Give 1 to {STEPS} steps.")); }
+        let mut last: Option<(f64, f64)> = None;
+        let mut why = String::new();
+        let mut done = 0;
+        // Steps that belong together go to the controller at once: a click and what is typed there, or many clicks on one spot.
+        while done < list.len() && why.is_empty() {
+            if self.stopped.load(Ordering::Relaxed) { return Err("Stopped.".into()); }
+            let (mut group, mut size, mut note) = (vec![], 0, String::new());
+            for a in &list[done..] {
+                let at = a["x"].as_f64().zip(a["y"].as_f64());
+                // The mouse changes how a button looks, so the spot it was just used on is not compared.
+                let near = at.zip(last).is_some_and(|((x, y), (p, q))| (x - p).abs() < 40.0 && (y - q).abs() < 40.0);
+                if size > 0 && ((at.is_some() && !near) || a["later"] == true || !a["remember"].is_null()) { break; }
+                if done + size > 0 && a["later"] != true && !near && self.differs(a) { why = "what is there looks different from your last picture. ".into(); break; }
+                match self.plan(a["do"].as_str().unwrap_or_default(), a) {
+                    Ok((action, times, said)) => { group.extend(vec![action; times]); note += &said; size += 1; }
+                    // Perhaps the steps before it still have to bring its window to the front.
+                    Err(_) if size > 0 => break,
+                    Err(e) => { why = format!("{e} "); break; }
+                }
+                last = at.or(last);
+            }
+            if size == 0 { break; }
+            match self.carry_all(&group) {
+                Ok(fault) if fault.is_empty() => done += size,
+                Ok(fault) => why = fault,
+                Err(e) => why = format!("{e} "),
+            }
+        }
+        let note = if done == list.len() { format!("All {done} steps done. ") } else { format!("Did {done} of {} steps, then stopped at step {}: {why}", list.len(), done + 1) };
+        self.show(&note)
+    }
+
+    /// Two clicks on one spot that change nothing are enough to say so. Keys often do what a click there does not.
+    fn dulled(&mut self, a: &Value, before: &(usize, Vec<u8>)) -> &'static str {
+        let (x, y) = (a["x"].as_f64().unwrap_or(0.0), a["y"].as_f64().unwrap_or(0.0));
+        let now = glance();
+        let same = now.0 == before.0 && change(&before.1, &now.1) < 0.01;
+        let near = (x - self.dull.0).abs() < 60.0 && (y - self.dull.1).abs() < 40.0;
+        self.dull = (x, y, if !same { 0 } else if near { self.dull.2 + 1 } else { 1 });
+        if self.dull.2 < 2 { "" } else { "Clicking here has changed almost nothing, more than once. If that is not what you expected, do not click it again: try a key, such as enter or escape. " }
+    }
+
     fn run(&mut self, name: &str, a: &Value) -> Result<Value, String> {
         if name != "see" && name != "wait" { self.step_back(); }
-        let words = |k: &str| a[k].as_str().filter(|s| !s.is_empty()).ok_or(format!("{k} is missing."));
-        let focused = json!({ "focused": true });
         match name {
             "see" => self.see(a["screen"].as_u64()),
-            // A drag that ends where it starts is a click that is held. The controller's own click is over too soon for games.
-            "click" => {
-                let target = self.point(a, "x", "y")?;
-                let hold = a["hold"].as_u64().unwrap_or(HOLD).clamp(HOLD, 10_000);
-                let note = match a["remember"].as_str().map(str::trim).filter(|n| !n.is_empty()) { Some(name) => self.remember(name, &target)?, None => String::new() };
-                let mut done = self.act(json!({ "action": "drag", "from": target, "to": target, "button": a["button"].as_str().unwrap_or("left"), "duration_ms": hold, "steps": 2 }), a["count"].as_u64().unwrap_or(1).clamp(1, 3) as usize)?;
-                done[1]["text"] = json!(note + done[1]["text"].as_str().unwrap_or_default());
-                Ok(done)
-            }
             "wait" => self.wait(a["seconds"].as_f64().unwrap_or(30.0), &[]),
             "wait_and_press" => {
                 let names: Vec<&str> = a["buttons"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
                 if names.is_empty() { return Err("buttons is missing.".into()); }
                 self.wait(a["seconds"].as_f64().unwrap_or(30.0), &names)
             }
-            "move" => { let target = self.point(a, "x", "y")?; self.act(json!({ "action": "move_pointer", "target": target }), 1) }
-            "drag" => { let (from, to) = (self.point(a, "x", "y")?, self.point(a, "to_x", "to_y")?); self.act(json!({ "action": "drag", "from": from, "to": to }), 1) }
-            "scroll" => { let target = self.point(a, "x", "y")?; self.act(json!({ "action": "scroll", "target": target, "direction": words("direction")?, "amount": a["amount"].as_u64().unwrap_or(5).clamp(1, 100) }), 1) }
+            "steps" => { self.dull.2 = 0; self.steps(a["steps"].as_array().map_or(&[][..], |l| l)) }
+            _ => {
+                let before = (name == "click").then(glance);
+                let (action, times, mut note) = self.plan(name, a)?;
+                let mut done = self.act(action, times)?;
+                if let Some(before) = before { note += self.dulled(a, &before); } else { self.dull.2 = 0; }
+                done[1]["text"] = json!(note + done[1]["text"].as_str().unwrap_or_default());
+                Ok(done)
+            }
+        }
+    }
+
+    /// What the controller has to do for one action, how many times, and a remark for the model.
+    fn plan(&mut self, name: &str, a: &Value) -> Result<(Value, usize, String), String> {
+        let words = |k: &str| a[k].as_str().filter(|s| !s.is_empty()).ok_or(format!("{k} is missing."));
+        let focused = json!({ "focused": true });
+        let once = |action: Value| Ok((action, 1, String::new()));
+        match name {
+            // A drag that ends where it starts is a click that is held. The controller's own click is over too soon for games.
+            "click" => {
+                let target = self.point(a, "x", "y")?;
+                let hold = a["hold"].as_u64().unwrap_or(HOLD).clamp(HOLD, 10_000);
+                let note = match a["remember"].as_str().map(str::trim).filter(|n| !n.is_empty()) { Some(name) => self.remember(name, &target)?, None => String::new() };
+                Ok((json!({ "action": "drag", "from": target, "to": target, "button": a["button"].as_str().unwrap_or("left"), "duration_ms": hold, "steps": 2 }), a["count"].as_u64().unwrap_or(1).clamp(1, 3) as usize, note))
+            }
+            "move" => once(json!({ "action": "move_pointer", "target": self.point(a, "x", "y")? })),
+            "drag" => once(json!({ "action": "drag", "from": self.point(a, "x", "y")?, "to": self.point(a, "to_x", "to_y")? })),
+            "scroll" => once(json!({ "action": "scroll", "target": self.point(a, "x", "y")?, "direction": words("direction")?, "amount": a["amount"].as_u64().unwrap_or(5).clamp(1, 100) })),
             "type" => {
                 let text = words("text")?;
                 if text.chars().count() > TYPED { return Err(format!("Type at most {TYPED} characters at a time.")); }
                 self.meant(a, &[])?;
-                self.act(json!({ "action": "type_text", "target": focused, "text": text, "interval_ms": KEY_GAP }), 1)
+                once(json!({ "action": "type_text", "target": focused, "text": text, "interval_ms": KEY_GAP }))
             }
             "press" => {
                 let keys: Vec<String> = words("keys")?.split('+').map(|k| k.trim().to_lowercase()).filter(|k| !k.is_empty()).collect();
                 self.meant(a, &keys)?;
-                self.act(if keys.len() == 1 { json!({ "action": "hold_key", "target": focused, "key": keys[0], "duration_ms": HOLD }) } else { json!({ "action": "hotkey", "target": focused, "keys": keys }) }, 1)
+                once(if keys.len() == 1 { json!({ "action": "hold_key", "target": focused, "key": keys[0], "duration_ms": HOLD }) } else { json!({ "action": "hotkey", "target": focused, "keys": keys }) })
             }
             _ => Err(format!("There is no tool named {name}.")),
         }
@@ -666,6 +825,11 @@ fn tools() -> Value {
         tool("click", "Clicks a point on the user's real screen.", json!({ "what": { "type": "string", "description": "What is at that point, in a few words. The user is asked with it" }, "x": x, "y": y, "button": { "type": "string", "enum": ["left", "right", "middle"] }, "count": { "type": "integer", "description": "2 for a double click" }, "hold": { "type": "integer", "description": "Milliseconds to keep the button down, up to 10000, for buttons that count on while they are held" }, "remember": { "type": "string", "description": "A name for this button, such as OK, if it will come back. wait_and_press then presses it by itself" } }), &["what", "x", "y"]),
         tool("wait", &format!("Waits until something visibly changes in the window in front, such as a message that opens, or until the time is up. Use it in place of sleeping or looking again and again. {LONG}"), json!({ "seconds": seconds }), &["seconds"]),
         tool("wait_and_press", &format!("Like wait, but presses remembered buttons by itself whenever they show up, and goes on waiting. Use it for messages you have seen before and always answer the same way: click their button once with remember, then let this do it. {LONG}"), json!({ "seconds": seconds, "buttons": { "type": "array", "items": { "type": "string" }, "description": "Names given with remember" } }), &["seconds", "buttons"]),
+        tool("steps", &format!("Does up to {STEPS} actions one after another and shows the screen once, at the end. It saves several seconds per action, so use it whenever you already know the next two or more, such as filling in a form, a menu you have used before, or closing a message and going on. Every point is one in your last picture. It stops by itself and tells you where if something is not as you saw it. {LONG}"), json!({ "steps": { "type": "array", "minItems": 1, "maxItems": STEPS, "items": { "type": "object", "required": ["do"], "additionalProperties": false, "properties": {
+            "do": { "type": "string", "enum": ["click", "type", "press", "scroll", "drag", "move"] }, "what": { "type": "string", "description": "For click: what is at that point, in a few words" }, "x": x, "y": y, "to_x": x, "to_y": y,
+            "button": { "type": "string", "enum": ["left", "right", "middle"] }, "count": { "type": "integer" }, "hold": { "type": "integer" }, "text": { "type": "string" }, "keys": { "type": "string" }, "window": window,
+            "direction": { "type": "string", "enum": ["up", "down", "left", "right"] }, "amount": { "type": "integer" },
+            "later": { "type": "boolean", "description": "True if this only shows up after an earlier step, so it is not in your last picture" } } } } }), &["steps"]),
         tool("move", "Moves the mouse to a point without clicking, for example to open a menu or a tip.", json!({ "x": x, "y": y }), &["x", "y"]),
         tool("drag", "Drags from one point to another.", json!({ "x": x, "y": y, "to_x": x, "to_y": y }), &["x", "y", "to_x", "to_y"]),
         tool("scroll", "Scrolls at a point.", json!({ "x": x, "y": y, "direction": { "type": "string", "enum": ["up", "down", "left", "right"] }, "amount": { "type": "integer", "description": "Wheel steps, 5 if left out" } }), &["x", "y", "direction"]),
@@ -679,7 +843,8 @@ pub fn serve(folder: PathBuf) {
     let running = Running::default();
     // Points are real pixels, whatever size Windows shows things at.
     unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2); }
-    let mut computer = Computer { folder, controller: None, starting: None, seen: None, state: None, pending: None, running: running.clone(), stopped: Arc::default(), buttons: vec![] };
+    let buttons = load_buttons(&folder);
+    let mut computer = Computer { folder, controller: None, starting: None, seen: None, state: None, pending: None, running: running.clone(), stopped: Arc::default(), dull: (0.0, 0.0, 0), buttons };
     let stop = computer.stopped.clone();
     // Requests are read here while one is carried out, so that Stop reaches it at once.
     let now: Arc<Mutex<Option<Value>>> = Arc::default();

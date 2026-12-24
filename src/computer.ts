@@ -51,6 +51,7 @@ export function onScreen(tool: string, a: any = {}): string {
     case "scroll": return `Scroll ${short(a.direction)}`;
     case "move": return "Move the mouse";
     case "drag": return "Drag with the mouse";
+    case "steps": return (a.steps ?? []).map((s: any) => onScreen(s.do, s)).join(", then ");
     default: return `Use ${tool}`;
   }
 }

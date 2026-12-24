@@ -152,6 +152,8 @@ function onEvent(method: string, p: any, id?: number | string) {
       flush();
       set("sessions", t, { turn: null, updated: Date.now() / 1000, error: p.turn.error ? sentence(p.turn.error) : "" });
       if (p.turn.status === "interrupted") set("sessions", t, "items", (i) => i.turnId === p.turn.id, "stopped", true);
+      // What was added to the work but not read before it ended never reached the model.
+      if (p.turn.status !== "completed") set("sessions", t, "items", (i) => !!i.local && !!i.steers, { local: false, failed: true });
       if (compacting.delete(t)) return drain(t);
       if (p.turn.status === "completed") check(t).then((settled) => {
         if (!settled || !state.sessions[t]) return;
@@ -482,18 +484,25 @@ export function undoEdit() {
   remove(r.now, true);
 }
 
+/** Sessions being read. A message sent meanwhile waits for that, or it would be sent to a session Codex does not have yet. */
+const loading = new Map<string, Promise<void>>();
 export async function open(id: string) {
   set("active", id);
   const s = state.sessions[id];
   if (s.loaded) return;
+  let done!: () => void;
+  loading.set(id, new Promise((r) => (done = r)));
   try {
     const r = await engine.request("thread/resume", { threadId: id, model: state.model, modelProvider: "basalt", ...approvals() });
-    set("sessions", id, { items: withChecks(id, itemsOf(r.thread)), loaded: true });
+    set("sessions", id, { items: [...withChecks(id, itemsOf(r.thread)), ...state.sessions[id].items.filter((i) => i.local)], loaded: true });
     // Codex counts again only with the next answer; until then the log knows how full the session was.
     const size = await invoke<number>("session_size", { id }).catch(() => 0);
     if (size && !state.sessions[id]?.tokens) set("sessions", id, "tokens", size);
   } catch (e) {
     set("sessions", id, "error", sentence(e));
+  } finally {
+    loading.delete(id);
+    done();
   }
 }
 
@@ -578,8 +587,17 @@ async function haveHands(id: string) {
   throw "The screen tools did not start, so nothing was sent. Tephra is starting them again; send it once more in a few seconds.";
 }
 
+const inputOf = (text: string, images: string[]) => [...images.map((url) => ({ type: "image", url })), ...(text ? [{ type: "text", text, text_elements: [] }] : [])];
+/** Goes up with every message sent, so that the window goes to it. */
+export const [sentCount, setSentCount] = createSignal(0);
+function showSent(id: string, text: string, images: string[]) {
+  set("sessions", id, "items", (i) => [...i, { id: `local-${Date.now()}`, type: "userMessage", local: true, content: inputOf(text, images) }]);
+  if (id === state.active) setSentCount((n) => n + 1);
+}
+const unshow = (id: string) => state.sessions[id] && set("sessions", id, "items", (i) => i.filter((x) => !x.local));
+
 export async function submit(text: string, images: string[] = []) {
-  let s = current();
+  let s = current(), made = false;
   if (!s) {
     const folder = state.folder;
     const cwd = folder || (await invoke<string>("chat_open", { name: stamp() }));
@@ -587,15 +605,24 @@ export async function submit(text: string, images: string[] = []) {
       cwd, model: state.model, sandbox: sandbox(), ...approvals(), ...(folder ? {} : { developerInstructions: NO_FOLDER }),
     });
     const id = r.thread.id;
-    await haveHands(id).catch((e) => { engine.request("thread/delete", { threadId: id }).catch(() => {}); throw e; });
     set("sessions", id, { ...blank(id, r.cwd), title: firstLine(text) || "Image", loaded: true });
     set("active", id);
     s = state.sessions[id];
+    made = true;
   }
-  if (!s.turn) await haveHands(s.id);
+  // What was sent shows at once, whatever still has to start before the model gets it.
+  const id = s.id;
+  showSent(id, text, images);
+  try {
+    if (!s.turn) { await loading.get(id); await haveHands(id); }
+  } catch (e) {
+    unshow(id);
+    if (made) remove(id);
+    throw e;
+  }
   stopCheck(s.id);
   rounds.delete(s.id);
-  await send(s.id, text, images);
+  await send(s.id, text, images, true);
   const back = rewound();
   if (back?.now !== s.id || state.sessions[s.id].error) return;
   // The new message is in, so the session it replaces leaves the list. Codex keeps it among its archived ones.
@@ -603,18 +630,19 @@ export async function submit(text: string, images: string[] = []) {
   await engine.request("thread/archive", { threadId: back.before }).then(() => set("sessions", back.before, undefined!), () => set("sessions", back.before, "hidden", false));
 }
 
-async function send(id: string, text: string, images: string[] = []) {
+async function send(id: string, text: string, images: string[] = [], shown = false) {
   const s = state.sessions[id];
-  const input = [...images.map((url) => ({ type: "image", url })), ...(text ? [{ type: "text", text, text_elements: [] }] : [])];
-  set("sessions", id, "items", (i) => [...i, { id: `local-${Date.now()}`, type: "userMessage", local: true, content: input }]);
+  const input = inputOf(text, images);
+  if (!shown) showSent(id, text, images);
   try {
     // A message sent while the agent works steers the work in progress.
     if (s.turn) {
+      set("sessions", id, "items", (i) => !!i.local, "steers", true);
       try {
         await engine.request("turn/steer", { threadId: id, expectedTurnId: s.turn, input });
       } catch {
         // The work ended, or cannot be steered, at that moment: send it next instead of losing it.
-        set("sessions", id, "items", (i) => i.filter((x) => !x.local));
+        unshow(id);
         set("sessions", id, "queue", (q) => [{ id: ++queued, text, images }, ...q]);
         drain(id);
       }
@@ -623,6 +651,8 @@ async function send(id: string, text: string, images: string[] = []) {
       if (r.turn.status === "inProgress") set("sessions", id, "turn", r.turn.id);
     }
   } catch (e) {
+    if (!state.sessions[id]) return;
+    set("sessions", id, "items", (i) => !!i.local, { local: false, failed: true });
     set("sessions", id, "error", sentence(e));
   }
 }
