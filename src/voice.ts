@@ -1,7 +1,7 @@
 // Talking instead of typing: records the microphone and turns it into text on this PC.
 import { Channel, invoke } from "@tauri-apps/api/core";
 import { createStore } from "solid-js/store";
-import { hearing, unfinished } from "./hearing";
+import { chatter, hearing, unfinished } from "./hearing";
 import { sentence } from "./store";
 
 export type Stage = "" | "offer" | "download" | "listening" | "writing";
@@ -12,7 +12,7 @@ export const speaking = () => voice.stage === "listening" || voice.stage === "wr
 const RATE = 16_000;
 const PIECE = 1024;
 /** Hands-free sends after this long without a voice, and waits longer when the words stop in the middle of a sentence. */
-const wait = (words: string) => ((unfinished(words) ? 3 : 1.5) * RATE) / PIECE;
+const wait = (words: string) => ((unfinished(words) ? 3 : 1.3) * RATE) / PIECE;
 /** How much was said. A new reading may change a word or a comma without anything new being said. */
 const size = (words: string) => words.replace(/[^\p{L}\p{N}]+/gu, "").length;
 /** Past this length the start of a recording is settled, so that each new reading stays quick. */
@@ -104,7 +104,7 @@ async function listen(begin: () => Write, post: () => void, free: boolean) {
         // Noise in the room may sound like a voice for ever, but it adds no words.
         const stuck = !!shown && from - grew >= wait(shown) + RATE / PIECE;
         if (on && (stuck || (over() && (whole || asked || failed)))) {
-          if (failed) set("problem", failed); else if (shown) post();
+          if (failed) set("problem", failed); else if (shown && !asked && chatter(shown)) (write as Write | null)?.(""); else if (shown) post();
           parts = parts.slice(-8); settled = shown = ""; most = 0; grew = count; write = null; whole = voiced.spoken = hurry = false;
         }
       } else if (hurry) { hurry = false; post(); }
@@ -122,6 +122,8 @@ async function listen(begin: () => Write, post: () => void, free: boolean) {
   if (!keep) (write as Write | null)?.("");
   else if (!free || voiced.spoken) try {
     await read();
+    // A recording that caught nothing but an "oh" or a "hmm" leaves nothing behind.
+    if (shown && chatter(shown)) (write as Write | null)?.("");
     if (!shown && !free) set("problem", "No words were heard.");
   } catch (e) {
     set("problem", sentence(e));

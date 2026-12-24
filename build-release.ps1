@@ -2,6 +2,8 @@
 # into the program.
 $cargo = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $HOME '.cargo' }
 $flags = @("--remap-path-prefix=$cargo=cargo", "--remap-path-prefix=$(rustc --print sysroot)=rust", "--remap-path-prefix=$PSScriptRoot=tephra")
+# Set CARGO_TARGET_DIR to build elsewhere, for example while the last build is open: it starts itself again for some tools.
+$target = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { Join-Path $PSScriptRoot 'src-tauri/target' }
 $before = $env:CARGO_ENCODED_RUSTFLAGS, $env:CFLAGS, $env:CXXFLAGS
 Push-Location $PSScriptRoot
 try {
@@ -15,10 +17,10 @@ try {
     $env:CARGO_ENCODED_RUSTFLAGS, $env:CFLAGS, $env:CXXFLAGS = $before
     Pop-Location
 }
-$bytes = [IO.File]::ReadAllBytes((Join-Path $PSScriptRoot 'src-tauri/target/release/tephra.exe'))
+$bytes = [IO.File]::ReadAllBytes((Join-Path $target 'release/tephra.exe'))
 $found = foreach ($encoding in [Text.Encoding]::Latin1, [Text.Encoding]::Unicode) {
     [regex]::Matches($encoding.GetString($bytes), [regex]::Escape($env:USERNAME), 'IgnoreCase').Count
 }
 if (($found | Measure-Object -Sum).Sum) { Write-Error "The program contains your user name $($found -join ' + ') times."; exit 1 }
 'No local paths in the program.'
-Get-ChildItem (Join-Path $PSScriptRoot 'src-tauri/target/release/bundle/nsis/*.exe') | Select-Object Name, @{ n = 'MB'; e = { [math]::Round($_.Length / 1MB, 1) } }
+Get-ChildItem (Join-Path $target 'release/bundle/nsis/*.exe') | Select-Object Name, @{ n = 'MB'; e = { [math]::Round($_.Length / 1MB, 1) } }

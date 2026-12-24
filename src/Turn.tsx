@@ -2,12 +2,14 @@
 import { createEffect, createMemo, createSignal, For, Match, onCleanup, Show, Switch } from "solid-js";
 import { Diff, fileName, openChanges, tally } from "./Changes";
 import { describe, plainCommand } from "./command";
+import { onScreen } from "./computer";
 import { Markdown } from "./Markdown";
 import { Button } from "@opencode/ui/button";
 import { TextShimmer } from "@opencode/ui/text-shimmer";
-import { Fold } from "./parts";
+import { Fold, Tool } from "./parts";
 import { settings } from "./settings";
-import { current, isFix, type Item } from "./store";
+import { ago, Copy, enlarge } from "./chat";
+import { current, edit, fork, isFix, type Item, textOf } from "./store";
 
 const LOOKS = /^(Get-Content|gc|cat|type|head|tail|Get-ChildItem|gci|ls|dir|rg|grep|findstr|Select-String|git (status|diff|log|show))\b/i;
 const HARMLESS = /^(Write-Host|Write-Output|echo|Select-Object|Format-Table|Format-List|Out-String|Measure-Object|Sort-Object|Where-Object|ForEach-Object \{ \$_\.\w+ \}|Get-Location|pwd|cd|wc|sort)\b/i;
@@ -38,7 +40,9 @@ function doing(i: Item | undefined): string {
     case "check": return "Checking the work";
     case "webSearch": return "Searching the web";
     case "contextCompaction": return "Making room for more";
-    case "mcpToolCall": case "dynamicToolCall": return `Using ${i.tool}`;
+    case "mcpToolCall": if (i.server === "computer") return onScreen(i.tool, i.arguments);
+    // falls through
+    case "dynamicToolCall": return `Using ${i.tool}`;
     default: return "Thinking";
   }
 }
@@ -55,7 +59,7 @@ function Command(p: { item: Item; open?: boolean }) {
         <Show when={p.item.exitCode}><span class="minus">exit {p.item.exitCode}</span></Show>
       </>
     }>
-      <pre class="output">{p.item.aggregatedOutput || "No output"}</pre>
+      <div class="with-copy"><pre class="output">{p.item.aggregatedOutput || "No output"}</pre><Show when={p.item.aggregatedOutput}><Copy text={() => p.item.aggregatedOutput} label="Copy output" /></Show></div>
     </Fold>
   );
 }
@@ -118,7 +122,8 @@ function Steps(p: { items: Item[] }) {
 function gist(items: Item[]): string {
   const looks = items.filter((i) => i.type === "commandExecution").map(look);
   const reads = new Set(looks.flatMap((l) => l.reads).filter((r) => r !== "files")).size, ran = looks.filter((l) => l.other).length;
-  return [reads && `read ${many(reads, "file")}`, ran && `ran ${many(ran, "command")}`].filter(Boolean).join(", ");
+  const acts = items.filter((i) => i.type === "mcpToolCall" && i.server === "computer").length;
+  return [reads && `read ${many(reads, "file")}`, ran && `ran ${many(ran, "command")}`, acts && `used the screen ${many(acts, "time")}`].filter(Boolean).join(", ");
 }
 
 /** Which steps a chat view shows on their own, in a group, or not at all. */
@@ -205,6 +210,11 @@ export function Turn(p: { id: string; last: boolean }) {
     return all.slice(from, to < 0 ? undefined : to);
   });
   const prompt = () => (items()[0]?.type === "userMessage" ? items()[0] : undefined);
+  const turnId = () => items().findLast((i) => i.turnId)?.turnId as string | undefined;
+  const stopped = () => !!items().at(-1)?.stopped;
+  /** Codex can go back only to the start of a turn, and a message added while it worked is in the middle of one. */
+  const first = () => !!prompt()?.turnId && (current()?.items ?? []).find((i) => i.turnId === prompt()!.turnId)?.id === prompt()!.id;
+  const sent = () => prompt()?.startedAtMs || prompt()?.at || 0;
   const rest = createMemo(() => items().slice(prompt() ? 1 : 0));
   const live = () => p.last && !!(current()?.turn || current()?.checking);
   const checks = createMemo(() => rest().filter((i) => i.type === "check" && i.status !== "inProgress"));
@@ -231,8 +241,7 @@ export function Turn(p: { id: string; last: boolean }) {
     return live();
   }, false);
   createEffect(() => {
-    if (!live()) return;
-    const timer = setInterval(() => setNow(Date.now()), 1000);
+    const timer = setInterval(() => setNow(Date.now()), live() ? 1000 : 60_000);
     onCleanup(() => clearInterval(timer));
   });
   const Now = () => (
@@ -245,8 +254,15 @@ export function Turn(p: { id: string; last: boolean }) {
     <section class="turn">
       <Show when={prompt()}>
         <div class="user">
-          <For each={prompt()!.content.filter((c: any) => c.type === "image" && c.url?.startsWith("data:"))}>{(c: any) => <img src={c.url} alt="Attached image" />}</For>
+          <For each={prompt()!.content.filter((c: any) => c.type === "image" && c.url?.startsWith("data:"))}>{(c: any) => <button class="shown" onClick={() => enlarge(c.url)} aria-label="Enlarge image"><img src={c.url} alt="Attached image" /></button>}</For>
           <Asked text={prompt()!.content.map((c: any) => c.text ?? "").filter(Boolean).join("\n")} />
+        </div>
+        <div class="acts mine">
+          <Show when={sent()}><time title={new Date(sent()).toLocaleString()}>{ago(sent(), now())}</time></Show>
+          <Copy text={() => textOf(prompt()!)} label="Copy message" />
+          <Show when={first() && !current()?.turn}>
+            <Tool icon="edit" label="Edit message" title="Edit: goes back to before this message. Files stay as they are" onClick={() => edit(current()!.id, prompt()!)} />
+          </Show>
         </div>
       </Show>
       <Show when={!folded()}><Timeline items={work()} /></Show>
@@ -259,6 +275,13 @@ export function Turn(p: { id: string; last: boolean }) {
         <ul class="plan"><For each={current()!.plan}>{(s) => <li class={s.status}>{s.step}</li>}</For></ul>
       </Show>
       <Show when={answer()}><Markdown text={answer()!.text} /></Show>
+      <Show when={!live() && (answer() || stopped())}>
+        <div class="acts">
+          <Show when={answer()}><Copy text={() => answer()!.text} label="Copy response" /></Show>
+          <Show when={turnId()}><Tool icon="fork" label="Fork from here" title="Fork: a new session with everything up to here" onClick={() => fork(current()!.id, turnId())} /></Show>
+          <Show when={stopped()}><span>Interrupted</span></Show>
+        </div>
+      </Show>
       <Show when={!folded() && (live() || (work().length && settings.view !== "messages"))}>
         <div class="status flat" classList={{ live: live() }}><Now /></div>
       </Show>

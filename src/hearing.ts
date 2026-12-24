@@ -1,8 +1,12 @@
 // Tells a voice from the room it is in, from one short piece of sound at a time.
 
-const OPEN = /(?:[,:;–—-]|\b(?:and|but|or|so|because|cause|like|the|an?|to|of|for|from|in|on|at|with|that|which|if|when|while|then|than|is|are|was|were|my|your|our|their|its|it's|i'm|i|we|you|they|just|um+|uh+|well|also|basically|maybe))$/i;
+const OPEN = /(?:[,:;–—-]|\b(?:and|but|or|so|because|cause|like|the|an?|to|of|for|from|in|on|at|with|that|which|if|when|while|then|than|is|are|was|were|my|your|our|their|its|it's|i'm|i|we|(?<!thank )you|they|just|um+|uh+|well|also|basically|maybe|very|really|pretty|quite|super|extremely|not|some|any|every|as|by|into|about|be|been|am|can|could|would|should|will|have|has|had|does|did))$/i;
 /** Whether the words stop where a sentence would go on. The model often puts a full stop after them anyway. */
 export const unfinished = (words: string) => !/[.!?。！？؟]["'”’)]*$/.test(words) || /(?:…|\.\.\.)$/.test(words) || OPEN.test(words.replace(/[.\s]+$/, ""));
+
+const SOUNDS = new Set("a ah aah aha eh er erm ha hah haha heh hm hmm hmmm huh mhm mm mmm oh ohh oof ooh oops ouch phew ugh uh um umm whoa woah wow".split(" "));
+/** Whether nothing was said but sounds like "oh" or "hmm", which are not meant for the model. */
+export const chatter = (words: string) => (words.toLowerCase().match(/[\p{L}\p{N}]+/gu) ?? []).every((w) => SOUNDS.has(w));
 
 /** How loud each piece is between this room's silence and this voice at its loudest, how many pieces ago somebody last spoke, and how many pieces held a voice. */
 export function hearing() {

@@ -1,0 +1,726 @@
+//! Lets the model see and use this PC. Codex runs `tephra --computer <folder>` as an MCP server; it passes each
+//! request to the Windows controller of NVIDIA NOCA, which takes the pictures and moves the mouse and keyboard.
+
+use base64::{prelude::BASE64_STANDARD, Engine};
+use image::codecs::jpeg::JpegEncoder;
+use serde_json::{json, Value};
+use std::{fs, io::{BufRead, Write}, net::TcpListener, path::{Path, PathBuf}, process::{Child, Command, Stdio}, sync::{atomic::{AtomicBool, Ordering}, mpsc, Arc, Mutex}, thread::{sleep, JoinHandle}, time::{Duration, Instant}};
+use crate::patch::{change, Patch};
+use tauri::{ipc::Channel, AppHandle, Manager};
+use ureq::tls::{Certificate, RootCerts, TlsConfig, TlsProvider};
+use windows_sys::Win32::{
+    Foundation::{CloseHandle, HANDLE, LPARAM, POINT, RECT},
+    Graphics::Gdi::*,
+    System::JobObjects::*,
+    UI::{
+        HiDpi::{SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2},
+        Input::KeyboardAndMouse::{GetAsyncKeyState, SendInput, INPUT, INPUT_KEYBOARD, INPUT_MOUSE, KEYEVENTF_KEYUP, MOUSEEVENTF_LEFTUP, VK_CONTROL, VK_LBUTTON, VK_LWIN, VK_MENU, VK_SHIFT},
+        WindowsAndMessaging::{AllowSetForegroundWindow, DrawIconEx, GetCursorInfo, GetCursorPos, GetForegroundWindow, GetIconInfo, CURSORINFO, CURSOR_SHOWING, DI_NORMAL, ICONINFO, MONITORINFOF_PRIMARY, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, IsWindow, SetForegroundWindow, WindowFromPoint, ASFW_ANY},
+    },
+};
+
+const VERSION: &str = "v0.0.2";
+const NAME: &str = "noca-controllers-windows-v0.0.2.zip";
+const SUM: &str = "73fd1a38102a38001b18d332de8462431d3c8d9b6a5e16d65efc35ea933c7843";
+const PROGRAM: &str = "computer_controller.exe";
+
+/// Where NVIDIA's controller goes once it is downloaded.
+pub fn folder(app: &AppHandle) -> Result<PathBuf, String> {
+    Ok(app.path().app_local_data_dir().map_err(text)?.join("computer").join(VERSION))
+}
+
+#[tauri::command(async)]
+pub fn computer_ready(app: AppHandle) -> Result<bool, String> {
+    Ok(folder(&app)?.join(PROGRAM).is_file())
+}
+
+/// Fetches NVIDIA's controller once, checks it, and keeps the part that sees and uses the screen with its licences.
+#[tauri::command(async)]
+pub fn computer_download(app: AppHandle, progress: Channel<[u64; 2]>) -> Result<(), String> {
+    let folder = folder(&app)?;
+    let work = folder.with_extension("new");
+    let _ = fs::remove_dir_all(&work);
+    fs::create_dir_all(&work).map_err(text)?;
+    let got = crate::engines::download::<sha2::Sha256>(&format!("https://github.com/NVIDIA/NOCA/releases/download/{VERSION}/{NAME}"), &work.join(NAME), &progress).and_then(|sum| {
+        let sum: String = sum.iter().map(|b| format!("{b:02x}")).collect();
+        if sum != SUM { return Err("the download was damaged, so it was thrown away".into()); }
+        unpack(&work)?;
+        let _ = fs::remove_dir_all(&folder);
+        // Virus scanners hold new programs open for a moment.
+        let mut tries = 0;
+        while let Err(e) = fs::rename(&work, &folder) {
+            tries += 1;
+            if tries > 20 { return Err(format!("could not put computer control in place: {e}")); }
+            sleep(Duration::from_millis(500));
+        }
+        Ok(())
+    });
+    if got.is_err() { let _ = fs::remove_dir_all(&work); }
+    got
+}
+
+/// The tar in Windows also reads zip files.
+fn unpack(work: &Path) -> Result<(), String> {
+    use std::os::windows::process::CommandExt;
+    let tar = Path::new(&std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into())).join("System32\\tar.exe");
+    let done = Command::new(tar).creation_flags(0x0800_0000).current_dir(work).args(["-xf", NAME, PROGRAM, "LICENSE", "NOTICE", "THIRD-PARTY.txt", "third_party"]).output().map_err(text)?;
+    if !done.status.success() || !work.join(PROGRAM).is_file() { return Err(format!("could not unpack computer control: {}", String::from_utf8_lossy(&done.stderr).trim())); }
+    fs::remove_file(work.join(NAME)).map_err(text)
+}
+
+/// After a click on Approve, Tephra is in front. This lets the bridge put the window the model was using back there.
+#[tauri::command]
+pub fn computer_step_back() {
+    unsafe { AllowSetForegroundWindow(ASFW_ANY); }
+}
+
+/// Stands after every picture; the relay knows them by it.
+pub const IN_FRONT: &str = "Window in front, which gets the keys:";
+/// The longest side of a picture for the model. Points come back in its pixels.
+/// Measured on Muse Glimmer: at 1600 it hits more small buttons than at 1920 and reads the picture a quarter faster.
+const LONGEST: u32 = 1600;
+/// How long an app gets to show what an action did before the next picture, counted from the end of the action.
+const SETTLE: Duration = Duration::from_millis(700);
+/// It gets less if it has reacted and then kept still for a moment, but never less than this.
+const LEAST: Duration = Duration::from_millis(300);
+const STILL: Duration = Duration::from_millis(150);
+/// The wait between typed characters. Without one, Windows 11's Notepad writes the last character over and over.
+const KEY_GAP: u64 = 15;
+/// Every action starts from a picture the controller took itself, which it forgets after 30 seconds. Its picture from
+/// after the last action serves for the next one, unless it is older than this.
+const FRESH: Duration = Duration::from_secs(20);
+/// How long a click or a key is held, in milliseconds. A game looks at the mouse once per frame and misses a shorter one.
+const HOLD: u64 = 80;
+/// The most text typed at once, so that it ends well before the controller gives up after two minutes.
+const TYPED: usize = 2000;
+
+/// How the controller is spoken to.
+#[derive(Clone)]
+struct Line { agent: ureq::Agent, base: String, token: String, desktop: String }
+
+/// Refused means that nothing was done. After any other failure that is not known.
+enum Fault { Refused(String), Broken(String) }
+impl From<Fault> for String { fn from(f: Fault) -> String { match f { Fault::Refused(s) | Fault::Broken(s) => s } } }
+
+struct Controller { child: Child, line: Line, secrets: PathBuf, hold: Option<fs::File>, job: isize }
+
+/// What the model saw last: which screen, where it lies on the desktop, how much it was shrunk and which window was in front.
+struct Seen { screen: usize, x: f64, y: f64, width: f64, height: f64, scale: f64, front: usize }
+
+type Answer = Result<Value, Fault>;
+struct Computer {
+    folder: PathBuf,
+    controller: Option<Controller>,
+    /// The controller while it starts. It takes some seconds, in which the model already looks at the screen.
+    starting: Option<JoinHandle<Result<Controller, String>>>,
+    seen: Option<Seen>,
+    /// The controller's picture from after the last action.
+    state: Option<(Value, Instant)>,
+    /// An action that was carried out, while the controller still takes that picture.
+    pending: Option<mpsc::Receiver<Answer>>,
+    running: Running,
+    /// The user pressed Stop, or Codex is gone.
+    stopped: Arc<AtomicBool>,
+    buttons: Vec<Button>,
+}
+
+/// The controller's job, so that Stop can end it in the middle of an action.
+type Running = Arc<Mutex<Option<isize>>>;
+
+fn text(e: impl std::fmt::Display) -> String { e.to_string() }
+fn front() -> usize { unsafe { GetForegroundWindow() as usize } }
+fn title(window: usize) -> String {
+    let mut name = [0u16; 512];
+    let n = unsafe { GetWindowTextW(window as _, name.as_mut_ptr(), name.len() as i32) };
+    let name = String::from_utf16_lossy(&name[..n.max(0) as usize]);
+    if name.trim().is_empty() { "(no title)".into() } else { name }
+}
+/// True if the window belongs to Tephra: either the program that started this one or another copy of it.
+fn ours(window: usize) -> bool {
+    let mut id = 0;
+    unsafe { GetWindowThreadProcessId(window as _, &mut id) };
+    let system = sysinfo::System::new_with_specifics(sysinfo::RefreshKind::nothing().with_processes(sysinfo::ProcessRefreshKind::nothing().with_exe(sysinfo::UpdateKind::Always)));
+    let exe = system.process(sysinfo::Pid::from_u32(id)).and_then(|p| p.exe().map(Path::to_path_buf));
+    exe.is_some() && exe == std::env::current_exe().ok()
+}
+/// Ends the action under way, and lets go of any key or mouse button it still held.
+fn halt(running: &Running) {
+    let Some(job) = running.lock().unwrap().take() else { return };
+    unsafe {
+        TerminateJobObject(job as HANDLE, 1);
+        sleep(Duration::from_millis(100));
+        let mut up: Vec<INPUT> = Vec::new();
+        for key in [VK_CONTROL, VK_MENU, VK_SHIFT, VK_LWIN].into_iter().filter(|k| GetAsyncKeyState(*k as i32) < 0) {
+            let mut i: INPUT = std::mem::zeroed();
+            i.r#type = INPUT_KEYBOARD;
+            i.Anonymous.ki.wVk = key;
+            i.Anonymous.ki.dwFlags = KEYEVENTF_KEYUP;
+            up.push(i);
+        }
+        if GetAsyncKeyState(VK_LBUTTON as i32) < 0 {
+            let mut i: INPUT = std::mem::zeroed();
+            i.r#type = INPUT_MOUSE;
+            i.Anonymous.mi.dwFlags = MOUSEEVENTF_LEFTUP;
+            up.push(i);
+        }
+        if !up.is_empty() { SendInput(up.len() as u32, up.as_ptr(), std::mem::size_of::<INPUT>() as i32); }
+    }
+}
+
+/// Windows ends every program in this job when the bridge ends, however it ends.
+/// The controller is two programs, one started by the other, so it is always ended through the job.
+fn tie_to_us(child: &Child) -> Result<isize, String> {
+    use std::os::windows::io::AsRawHandle;
+    unsafe {
+        let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+        let mut limits: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
+        limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        let size = std::mem::size_of_val(&limits) as u32;
+        if job.is_null() || SetInformationJobObject(job, JobObjectExtendedLimitInformation, &limits as *const _ as _, size) == 0
+            || AssignProcessToJobObject(job, child.as_raw_handle() as HANDLE) == 0 {
+            return Err(text(std::io::Error::last_os_error()));
+        }
+        Ok(job as isize)
+    }
+}
+
+impl Controller {
+    /// Listens on this PC only, with a certificate and a token made for this one run.
+    fn start(folder: &Path) -> Result<Self, String> {
+        let made = rcgen::generate_simple_self_signed(["localhost".into(), "127.0.0.1".into()]).map_err(text)?;
+        let token: String = {
+            use sha2::Digest;
+            sha2::Sha256::digest(rcgen::KeyPair::generate().map_err(text)?.serialize_der()).iter().map(|b| format!("{b:02x}")).collect()
+        };
+        // Folders of runs that were cut off. One that is still in use holds its token open, so it stays.
+        for old in fs::read_dir(folder).map_err(text)?.flatten().filter(|f| f.file_name().to_string_lossy().starts_with("run-")) {
+            let _ = fs::remove_dir_all(old.path());
+        }
+        let secrets = folder.join(format!("run-{}", std::process::id()));
+        fs::create_dir_all(&secrets).map_err(text)?;
+        let file = |name: &str, body: &str| { let p = secrets.join(name); fs::write(&p, body).map(|_| p).map_err(text) };
+        let (cert, key, pass) = (file("cert.pem", &made.cert.pem())?, file("key.pem", &made.signing_key.serialize_pem())?, file("token", &token)?);
+        let hold = {
+            use std::os::windows::fs::OpenOptionsExt;
+            const READ_ONLY: u32 = 1;
+            fs::OpenOptions::new().read(true).share_mode(READ_ONLY).open(&pass).map_err(text)?
+        };
+        let port = TcpListener::bind("127.0.0.1:0").and_then(|l| l.local_addr()).map_err(text)?.port();
+        let mut cmd = Command::new(folder.join(PROGRAM));
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(0x0800_0000);
+        }
+        let child = cmd.env("NOCA_SERVICE_AUTH_TOKEN_FILE", pass).env("NOCA_SERVICE_TLS_CERT_FILE", &cert).env("NOCA_SERVICE_TLS_KEY_FILE", &key)
+            .env("NOCA_SERVICE_AUTH_PUBLIC_DOCS", "false").env("COMPUTER_INTERACTION_HOST", "127.0.0.1").env("COMPUTER_INTERACTION_PORT", port.to_string())
+            .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().map_err(|e| format!("computer control could not start: {e}"))?;
+        let tls = TlsConfig::builder().provider(TlsProvider::NativeTls)
+            .root_certs(RootCerts::Specific(Arc::new(vec![Certificate::from_der(made.cert.der()).to_owned()]))).build();
+        let agent = ureq::Agent::config_builder().tls_config(tls).http_status_as_error(false).proxy(None).timeout_global(Some(Duration::from_secs(130))).build().into();
+        let line = Line { agent, base: format!("https://127.0.0.1:{port}"), token, desktop: String::new() };
+        let mut it = Controller { child, line, secrets, hold: Some(hold), job: 0 };
+        let ready = tie_to_us(&it.child).and_then(|job| { it.job = job; it.wait() });
+        // It has read these by now. The token it reads again for every request.
+        let _ = fs::remove_file(&key).and_then(|_| fs::remove_file(&cert));
+        if ready.is_err() { it.stop(); }
+        ready.map(|_| it)
+    }
+    fn wait(&mut self) -> Result<(), String> {
+        let began = Instant::now();
+        loop {
+            if self.line.call("/health/ready", None).is_ok() {
+                let roots = self.line.call("/accessibility/roots?limit=200", None)?;
+                let desktop = roots["roots"].as_array().into_iter().flatten().find(|r| r["kind"] == "desktop" && r["capabilities"].as_array().is_some_and(|c| c.iter().any(|c| c == "visual_action")));
+                self.line.desktop = desktop.and_then(|r| r["root_id"].as_str()).ok_or("computer control did not find the desktop")?.into();
+                return Ok(());
+            }
+            if let Some(code) = self.child.try_wait().map_err(text)? { return Err(format!("computer control stopped while starting ({code})")); }
+            if began.elapsed() > Duration::from_secs(40) { return Err("computer control did not start in time".into()); }
+            sleep(Duration::from_millis(300));
+        }
+    }
+    fn stop(&mut self) {
+        if self.job != 0 { unsafe { TerminateJobObject(self.job as HANDLE, 1); CloseHandle(self.job as HANDLE); } self.job = 0; }
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        self.hold = None;
+        let _ = fs::remove_dir_all(&self.secrets);
+    }
+}
+
+impl Line {
+    fn call(&self, path: &str, body: Option<&Value>) -> Answer {
+        let broken = |e: ureq::Error| Fault::Broken(text(e));
+        let (url, pass) = (format!("{}{path}", self.base), format!("Bearer {}", self.token));
+        let mut answer = match body {
+            Some(b) => self.agent.post(&url).header("Authorization", &pass).header("Content-Type", "application/json").send(b.to_string()),
+            None => self.agent.get(&url).header("Authorization", &pass).call(),
+        }.map_err(broken)?;
+        let bytes = answer.body_mut().with_config().limit(100 << 20).read_to_vec().map_err(broken)?;
+        let mut said: Value = serde_json::from_slice(&bytes).unwrap_or_default();
+        if answer.status().is_success() { return Ok(said["data"].take()); }
+        let why = said["error"]["message"].as_str().map_or_else(|| format!("computer control answered {}", answer.status()), String::from);
+        Err(if answer.status().is_client_error() { Fault::Refused(why) } else { Fault::Broken(why) })
+    }
+    /// A new picture of the whole desktop, by its id. One of a single screen will not do: with more than one, the
+    /// controller then refuses every click because the sizes differ. JPEG takes it less than half as long as PNG.
+    fn picture(&self) -> Answer {
+        self.call(&format!("/screenshot/?media_type=image/jpeg&root_id={}", self.desktop), None).map(|mut d| d["state"]["header"]["state_id"].take())
+    }
+}
+
+/// Every screen as left, top, width and height on the desktop, the main one first.
+fn screens() -> Vec<[i32; 4]> {
+    unsafe extern "system" fn add(monitor: HMONITOR, _: HDC, _: *mut RECT, list: LPARAM) -> i32 {
+        let mut about: MONITORINFO = std::mem::zeroed();
+        about.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+        if GetMonitorInfoW(monitor, &mut about) != 0 {
+            let r = about.rcMonitor;
+            (*(list as *mut Vec<(bool, [i32; 4])>)).push((about.dwFlags & MONITORINFOF_PRIMARY == 0, [r.left, r.top, r.right - r.left, r.bottom - r.top]));
+        }
+        1
+    }
+    let mut list: Vec<(bool, [i32; 4])> = Vec::new();
+    unsafe { EnumDisplayMonitors(std::ptr::null_mut(), std::ptr::null(), Some(add), &mut list as *mut _ as LPARAM); }
+    list.sort_by_key(|s| s.0);
+    list.into_iter().map(|s| s.1).collect()
+}
+
+/// What one screen shows now, with the mouse, that many times smaller. The controller could do this too, but takes far longer.
+fn photograph([left, top, wide, high]: [i32; 4], scale: f64) -> Result<image::RgbImage, String> {
+    let size = |n: i32| (n as f64 / scale).round() as i32;
+    let (width, height) = (size(wide), size(high));
+    let mut pixels = vec![0u8; width as usize * height as usize * 4];
+    let done = unsafe {
+        let screen = GetDC(std::ptr::null_mut());
+        let (dc, bitmap) = (CreateCompatibleDC(screen), CreateCompatibleBitmap(screen, width, height));
+        let before = SelectObject(dc, bitmap);
+        // Averages the pixels it puts together, so small text stays readable.
+        SetStretchBltMode(dc, HALFTONE);
+        let copied = StretchBlt(dc, 0, 0, width, height, screen, left, top, wide, high, SRCCOPY | CAPTUREBLT) != 0;
+        let mut mouse: CURSORINFO = std::mem::zeroed();
+        mouse.cbSize = std::mem::size_of::<CURSORINFO>() as u32;
+        if GetCursorInfo(&mut mouse) != 0 && mouse.flags & CURSOR_SHOWING != 0 {
+            let mut icon: ICONINFO = std::mem::zeroed();
+            if GetIconInfo(mouse.hCursor, &mut icon) != 0 {
+                let mut shape: BITMAP = std::mem::zeroed();
+                GetObjectW(icon.hbmMask, std::mem::size_of::<BITMAP>() as i32, &mut shape as *mut _ as _);
+                let side = size(shape.bmWidth).max(1);
+                DrawIconEx(dc, size(mouse.ptScreenPos.x - left - icon.xHotspot as i32), size(mouse.ptScreenPos.y - top - icon.yHotspot as i32), mouse.hCursor, side, side, 0, std::ptr::null_mut(), DI_NORMAL);
+                DeleteObject(icon.hbmMask);
+                DeleteObject(icon.hbmColor);
+            }
+        }
+        SelectObject(dc, before);
+        let mut form: BITMAPINFO = std::mem::zeroed();
+        form.bmiHeader = BITMAPINFOHEADER { biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32, biWidth: width, biHeight: -height, biPlanes: 1, biBitCount: 32, ..std::mem::zeroed() };
+        let lines = GetDIBits(dc, bitmap, 0, height as u32, pixels.as_mut_ptr() as _, &mut form, DIB_RGB_COLORS);
+        DeleteObject(bitmap);
+        DeleteDC(dc);
+        ReleaseDC(std::ptr::null_mut(), screen);
+        copied && lines == height
+    };
+    if !done { return Err("Windows did not give a picture of the screen.".into()); }
+    let rgb = pixels.chunks_exact(4).flat_map(|p| [p[2], p[1], p[0]]).collect();
+    image::RgbImage::from_raw(width as u32, height as u32, rgb).ok_or("the picture has the wrong size".into())
+}
+
+/// Watches the window in front for a reaction. One that shows none, or never keeps still, gets the full time.
+struct Watch { last: (usize, Vec<u8>), since: Option<Instant> }
+impl Watch {
+    fn new() -> Self { Watch { last: glance(), since: None } }
+    fn settled(&mut self) -> bool {
+        let now = glance();
+        if now != self.last { (self.last, self.since) = (now, Some(Instant::now())); }
+        self.since.is_some_and(|s| s.elapsed() >= STILL)
+    }
+}
+/// The window in front and a small copy of what it shows, without the mouse.
+fn glance() -> (usize, Vec<u8>) {
+    let window = front();
+    (window, copy(place(window), 960, 540))
+}
+fn place(window: usize) -> [i32; 4] {
+    let mut r: RECT = unsafe { std::mem::zeroed() };
+    unsafe { GetWindowRect(window as _, &mut r); }
+    [r.left, r.top, (r.right - r.left).max(1), (r.bottom - r.top).max(1)]
+}
+/// A part of the desktop in another size, or in its own, which keeps every pixel as it is.
+fn copy([left, top, from_wide, from_high]: [i32; 4], wide: i32, high: i32) -> Vec<u8> {
+    let mut pixels = vec![0u8; (wide * high * 4) as usize];
+    unsafe {
+        let screen = GetDC(std::ptr::null_mut());
+        let (dc, bitmap) = (CreateCompatibleDC(screen), CreateCompatibleBitmap(screen, wide, high));
+        let before = SelectObject(dc, bitmap);
+        SetStretchBltMode(dc, COLORONCOLOR);
+        StretchBlt(dc, 0, 0, wide, high, screen, left, top, from_wide, from_high, SRCCOPY);
+        SelectObject(dc, before);
+        let mut form: BITMAPINFO = std::mem::zeroed();
+        form.bmiHeader = BITMAPINFOHEADER { biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32, biWidth: wide, biHeight: -high, biPlanes: 1, biBitCount: 32, ..std::mem::zeroed() };
+        GetDIBits(dc, bitmap, 0, high as u32, pixels.as_mut_ptr() as _, &mut form, DIB_RGB_COLORS);
+        DeleteObject(bitmap);
+        DeleteDC(dc);
+        ReleaseDC(std::ptr::null_mut(), screen);
+    }
+    pixels
+}
+fn owner(window: usize) -> u32 {
+    let mut id = 0;
+    unsafe { GetWindowThreadProcessId(window as _, &mut id) };
+    id
+}
+
+/// A button the model clicked once and wants pressed whenever it shows up in the same program.
+struct Button { name: String, program: u32, looks: Vec<Patch> }
+
+impl Computer {
+    /// Starts the controller in the background, unless it runs.
+    fn wake(&mut self) -> Result<(), String> {
+        if let Some(c) = &mut self.controller {
+            if c.child.try_wait().map_err(text)?.is_none() { return Ok(()); }
+            *self.running.lock().unwrap() = None;
+            c.stop();
+            (self.controller, self.state, self.pending) = (None, None, None);
+        }
+        if self.starting.is_none() {
+            let folder = self.folder.clone();
+            self.starting = Some(std::thread::spawn(move || Controller::start(&folder)));
+        }
+        Ok(())
+    }
+    fn controller(&mut self) -> Result<Line, String> {
+        self.wake()?;
+        if let Some(start) = self.starting.take() {
+            let c = start.join().map_err(|_| "computer control could not start")??;
+            *self.running.lock().unwrap() = Some(c.job);
+            self.controller = Some(c);
+        }
+        Ok(self.controller.as_ref().unwrap().line.clone())
+    }
+
+    /// Screens count from 1, the main one first.
+    fn see(&mut self, screen: Option<u64>) -> Result<Value, String> {
+        self.wake()?;
+        let screens = screens();
+        let at = screen.map_or_else(|| self.seen.as_ref().map_or(0, |s| s.screen), |n| (n as usize).wrapping_sub(1));
+        let place = *screens.get(at).ok_or_else(|| format!("There is no screen {}. This PC has {}.", at.wrapping_add(1), screens.len()))?;
+        let front = front();
+        let scale = (place[2].max(place[3]) as f64 / LONGEST as f64).max(1.0);
+        let small = photograph(place, scale)?;
+        let (width, height) = small.dimensions();
+        let mut jpeg = Vec::new();
+        JpegEncoder::new_with_quality(&mut jpeg, 85).encode_image(&small).map_err(text)?;
+        let mut tip = POINT { x: 0, y: 0 };
+        unsafe { GetCursorPos(&mut tip); }
+        let (x, y) = ((tip.x - place[0]) as f64 / scale, (tip.y - place[1]) as f64 / scale);
+        let mouse = if x >= 0.0 && y >= 0.0 && x < width as f64 && y < height as f64 { format!(" The tip of the mouse is at {x:.0}, {y:.0}.") } else { String::new() };
+        self.seen = Some(Seen { screen: at, x: place[0] as f64, y: place[1] as f64, width: width as f64, height: height as f64, scale, front });
+        Ok(json!([
+            { "type": "image", "mimeType": "image/jpeg", "data": BASE64_STANDARD.encode(jpeg) },
+            { "type": "text", "text": format!("Screen {} of {}, {width} x {height} pixels.{mouse} {IN_FRONT} {}", at + 1, screens.len(), title(front)) }
+        ]))
+    }
+
+    /// Turns a point in the last picture into one on the desktop.
+    fn point(&self, a: &Value, x: &str, y: &str) -> Result<Value, String> {
+        let s = self.seen.as_ref().ok_or("Look at the screen with see first.")?;
+        let (Some(x), Some(y)) = (a[x].as_f64(), a[y].as_f64()) else { return Err(format!("{x} and {y} must be numbers.")) };
+        if x < 0.0 || y < 0.0 || x >= s.width || y >= s.height { return Err(format!("That point is outside the picture, which is {} x {}.", s.width, s.height)); }
+        Ok(json!({ "point": { "space": "desktop_px", "x": (s.x + x * s.scale).round(), "y": (s.y + y * s.scale).round() } }))
+    }
+
+    /// The model names the window it means to type into. Keys that open or switch windows go anywhere.
+    fn meant(&self, a: &Value, keys: &[String]) -> Result<(), String> {
+        if keys.iter().any(|k| ["win", "super", "meta", "cmd", "command"].contains(&k.as_str())) || (keys.iter().any(|k| k == "alt") && keys.iter().any(|k| k == "tab")) { return Ok(()); }
+        let (meant, now) = (a["window"].as_str().unwrap_or_default().trim(), title(front()));
+        if !meant.is_empty() && now.to_lowercase().contains(&meant.to_lowercase()) { return Ok(()); }
+        Err(format!("Nothing was typed. The window in front is: {now}. Bring the window you mean to the front first, then give part of its title as window."))
+    }
+
+    /// Puts the window the model last saw in front back there, if Tephra took its place to ask the user.
+    fn step_back(&self) {
+        let Some(s) = &self.seen else { return };
+        if s.front == front() || !ours(front()) { return; }
+        unsafe { if IsWindow(s.front as _) != 0 { SetForegroundWindow(s.front as _); } }
+        sleep(Duration::from_millis(250));
+    }
+
+    /// Carries out one action, or the same one several times, and shows what came of it.
+    fn act(&mut self, action: Value, times: usize) -> Result<Value, String> {
+        let s = self.seen.as_ref().ok_or("Look at the screen with see first.")?;
+        // Keys go to the window in front, so it has to be the one the model saw there and the one it means.
+        if action["target"]["focused"] == true && s.front != front() {
+            let mut now = self.see(None)?;
+            now[1]["text"] = json!(format!("Nothing was typed: another window came to the front since you last looked. {}", now[1]["text"].as_str().unwrap_or_default()));
+            return Ok(now);
+        }
+        let note = self.carry(action, times)?;
+        self.show(&note)
+    }
+    /// A picture with a remark in front of its text.
+    fn show(&mut self, note: &str) -> Result<Value, String> {
+        let mut now = self.see(None)?;
+        now[1]["text"] = json!(format!("{note}{}", now[1]["text"].as_str().unwrap_or_default()));
+        Ok(now)
+    }
+
+    /// Returns what went wrong, in words, or nothing.
+    fn carry(&mut self, action: Value, times: usize) -> Result<String, String> {
+        // Windows drops clicks and keys for a program with more rights than ours, and tells nobody.
+        let point = action["target"]["point"].as_object().or(action["from"]["point"].as_object()).map(|p| POINT { x: p["x"].as_f64().unwrap_or(0.0) as i32, y: p["y"].as_f64().unwrap_or(0.0) as i32 });
+        let owner = owner(point.map_or_else(front, |p| unsafe { WindowFromPoint(p) as usize }));
+        if owner != 0 && !crate::admin::is_admin() && crate::admin::runs_as_admin(owner) {
+            return Err("Nothing was done: that window runs as administrator, so Windows blocks every click and key from Tephra. Do not try another way. Tell the user to turn on \"Run as administrator\" in Tephra's Settings.".into());
+        }
+        let line = self.controller()?;
+        // Whatever the last action still had to say comes first.
+        let mut note = match self.pending.take().map(|p| p.recv().unwrap_or(Err(Fault::Broken("computer control stopped".into())))) {
+            Some(answer) => self.outcome(answer).err().map(|why| format!("The action before this one may have failed: {} ", String::from(why))),
+            None => None,
+        }.unwrap_or_default();
+        let kept = self.state.take().filter(|(_, at)| at.elapsed() < FRESH).map(|(id, _)| id);
+        let takes = SETTLE + match action["action"].as_str() {
+            Some("type_text") => Duration::from_millis(KEY_GAP) * action["text"].as_str().map_or(0, |t| t.chars().count()) as u32,
+            Some("drag") => Duration::from_millis(action["duration_ms"].as_u64().unwrap_or(800)) * times as u32,
+            Some("hold_key") => Duration::from_millis(HOLD),
+            _ => Duration::ZERO,
+        };
+        let mut again = kept.is_some();
+        let mut state = match kept { Some(id) => id, None => line.picture()? };
+        loop {
+            let (tell, told) = mpsc::channel();
+            let mut watch = Watch::new();
+            let (to, body, began) = (line.clone(), json!({ "state_id": state, "deadline_ms": 120_000, "actions": vec![&action; times] }), Instant::now());
+            std::thread::spawn(move || tell.send(to.call("/actions", Some(&body))));
+            // A refusal comes at once. Otherwise the action is done by the time the window has settled, and the controller
+            // only takes its own picture, which it can finish while the model thinks.
+            let answer = loop {
+                match told.recv_timeout(Duration::from_millis(20)) {
+                    Err(mpsc::RecvTimeoutError::Timeout) => {}
+                    Err(_) => return Err("computer control stopped".into()),
+                    Ok(answer) => break Some(answer),
+                }
+                if began.elapsed() >= takes || (began.elapsed() + SETTLE >= takes + LEAST && watch.settled()) { break None; }
+            };
+            match answer.map(|a| self.outcome(a)) {
+                None => self.pending = Some(told),
+                // The kept picture may be out of date, for example if a window opened since. Nothing was done, so try on a new one.
+                Some(Err(Fault::Refused(_))) if again => { again = false; state = line.picture()?; continue; }
+                Some(Err(fault)) => note += &format!("It was not carried out: {} ", String::from(fault)),
+                Some(Ok(())) => while began.elapsed() < takes && !(began.elapsed() + SETTLE >= takes + LEAST && watch.settled()) { sleep(Duration::from_millis(20)); },
+            }
+            break;
+        }
+        Ok(note)
+    }
+
+    /// Keeps what a button looks like, both on its own and with the mouse on it, since many change then.
+    fn remember(&mut self, name: &str, target: &Value) -> Result<String, String> {
+        let scale = self.seen.as_ref().map_or(1.0, |s| s.scale);
+        let (wide, high) = ((30.0 * scale) as i32, (14.0 * scale) as i32);
+        let at = |k: &str| target["point"][k].as_f64().unwrap_or(0.0) as i32;
+        let spot = [at("x") - wide / 2, at("y") - high / 2, wide, high];
+        let look = || Patch::new(copy(spot, wide, high), wide as usize, high as usize);
+        let mut looks = vec![look()];
+        self.carry(json!({ "action": "move_pointer", "target": target }), 1)?;
+        looks.push(look());
+        let looks: Vec<Patch> = looks.into_iter().flatten().collect();
+        if looks.is_empty() { return Ok(format!("{name} was not remembered: there is nothing to recognise at that point. ")); }
+        let program = owner(unsafe { WindowFromPoint(POINT { x: at("x"), y: at("y") }) as usize });
+        self.buttons.retain(|b| b.name != name);
+        self.buttons.push(Button { name: name.into(), program, looks });
+        Ok(format!("{name} is remembered. "))
+    }
+
+    /// Waits until the window in front changes visibly, and presses the named buttons by itself whenever they show up.
+    fn wait(&mut self, seconds: f64, names: &[&str]) -> Result<Value, String> {
+        /// How much of the window has to change within a second, for example by a message that opens.
+        const MUCH: f64 = 0.06;
+        for name in names {
+            if !self.buttons.iter().any(|b| b.name == *name) { return Err(format!("No button is remembered as {name}. Click it once with remember.")); }
+        }
+        let limit = Duration::from_secs_f64(seconds.clamp(1.0, 120.0));
+        let began = Instant::now();
+        let first = front();
+        let mut seen: Vec<(Instant, Vec<u8>)> = vec![];
+        let (mut stirred, mut still): (Option<Instant>, Instant) = (None, Instant::now());
+        let (mut presses, mut idle, mut last): (Vec<&str>, usize, Option<(i32, i32)>) = (vec![], 0, None);
+        let why = loop {
+            if self.stopped.load(Ordering::Relaxed) { return Err("Stopped.".into()); }
+            if began.elapsed() >= limit { break "the time was up"; }
+            let (window, now) = glance();
+            if window != first { break "another window came to the front"; }
+            // One that is still moving is pressed only once it has come to rest.
+            let found = if names.is_empty() { None } else { self.look_for(window, names) };
+            if let Some((name, x, y)) = found {
+                if last == Some((x, y)) {
+                    let point = json!({ "point": { "space": "desktop_px", "x": x, "y": y } });
+                    let note = self.carry(json!({ "action": "drag", "from": point, "to": point, "button": "left", "duration_ms": HOLD, "steps": 2 }), 1)?;
+                    if !note.is_empty() { return self.show(&note); }
+                    presses.push(name);
+                    idle = if change(&now, &glance().1) < 0.001 { idle + 1 } else { 0 };
+                    if idle == 3 { break "pressing the button changes nothing"; }
+                    seen.clear();
+                    (stirred, last) = (None, None);
+                    continue;
+                }
+                last = Some((x, y));
+                sleep(Duration::from_millis(80));
+                continue;
+            }
+            last = None;
+            if seen.last().is_some_and(|(_, p)| change(p, &now) > 0.01) { still = Instant::now(); }
+            if stirred.is_none() && seen.iter().any(|(_, p)| change(p, &now) >= MUCH) { stirred = Some(Instant::now()); }
+            if let Some(since) = stirred {
+                if still.elapsed() >= Duration::from_millis(500) { break "the window changed"; }
+                if since.elapsed() >= Duration::from_secs(3) { break "the window keeps changing"; }
+            }
+            seen.push((Instant::now(), now));
+            seen.retain(|(at, _)| at.elapsed() < Duration::from_millis(1100));
+            sleep(Duration::from_millis(120));
+        };
+        let mut pressed = String::new();
+        for name in names {
+            let n = presses.iter().filter(|p| p == &name).count();
+            if n > 0 { pressed += &format!(" Pressed {name} {n} time{}.", if n == 1 { "" } else { "s" }); }
+        }
+        self.show(&format!("Waited {:.0} seconds, until {why}.{pressed} ", began.elapsed().as_secs_f64()))
+    }
+
+    fn look_for<'a>(&self, window: usize, names: &[&'a str]) -> Option<(&'a str, i32, i32)> {
+        let program = owner(window);
+        let wanted: Vec<_> = names.iter().filter_map(|n| self.buttons.iter().find(|b| b.name == *n && b.program == program).map(|b| (*n, b))).collect();
+        if wanted.is_empty() { return None; }
+        let at = place(window);
+        let picture = copy(at, at[2], at[3]);
+        wanted.into_iter().find_map(|(name, b)| b.looks.iter().find_map(|l| l.find(&picture, at[2] as usize, at[3] as usize)).map(|(x, y)| (name, at[0] + x as i32, at[1] + y as i32)))
+    }
+
+    /// Whether an action was carried out. Keeps the controller's picture from after it for the next one.
+    fn outcome(&mut self, answer: Answer) -> Result<(), Fault> {
+        let mut done = answer?;
+        let id = done["final_successor_state_id"].take();
+        self.state = id.is_string().then(|| (id, Instant::now()));
+        let results = done["results"].as_array().cloned().unwrap_or_default();
+        let result = results.iter().find(|r| r["execution"]["status"] != "dispatched").or(results.first()).unwrap_or(&Value::Null);
+        let status = result["execution"]["status"].as_str().unwrap_or("unknown");
+        if status == "dispatched" { return Ok(()); }
+        let why = format!("{} ({status})", result["error"]["message"].as_str().unwrap_or("no reason was given"));
+        Err(if status == "refused" { Fault::Refused(why) } else { Fault::Broken(why) })
+    }
+
+    fn run(&mut self, name: &str, a: &Value) -> Result<Value, String> {
+        if name != "see" && name != "wait" { self.step_back(); }
+        let words = |k: &str| a[k].as_str().filter(|s| !s.is_empty()).ok_or(format!("{k} is missing."));
+        let focused = json!({ "focused": true });
+        match name {
+            "see" => self.see(a["screen"].as_u64()),
+            // A drag that ends where it starts is a click that is held. The controller's own click is over too soon for games.
+            "click" => {
+                let target = self.point(a, "x", "y")?;
+                let hold = a["hold"].as_u64().unwrap_or(HOLD).clamp(HOLD, 10_000);
+                let note = match a["remember"].as_str().map(str::trim).filter(|n| !n.is_empty()) { Some(name) => self.remember(name, &target)?, None => String::new() };
+                let mut done = self.act(json!({ "action": "drag", "from": target, "to": target, "button": a["button"].as_str().unwrap_or("left"), "duration_ms": hold, "steps": 2 }), a["count"].as_u64().unwrap_or(1).clamp(1, 3) as usize)?;
+                done[1]["text"] = json!(note + done[1]["text"].as_str().unwrap_or_default());
+                Ok(done)
+            }
+            "wait" => self.wait(a["seconds"].as_f64().unwrap_or(30.0), &[]),
+            "wait_and_press" => {
+                let names: Vec<&str> = a["buttons"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+                if names.is_empty() { return Err("buttons is missing.".into()); }
+                self.wait(a["seconds"].as_f64().unwrap_or(30.0), &names)
+            }
+            "move" => { let target = self.point(a, "x", "y")?; self.act(json!({ "action": "move_pointer", "target": target }), 1) }
+            "drag" => { let (from, to) = (self.point(a, "x", "y")?, self.point(a, "to_x", "to_y")?); self.act(json!({ "action": "drag", "from": from, "to": to }), 1) }
+            "scroll" => { let target = self.point(a, "x", "y")?; self.act(json!({ "action": "scroll", "target": target, "direction": words("direction")?, "amount": a["amount"].as_u64().unwrap_or(5).clamp(1, 100) }), 1) }
+            "type" => {
+                let text = words("text")?;
+                if text.chars().count() > TYPED { return Err(format!("Type at most {TYPED} characters at a time.")); }
+                self.meant(a, &[])?;
+                self.act(json!({ "action": "type_text", "target": focused, "text": text, "interval_ms": KEY_GAP }), 1)
+            }
+            "press" => {
+                let keys: Vec<String> = words("keys")?.split('+').map(|k| k.trim().to_lowercase()).filter(|k| !k.is_empty()).collect();
+                self.meant(a, &keys)?;
+                self.act(if keys.len() == 1 { json!({ "action": "hold_key", "target": focused, "key": keys[0], "duration_ms": HOLD }) } else { json!({ "action": "hotkey", "target": focused, "keys": keys }) }, 1)
+            }
+            _ => Err(format!("There is no tool named {name}.")),
+        }
+    }
+}
+
+fn tools() -> Value {
+    let number = |what: &str| json!({ "type": "number", "description": what });
+    let (x, y) = (number("Pixels from the left of the last picture"), number("Pixels from the top of the last picture"));
+    const LONG: &str = "A script that waits must begin with this line, or it is cut off after 10 seconds: // @exec: {\"yield_time_ms\": 130000}";
+    let seconds = json!({ "type": "number", "description": "The longest to wait, up to 120" });
+    let window = json!({ "type": "string", "description": "Part of the title of the window you mean. It has to be in front, or nothing is typed" });
+    let tool = |name: &str, what: &str, args: Value, need: &[&str]| json!({
+        "name": name,
+        "description": format!("{what} Always read all it returns, a picture of the screen or why nothing was done: for (const c of result.content) c.type === 'image' ? image(c) : text(c.text). So there is no need to wait or to call see after an action. When one script does several things, only its last picture reaches you"),
+        "inputSchema": { "type": "object", "properties": args, "required": need, "additionalProperties": false },
+        "annotations": { "readOnlyHint": name == "see" || name == "wait", "openWorldHint": false }
+    });
+    json!([
+        tool("see", "Looks at the user's real screen.", json!({ "screen": { "type": "integer", "description": "1 is the main screen. Left out: the one you looked at last." } }), &[]),
+        tool("click", "Clicks a point on the user's real screen.", json!({ "what": { "type": "string", "description": "What is at that point, in a few words. The user is asked with it" }, "x": x, "y": y, "button": { "type": "string", "enum": ["left", "right", "middle"] }, "count": { "type": "integer", "description": "2 for a double click" }, "hold": { "type": "integer", "description": "Milliseconds to keep the button down, up to 10000, for buttons that count on while they are held" }, "remember": { "type": "string", "description": "A name for this button, such as OK, if it will come back. wait_and_press then presses it by itself" } }), &["what", "x", "y"]),
+        tool("wait", &format!("Waits until something visibly changes in the window in front, such as a message that opens, or until the time is up. Use it in place of sleeping or looking again and again. {LONG}"), json!({ "seconds": seconds }), &["seconds"]),
+        tool("wait_and_press", &format!("Like wait, but presses remembered buttons by itself whenever they show up, and goes on waiting. Use it for messages you have seen before and always answer the same way: click their button once with remember, then let this do it. {LONG}"), json!({ "seconds": seconds, "buttons": { "type": "array", "items": { "type": "string" }, "description": "Names given with remember" } }), &["seconds", "buttons"]),
+        tool("move", "Moves the mouse to a point without clicking, for example to open a menu or a tip.", json!({ "x": x, "y": y }), &["x", "y"]),
+        tool("drag", "Drags from one point to another.", json!({ "x": x, "y": y, "to_x": x, "to_y": y }), &["x", "y", "to_x", "to_y"]),
+        tool("scroll", "Scrolls at a point.", json!({ "x": x, "y": y, "direction": { "type": "string", "enum": ["up", "down", "left", "right"] }, "amount": { "type": "integer", "description": "Wheel steps, 5 if left out" } }), &["x", "y", "direction"]),
+        tool("type", "Types text into the window in front, where the cursor is.", json!({ "text": { "type": "string" }, "window": window }), &["text", "window"]),
+        tool("press", "Presses a key, or keys together.", json!({ "keys": { "type": "string", "description": "For example enter, win or ctrl+s" }, "window": window }), &["keys", "window"]),
+    ])
+}
+
+/// Answers MCP requests, one JSON object per line, until Codex closes the pipe.
+pub fn serve(folder: PathBuf) {
+    let running = Running::default();
+    // Points are real pixels, whatever size Windows shows things at.
+    unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2); }
+    let mut computer = Computer { folder, controller: None, starting: None, seen: None, state: None, pending: None, running: running.clone(), stopped: Arc::default(), buttons: vec![] };
+    let stop = computer.stopped.clone();
+    // Requests are read here while one is carried out, so that Stop reaches it at once.
+    let now: Arc<Mutex<Option<Value>>> = Arc::default();
+    let (send, asked) = mpsc::channel::<Value>();
+    let busy = now.clone();
+    std::thread::spawn(move || {
+        for line in std::io::stdin().lock().lines().map_while(Result::ok) {
+            let Ok(ask) = serde_json::from_str::<Value>(&line) else { continue };
+            if ask["method"] == "notifications/cancelled" {
+                let current = busy.lock().unwrap();
+                if current.is_some() && *current == Some(ask["params"]["requestId"].clone()) { stop.store(true, Ordering::Relaxed); halt(&running); }
+            } else if send.send(ask).is_err() { break; }
+        }
+        stop.store(true, Ordering::Relaxed);
+        if busy.lock().unwrap().is_some() { halt(&running); }
+    });
+    let mut out = std::io::stdout();
+    for ask in asked {
+        let (Some(id), Some(method)) = (ask.get("id"), ask["method"].as_str()) else { continue };
+        let p = &ask["params"];
+        let answer = match method {
+            "initialize" => Ok(json!({ "protocolVersion": p["protocolVersion"], "capabilities": { "tools": {} }, "serverInfo": { "name": "computer", "version": env!("CARGO_PKG_VERSION") } })),
+            "ping" => Ok(json!({})),
+            "tools/list" => Ok(json!({ "tools": tools() })),
+            "tools/call" => {
+                computer.stopped.store(false, Ordering::Relaxed);
+                *now.lock().unwrap() = Some(id.clone());
+                let done = computer.run(p["name"].as_str().unwrap_or_default(), &p["arguments"]);
+                *now.lock().unwrap() = None;
+                Ok(match done {
+                    Ok(content) => json!({ "content": content }),
+                    Err(e) => json!({ "content": [{ "type": "text", "text": e }], "isError": true }),
+                })
+            }
+            _ => Err(json!({ "code": -32601, "message": "not supported" })),
+        };
+        let mut reply = json!({ "jsonrpc": "2.0", "id": id });
+        match answer { Ok(r) => reply["result"] = r, Err(e) => reply["error"] = e }
+        if writeln!(out, "{reply}").and_then(|_| out.flush()).is_err() { break; }
+    }
+    *computer.running.lock().unwrap() = None;
+    if let Some(Ok(mut c)) = computer.starting.and_then(|s| s.join().ok()) { c.stop(); }
+    if let Some(mut c) = computer.controller { c.stop(); }
+}

@@ -3,11 +3,14 @@
 //! In a long session a model may write a thought or remark of one word, or stop in mid-sentence. Codex resends all of
 //! it, the model copies its own habit, and soon it writes nothing else. What happens to an item depends only on the item
 //! and the one after it, so the start of the prompt stays the same from request to request and Basalt's cache still holds.
+//!
+//! It also leaves out old pictures of the screen, many at a time, for the same reason.
 use base64::{engine::general_purpose::STANDARD, Engine};
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::thread;
 
@@ -87,7 +90,7 @@ fn pass(client: &TcpStream) -> io::Result<()> {
     // Codex gives only its compaction requests no tools.
     let compacting = request.as_ref().is_some_and(|r| r["tools"].as_array().is_none_or(|t| t.is_empty()));
     if let Some(r) = request.as_mut() {
-        if tidy(r) | same_start(r, compacting) {
+        if tidy(r) | forget_pictures(r, ROOM.load(Ordering::Relaxed)) | same_start(r, compacting) {
             body = serde_json::to_vec(r)?;
         }
     }
@@ -121,6 +124,49 @@ fn pass(client: &TcpStream) -> io::Result<()> {
     let _ = io::copy(&mut basalt, &mut to);
     let _ = client.shutdown(Shutdown::Both);
     Ok(())
+}
+
+/// The size at which Codex compacts a session, in tokens.
+static ROOM: AtomicUsize = AtomicUsize::new(0);
+pub fn set_room(tokens: usize) {
+    ROOM.store(tokens, Ordering::Relaxed);
+}
+
+/// Tokens a picture of the screen takes.
+const SCREEN: usize = 2000;
+
+/// Of the pictures one script brings, only the last stays: the others show steps on the way.
+///
+/// A model that uses the PC gets a picture after every step, and would have to compact after some forty of them. Once
+/// they fill six tenths of the room, all but the last quarter go at once. Which ones go depends only on how many there
+/// are, so between two clearings the start of the prompt stays the same. True if the request was changed.
+fn forget_pictures(request: &mut Value, room: usize) -> bool {
+    if room == 0 {
+        return false;
+    }
+    let Some(items) = request["input"].as_array_mut() else { return false };
+    let mut screens: Vec<&mut Value> = vec![];
+    let mut passed = false;
+    for parts in items.iter_mut().filter_map(|i| i.get_mut("output")).filter_map(Value::as_array_mut) {
+        // Other pictures, such as ones the user asked it to look at, have no such line after them.
+        let shows: Vec<bool> = (0..parts.len())
+            .map(|n| parts[n]["type"] == "input_image" && parts.get(n + 1).and_then(|t| t["text"].as_str()).is_some_and(|t| t.contains(crate::computer::IN_FRONT)))
+            .collect();
+        let mut shown: Vec<&mut Value> = parts.iter_mut().zip(shows).filter(|(_, s)| *s).map(|(p, _)| p).collect();
+        let Some(last) = shown.pop() else { continue };
+        for p in shown {
+            *p = serde_json::json!({"type": "input_text", "text": "[a step on the way; the last picture shows how it ended]"});
+            passed = true;
+        }
+        screens.push(last);
+    }
+    let most = (room * 6 / 10 / SCREEN).clamp(8, 60);
+    let step = most - most / 4;
+    let old = screens.len().saturating_sub(most).div_ceil(step) * step;
+    for p in screens.into_iter().take(old) {
+        *p = serde_json::json!({"type": "input_text", "text": "[an older picture of the screen, no longer kept]"});
+    }
+    passed || old > 0
 }
 
 /// Tools stand at the start of a prompt, so a compaction without them would make Basalt read the whole session again.
@@ -304,6 +350,31 @@ mod tests {
         assert!(size(&r["input"][1]["output"]) < 700);
         assert_eq!(r["input"][3], result(5000));
         assert!(!shorten(&mut json!({"input": [ask, ask]}), 200, 100));
+    }
+
+    #[test]
+    fn old_pictures_go_many_at_a_time() {
+        let look = |n: usize| json!({"type": "custom_tool_call_output", "call_id": n, "output": [{"type": "input_text", "text": "Script completed"}, {"type": "input_image", "image_url": n}, {"type": "input_text", "text": format!("Screen 1 of 1, 9 x 9 pixels. {} x", crate::computer::IN_FRONT)}]});
+        let photo = json!({"type": "custom_tool_call_output", "call_id": "p", "output": [{"type": "input_image", "image_url": "photo"}]});
+        // Which pictures are left after so many looks, with a room for 24 of them.
+        let left = |n: usize| {
+            let mut r = json!({"input": std::iter::once(photo.clone()).chain((0..n).map(look)).collect::<Vec<_>>()});
+            assert_eq!(forget_pictures(&mut r, 80_000), n > 24);
+            assert_eq!(r["input"][0], photo);
+            r["input"].as_array().unwrap()[1..].iter().filter_map(|i| i["output"][1]["image_url"].as_u64()).collect::<Vec<_>>()
+        };
+        assert_eq!(left(24), (0..24).collect::<Vec<_>>());
+        assert_eq!(left(25), (18..25).collect::<Vec<_>>());
+        assert_eq!(left(42), (18..42).collect::<Vec<_>>());
+        assert_eq!(left(43), (36..43).collect::<Vec<_>>());
+        // Of several in one answer only the last stays.
+        let mut r = json!({"input": [look(1)]});
+        let more = look(2)["output"].as_array().unwrap()[1..].to_vec();
+        r["input"][0]["output"].as_array_mut().unwrap().extend(more);
+        assert!(forget_pictures(&mut r, 80_000));
+        assert_eq!((&r["input"][0]["output"][1]["type"], &r["input"][0]["output"][3]["image_url"]), (&json!("input_text"), &json!(2)));
+        assert!(!forget_pictures(&mut r, 80_000));
+        assert!(!forget_pictures(&mut json!({"input": (0..99).map(look).collect::<Vec<_>>()}), 0));
     }
 
     #[test]

@@ -1,22 +1,25 @@
 import { invoke } from "@tauri-apps/api/core";
-import { batch } from "solid-js";
+import { batch, createSignal } from "solid-js";
 import { createStore, produce } from "solid-js/store";
 import { CHECKER, checkPrompt, fixPrompt, readVerdict, VERDICT, type Verdict } from "./checker";
 import { plainCommand } from "./command";
 import * as engine from "./engine";
 import { save as pickPlace } from "@tauri-apps/plugin-dialog";
 import { notify } from "./notify";
+import { onScreen } from "./computer";
 import { compactLimit, settings } from "./settings";
 
 export type Mode = "ask" | "auto" | "full";
 export type Item = { id: string; type: string; [key: string]: any };
-export type Approval = { id: number | string; kind: "command" | "file"; threadId: string; itemId: string; reason?: string; command?: string };
+export type Approval = { id: number | string; kind: "command" | "file" | "computer"; threadId: string; itemId: string; reason?: string; command?: string; tool?: string; args?: any };
 /** A message waiting for the current work to finish. */
 export type Queued = { id: number; text: string; images: string[] };
 export type Session = {
   id: string; title: string; cwd: string; updated: number; loaded: boolean;
   turn: string | null; items: Item[]; plan: { step: string; status: string }[];
   tokens: number; window: number; error: string; checking: boolean; queue: Queued[]; checkTokens: number;
+  /** Replaced by a session that went back a step, and kept only until that one gets a message. */
+  hidden?: boolean;
 };
 
 export const [state, set] = createStore({
@@ -34,6 +37,8 @@ export const [state, set] = createStore({
   sessions: {} as Record<string, Session>,
   active: null as string | null,
   approvals: [] as Approval[],
+  /** Goes into the message box: a message that is edited again. */
+  draft: null as { text: string; images: string[] } | null,
   /** Speed of the prompt just read, shown until Basalt lists that request as finished. */
   prefilled: Number(localStorage.prefilled) || 0,
   /** The prompt Basalt is reading at this moment, or null. */
@@ -94,6 +99,8 @@ function append(p: any, field: string) {
 /** Reasoning arrives as text pieces; keep it as one string like every other streamed field. */
 function normal(item: Item): Item {
   if (item.type === "reasoning") return { ...item, text: [...(item.summary ?? []), ...(item.content ?? [])].join("\n") };
+  // Every look at the screen comes with its picture, which only the model needs.
+  if (item.type === "mcpToolCall" && item.server === "computer") return { ...item, result: null };
   return { ...item };
 }
 
@@ -121,6 +128,10 @@ function onEvent(method: string, p: any, id?: number | string) {
     return void setTimeout(connect, 1500);
   }
   if (method === "serverRequest/resolved") return set("approvals", (a) => a.filter((x) => x.id !== p.requestId));
+  if (method === "mcpServer/startupStatus/updated" && p.name === "computer") {
+    if (p.status !== "starting") { hands.set(p.threadId, p.status === "ready"); for (const f of waitingForHands.splice(0)) f(); }
+    return;
+  }
   const t = p?.threadId;
   const c = checks.get(t);
   if (c) {
@@ -140,6 +151,7 @@ function onEvent(method: string, p: any, id?: number | string) {
     case "turn/completed":
       flush();
       set("sessions", t, { turn: null, updated: Date.now() / 1000, error: p.turn.error ? sentence(p.turn.error) : "" });
+      if (p.turn.status === "interrupted") set("sessions", t, "items", (i) => i.turnId === p.turn.id, "stopped", true);
       if (compacting.delete(t)) return drain(t);
       if (p.turn.status === "completed") check(t).then((settled) => {
         if (!settled || !state.sessions[t]) return;
@@ -152,7 +164,7 @@ function onEvent(method: string, p: any, id?: number | string) {
       return void diffs.set(t, p.diff);
     case "item/started":
     case "item/completed":
-      return putItem(t, p.item);
+      return putItem(t, { ...p.item, turnId: p.turnId });
     case "item/agentMessage/delta":
     case "item/plan/delta":
     case "item/reasoning/textDelta":
@@ -180,7 +192,18 @@ function finished(id: string) {
   notify(id, `${unfinished ? "Not finished" : "Finished"}: ${title}`, items.findLast((i) => i.type === "agentMessage")?.text ?? "");
 }
 
+/** Sessions in which the user said yes to everything on the screen. */
+const trusted = new Set<string>();
+const answer = (yes: boolean) => ({ action: yes ? "accept" : "decline", content: yes ? {} : null, _meta: null });
+
 function onRequest(method: string, p: any, id: number | string) {
+  if (method === "mcpServer/elicitation/request" && p.serverName === "computer" && p._meta?.codex_approval_kind === "mcp_tool_call") {
+    const { tool_name: tool, tool_params: args } = p._meta, title = state.sessions[p.threadId]?.title;
+    if (!settings.computer || title === undefined) return engine.reply(id, answer(false));
+    if (state.mode !== "ask" || trusted.has(p.threadId)) return engine.reply(id, answer(true));
+    set("approvals", (a) => [...a, { id, kind: "computer" as const, threadId: p.threadId, itemId: "", tool, args }]);
+    return notify(p.threadId, `Needs you: ${title}`, `${onScreen(tool, args)}?`);
+  }
   const add = (kind: Approval["kind"]) => {
     set("approvals", (a) => [...a, { id, kind, threadId: p.threadId, itemId: p.itemId, reason: p.reason, command: p.command }]);
     const title = state.sessions[p.threadId]?.title;
@@ -193,8 +216,17 @@ function onRequest(method: string, p: any, id: number | string) {
 
 export function decide(a: Approval, decision: "accept" | "acceptForSession" | "decline") {
   set("approvals", (all) => all.filter((x) => x.id !== a.id));
+  if (a.kind === "computer") {
+    if (decision === "acceptForSession") trusted.add(a.threadId);
+    // Clicking the button brought Tephra to the front; the window the model was using goes back there first.
+    return void invoke("computer_step_back").catch(() => {}).then(() => engine.reply(a.id, answer(decision !== "decline")));
+  }
   engine.reply(a.id, { decision });
 }
+
+const seesImages = (m: any) => !!m?.architecture?.input_modalities?.includes("image");
+export const canSee = () => seesImages(currentModel());
+const usesComputer = () => settings.computer && canSee();
 
 export const loadedModel = (list: any) => (list.data ?? []).find((m: any) => m.status?.value === "loaded");
 
@@ -219,7 +251,8 @@ export async function connect() {
     const model = loadedModel(list);
     if (!model) throw "Waiting for Basalt to finish loading a model.";
     set("restart", false);
-    await engine.start(list, model.id, onEvent, null, compactLimit(model.context_length ?? 0));
+    hands.clear();
+    await engine.start(list, model.id, onEvent, null, compactLimit(model.context_length ?? 0), settings.computer && seesImages(model));
     for (const s of Object.values(state.sessions)) set("sessions", s.id, { turn: null, loaded: false, checking: false });
     set({ phase: "ready", message: "", models: list.data, model: model.id, approvals: [] });
     const efforts: string[] = model.reasoning?.supported_efforts ?? [];
@@ -279,7 +312,9 @@ async function loadSessions() {
   });
 }
 
-const approvals = () => ({ approvalPolicy: state.mode === "ask" ? "on-request" : "never" });
+/** "never" also refuses every click. This asks for nothing but those, and onRequest then says yes. */
+const ONLY_SCREEN = { granular: { sandbox_approval: false, rules: false, skill_approval: false, request_permissions: false, mcp_elicitations: true } };
+const approvals = () => ({ approvalPolicy: state.mode === "ask" ? "on-request" : usesComputer() ? ONLY_SCREEN : "never" });
 const sandbox = () => (state.mode === "full" ? "danger-full-access" : "workspace-write");
 const turnPolicy = () => ({
   ...approvals(),
@@ -302,7 +337,7 @@ const changedSomething = (items: Item[]) =>
     (i.type === "commandExecution" && !(i.commandActions?.length && i.commandActions.every((a: any) => READS.has(a.type)))));
 
 const isPrompt = (i: Item) => i.type === "userMessage";
-const textOf = (i: Item) => i.content.map((c: any) => c.text ?? "").join("\n");
+export const textOf = (i: Item) => i.content.map((c: any) => c.text ?? "").join("\n");
 export const isFix = (i: Item) => isPrompt(i) && textOf(i).startsWith(fixPrompt([]).split("\n")[0]);
 
 /** True once the work is settled, so a queued message may start. */
@@ -322,7 +357,7 @@ async function check(id: string): Promise<boolean> {
   let thread = "";
   try {
     const r = await engine.request("thread/start", {
-      cwd: s.cwd, model: state.model, sandbox: sandbox(), approvalPolicy: "never", ephemeral: true, developerInstructions: CHECKER,
+      cwd: s.cwd, model: state.model, sandbox: sandbox(), approvalPolicy: "never", ephemeral: true, ...(usesComputer() ? { config: { "mcp_servers.computer.enabled": false } } : {}), developerInstructions: CHECKER,
     });
     thread = r.thread.id;
     const text = await new Promise<string>((done, fail) => {
@@ -394,14 +429,66 @@ function stopCheck(id: string) {
   c?.done("");
 }
 
+/** The steps of a stored session. Each knows its turn, which is what Codex can go back to. */
+const itemsOf = (thread: any): Item[] =>
+  thread.turns.flatMap((t: any) => t.items.map((i: any) => normal({ ...i, turnId: t.id, at: (t.startedAt ?? 0) * 1000, stopped: t.status === "interrupted" })));
+
+/** A copy of a session: all of it, up to and with one turn, or only what came before one. */
+async function copyOf(id: string, part: { lastTurnId?: string; beforeTurnId?: string }, title: string) {
+  const old = state.sessions[id];
+  const r = await engine.request("thread/fork", { threadId: id, model: state.model, modelProvider: "basalt", cwd: old.cwd, sandbox: sandbox(), ...approvals(), ...part });
+  const items = itemsOf(r.thread), prompts = items.filter(isPrompt).length;
+  const kept = JSON.parse(localStorage[`checks/${id}`] ?? "[]").filter((k: any) => k.prompt <= prompts);
+  if (kept.length) localStorage[`checks/${r.thread.id}`] = JSON.stringify(kept);
+  set("sessions", r.thread.id, { ...blank(r.thread.id, r.cwd ?? old.cwd), title, items: withChecks(r.thread.id, items), loaded: true });
+  engine.request("thread/name/set", { threadId: r.thread.id, name: title }).catch(() => {});
+  set("active", r.thread.id);
+  return r.thread.id as string;
+}
+
+export async function fork(id: string, lastTurnId?: string) {
+  const base = state.sessions[id].title.replace(/ \(fork(?: \d+)?\)$/, ""), names = new Set(Object.values(state.sessions).map((s) => s.title));
+  let title = `${base} (fork)`;
+  for (let n = 2; names.has(title); n++) title = `${base} (fork ${n})`;
+  await copyOf(id, lastTurnId ? { lastTurnId } : {}, title).catch((e) => set("sessions", id, "error", sentence(e)));
+}
+
+/** The session as it was before the last step back, to return to until the new one gets a message. */
+const [rewound, setRewound] = createSignal<{ now: string; before: string } | null>(null);
+export const canUndoEdit = () => !!rewound() && rewound()!.now === state.active && !current()?.turn;
+
+/** Goes back to before a message and puts it in the message box. Files stay as they are. */
+export async function edit(id: string, item: Item) {
+  const s = state.sessions[id];
+  try {
+    const now = await copyOf(id, { beforeTurnId: item.turnId }, s.title);
+    const last = rewound();
+    if (last?.now === id) remove(id, true); // a step back from a step back: the first one stays the one to return to
+    setRewound({ now, before: last?.now === id ? last.before : id });
+    set("sessions", id, "hidden", true);
+    set("draft", { text: textOf(item), images: item.content.filter((c: any) => c.type === "image" && c.url?.startsWith("data:")).map((c: any) => c.url) });
+  } catch (e) {
+    set("sessions", id, "error", sentence(e));
+  }
+}
+export const clearDraft = () => set("draft", null);
+export function undoEdit() {
+  const r = rewound();
+  if (!r) return;
+  setRewound(null);
+  set("sessions", r.before, "hidden", false);
+  set("draft", { text: "", images: [] });
+  open(r.before);
+  remove(r.now, true);
+}
+
 export async function open(id: string) {
   set("active", id);
   const s = state.sessions[id];
   if (s.loaded) return;
   try {
     const r = await engine.request("thread/resume", { threadId: id, model: state.model, modelProvider: "basalt", ...approvals() });
-    const items = r.thread.turns.flatMap((t: any) => t.items).map(normal);
-    set("sessions", id, { items: withChecks(id, items), loaded: true });
+    set("sessions", id, { items: withChecks(id, itemsOf(r.thread)), loaded: true });
     // Codex counts again only with the next answer; until then the log knows how full the session was.
     const size = await invoke<number>("session_size", { id }).catch(() => 0);
     if (size && !state.sessions[id]?.tokens) set("sessions", id, "tokens", size);
@@ -421,7 +508,8 @@ export async function rename(id: string, title: string) {
   });
 }
 
-export async function remove(id: string) {
+/** Deletes a session. One that shares its folder with a copy leaves the folder alone. */
+export async function remove(id: string, shared = Object.values(state.sessions).some((s) => s.id !== id && s.cwd === state.sessions[id].cwd)) {
   const s = state.sessions[id];
   stopCheck(id);
   if (s.turn) await engine.request("turn/interrupt", { threadId: id, turnId: s.turn }).catch(() => {});
@@ -430,7 +518,7 @@ export async function remove(id: string) {
   } catch (e) {
     return set("sessions", id, "error", sentence(e));
   }
-  invoke("chat_close", { path: s.cwd });
+  if (!shared) invoke("chat_close", { path: s.cwd });
   localStorage.removeItem(`checks/${id}`);
   diffs.delete(id);
   batch(() => {
@@ -477,6 +565,19 @@ const stamp = () => {
   return `${d.slice(0, 10)}-${d.slice(11, 19).replace(/:/g, "")}`;
 };
 
+/** Whether the screen tools of a session started. Without them a model writes its own clumsy ones, so nothing is sent then. */
+const hands = new Map<string, boolean>();
+const waitingForHands: (() => void)[] = [];
+async function haveHands(id: string) {
+  if (!usesComputer()) return;
+  for (const end = Date.now() + 20_000; !hands.has(id) && Date.now() < end;)
+    await new Promise<void>((r) => { waitingForHands.push(r); setTimeout(r, 500); });
+  if (hands.get(id)) return;
+  hands.delete(id);
+  restartSoon();
+  throw "The screen tools did not start, so nothing was sent. Tephra is starting them again; send it once more in a few seconds.";
+}
+
 export async function submit(text: string, images: string[] = []) {
   let s = current();
   if (!s) {
@@ -486,13 +587,20 @@ export async function submit(text: string, images: string[] = []) {
       cwd, model: state.model, sandbox: sandbox(), ...approvals(), ...(folder ? {} : { developerInstructions: NO_FOLDER }),
     });
     const id = r.thread.id;
+    await haveHands(id).catch((e) => { engine.request("thread/delete", { threadId: id }).catch(() => {}); throw e; });
     set("sessions", id, { ...blank(id, r.cwd), title: firstLine(text) || "Image", loaded: true });
     set("active", id);
     s = state.sessions[id];
   }
+  if (!s.turn) await haveHands(s.id);
   stopCheck(s.id);
   rounds.delete(s.id);
   await send(s.id, text, images);
+  const back = rewound();
+  if (back?.now !== s.id || state.sessions[s.id].error) return;
+  // The new message is in, so the session it replaces leaves the list. Codex keeps it among its archived ones.
+  setRewound(null);
+  await engine.request("thread/archive", { threadId: back.before }).then(() => set("sessions", back.before, undefined!), () => set("sessions", back.before, "hidden", false));
 }
 
 async function send(id: string, text: string, images: string[] = []) {

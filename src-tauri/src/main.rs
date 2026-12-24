@@ -1,19 +1,29 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod admin;
 mod basalt;
 mod chats;
 mod codex;
+mod computer;
 mod context;
 mod engines;
 mod links;
 mod logs;
 mod relay;
 mod notify;
+mod patch;
 mod voice;
 
 use tauri::{Manager, RunEvent};
 
 fn main() {
+    // Codex starts Tephra a second time, without a window, to use the PC.
+    if let (Some("--computer"), Some(folder)) = (std::env::args().nth(1).as_deref(), std::env::args_os().nth(2)) {
+        return computer::serve(folder.into());
+    }
+    if admin::hand_over() {
+        return;
+    }
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .plugin(links::init())
@@ -33,6 +43,11 @@ fn main() {
             basalt::basalt_metrics,
             basalt::basalt_slots,
             basalt::basalt_address,
+            admin::admin,
+            admin::set_admin,
+            computer::computer_ready,
+            computer::computer_download,
+            computer::computer_step_back,
             context::basalt_context,
             context::set_basalt_context,
             chats::chats_root,
@@ -54,6 +69,7 @@ fn main() {
             logs::all_sessions,
             logs::session_export,
             links::forget_pages,
+            links::explore,
             notify::notify,
             voice::voice_ready,
             voice::voice_download,

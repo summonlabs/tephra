@@ -7,8 +7,10 @@ import { DockShell, DockTray } from "@opencode/ui/dock-surface";
 import { Icon } from "@opencode/ui/icon";
 import { IconButton } from "@opencode/ui/icon-button";
 import { Pick, Tool } from "./parts";
+import { computer, getComputer, switchComputer } from "./computer";
+import { settings } from "./settings";
 import { finish, getVoice, quiet, sendSpoken, speaking, talk, voice } from "./voice";
-import { choose, current, currentModel, enqueue, findFiles, isChat, newSession, type Queued, sentence, state, stop, submit, unqueue } from "./store";
+import { canSee, choose, current, currentModel, enqueue, findFiles, canUndoEdit, clearDraft, isChat, isFix, newSession, type Queued, sentence, state, stop, submit, textOf, undoEdit, unqueue } from "./store";
 
 const MODES = [
   { value: "ask", label: "Ask first", hint: "Works in the folder, asks before going further" },
@@ -53,7 +55,7 @@ export function Composer() {
 
   const fit = () => { box.style.height = "auto"; box.style.height = `${Math.min(box.scrollHeight, 260)}px`; };
   const fill = (value: string) => { setText(value); box.value = value; fit(); box.focus(); };
-  const clear = () => { setImages([]); setNote(""); setFiles(null); fill(""); };
+  const clear = () => { back = 0; setImages([]); setNote(""); setFiles(null); fill(""); };
   const fail = (e: any) => setNote(sentence(e));
   const post = () => {
     if (state.phase !== "ready" || !filled()) return;
@@ -66,6 +68,18 @@ export function Composer() {
     clear();
   };
   const send = () => { if (!speaking()) post(); };
+  // Up and Down in the box go through what was asked in this session before. Whatever was being typed is at the end of it.
+  let back = 0, typed = "";
+  const asked = () => [...new Set((current()?.items ?? []).filter((i) => i.type === "userMessage" && !isFix(i)).map((i) => textOf(i)).filter(Boolean).reverse())];
+  const recall = (step: number) => {
+    const all = asked(), to = back + step;
+    if (to < 0 || to > all.length) return false;
+    if (!back) typed = text();
+    back = to;
+    fill(to ? all[to - 1] : typed);
+    box.selectionStart = box.selectionEnd = box.value.length;
+    return true;
+  };
   const queue = () => {
     if (!ready() || !busy()) return;
     enqueue(text().trim(), images());
@@ -136,6 +150,8 @@ export function Composer() {
 
   const TALK = <svg viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-linecap="round" stroke-width="1.25" aria-hidden="true"><path d="M2 6.75v2.5M5 4.25v7.5M8 1.75v12.5M11 4.25v7.5M14 6.75v2.5" /></svg>;
 
+  const SCREEN = <svg viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2.5 2.5h11a1 1 0 0 1 1 1v7a1 1 0 0 1-1 1h-11a1 1 0 0 1-1-1v-7a1 1 0 0 1 1-1M5.5 14h5M8 11.5V14" /></svg>;
+
   const keys = (e: KeyboardEvent) => {
     if (e.isComposing) return;
     // While you speak, Enter ends the recording and Esc throws it away. Hands-free, Enter sends at once and the mic stays on.
@@ -145,6 +161,10 @@ export function Composer() {
       const step = e.key === "ArrowDown" ? 1 : e.key === "ArrowUp" ? -1 : 0;
       if (step) { e.preventDefault(); return void setAt((at() + step + list.length) % list.length); }
       if (e.key === "Enter" || e.key === "Tab") { e.preventDefault(); return pick(list[at()]); }
+    }
+    if (!e.shiftKey && !e.ctrlKey && !e.altKey && !speaking() && box.selectionStart === box.selectionEnd) {
+      if (e.key === "ArrowUp" && (back || !text()) && !box.value.slice(0, box.selectionStart).includes("\n") && recall(1)) return e.preventDefault();
+      if (e.key === "ArrowDown" && back && !box.value.slice(box.selectionStart).includes("\n") && recall(-1)) return e.preventDefault();
     }
     if (e.key === "Escape") return list ? void setFiles(null) : stop();
     if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); send(); }
@@ -158,13 +178,22 @@ export function Composer() {
   onMount(() => {
     const over = (e: DragEvent) => e.preventDefault();
     const drop = (e: DragEvent) => { e.preventDefault(); add(e.dataTransfer?.files ?? []); };
-    const shortcut = (e: KeyboardEvent) => { const k = e.key.toLowerCase(); if (e.ctrlKey && !e.shiftKey && !e.altKey && ["m", "d", "h"].includes(k)) { e.preventDefault(); if (!e.repeat) talk(begin, post, k === "h"); } };
+    const shortcut = (e: KeyboardEvent) => {
+      const k = e.key.toLowerCase();
+      if (!e.ctrlKey || e.shiftKey || e.altKey || !["m", "d", "h", "u"].includes(k)) return;
+      e.preventDefault();
+      if (e.repeat) return;
+      if (k !== "u") talk(begin, post, k === "h");
+      else if (settings.computer || canSee()) switchComputer();
+      else setNote("The loaded model cannot see images.");
+    };
     addEventListener("keydown", shortcut);
     addEventListener("dragover", over);
     addEventListener("drop", drop);
     onCleanup(() => { removeEventListener("keydown", shortcut); removeEventListener("dragover", over); removeEventListener("drop", drop); });
   });
-  createEffect(() => { state.active; state.fresh; box.focus(); });
+  createEffect(() => { state.active; state.fresh; back = 0; box.focus(); });
+  createEffect(() => { const d = state.draft; if (!d) return; clearDraft(); setImages([...d.images]); fill(d.text); });
 
   return (
     <div class="composer">
@@ -178,6 +207,9 @@ export function Composer() {
         </div>
       </Show>
       <DockShell>
+      <Show when={canUndoEdit()}>
+        <div class="went-back"><span>Editing an earlier message. What came after it leaves this chat when you send.</span><Button size="small" onClick={undoEdit}>Undo</Button></div>
+      </Show>
       <Show when={current()?.queue.length}>
         <ul class="queue" aria-label="Queued messages">
           <For each={current()!.queue}>{(q) => (
@@ -200,15 +232,17 @@ export function Composer() {
       <textarea
         ref={box} rows={1} aria-label="Message" readOnly={speaking()}
         placeholder={busy() ? "Enter steers the work, Tab queues for after" : "What should Tephra do?"}
-        onInput={(e) => { setText(e.currentTarget.value); setNote(""); quiet(); fit(); look(); }}
+        onInput={(e) => { setText(e.currentTarget.value); back = 0; setNote(""); quiet(); fit(); look(); }}
         onPaste={(e) => { if (e.clipboardData?.files.length) { e.preventDefault(); add(e.clipboardData.files); } }}
         onBlur={() => { search++; setFiles(null); }}
         onKeyDown={keys}
       />
-      <Show when={note() || voice.problem}><div class="note">{note() || voice.problem}</div></Show>
+      <Show when={note() || voice.problem || computer.problem}><div class="note">{note() || voice.problem || computer.problem}</div></Show>
       <div class="go">
         <Show when={voice.stage === "offer"}><span class="hint">Voice needs a 528 MB download, once.</span><Button onClick={getVoice}>Get it</Button></Show>
         <Show when={voice.stage === "download"}><span class="hint">Getting voice: {Math.round(voice.done / 1e6)} of {Math.round((voice.total || 527_797_280) / 1e6)} MB</span></Show>
+        <Show when={computer.stage === "offer"}><span class="hint">Using the PC needs a 79 MB download from NVIDIA, once.</span><Button onClick={getComputer}>Get it</Button></Show>
+        <Show when={computer.stage === "download"}><span class="hint">Getting it: {Math.round(computer.done / 1048576)} of {Math.round((computer.total || 82_556_425) / 1048576)} MB</span></Show>
         <Show when={listening()}><span class="wave" aria-hidden="true"><Index each={voice.wave}>{(x) => <i style={{ transform: `scaleY(${0.08 + x() * 0.92})` }} />}</Index></span><span class="hint">{voice.free ? "Hands-free: pause to send" : `Listening ${Math.floor(voice.seconds / 60)}:${String(voice.seconds % 60).padStart(2, "0")}`}</span></Show>
         <Show when={voice.stage === "writing"}><span class="hint">Writing it down</span></Show>
         <span class="ear" style={{ "--level": `${voice.level}` }}>
@@ -222,10 +256,10 @@ export function Composer() {
         }>
           <Button class="end" onClick={() => finish()} title="Turn the mic off (Ctrl+H)">End</Button>
         </Show>
-        <Show when={busy()} fallback={<IconButton size="large" variant="submit" icon={<Icon name="arrow-up" />} disabled={!ready()} onClick={send} aria-label="Send" title="Send (Enter)" />}>
+        <Show when={busy()} fallback={<IconButton size="large" variant="submit" class="send" icon={<Icon name="arrow-up" />} disabled={!ready()} onClick={send} aria-label="Send" title="Send (Enter)" />}>
           <Show when={filled() && !speaking()} fallback={<IconButton size="large" class="stop" icon={<Icon name="stop" />} onClick={stop} aria-label="Stop" title="Stop (Esc)" />}>
             <Button onClick={queue} title="Tab: send after this finishes">Queue</Button>
-            <Button variant="contrast" onClick={send} title="Enter: add to the work now">Steer</Button>
+            <IconButton size="large" variant="submit" class="send" icon={<Icon name="arrow-up" />} onClick={send} aria-label="Steer" title="Enter: add to the work now" />
           </Show>
         </Show>
       </div>
@@ -239,6 +273,10 @@ export function Composer() {
           <Pick up label="Reasoning effort" value={state.effort} onPick={(v) => choose("effort", v)}
             choices={currentModel().reasoning.supported_efforts.map((x: string) => ({ value: x, label: `Thinking: ${x}` }))} />
         </Show>
+        <Button variant="ghost" class="screen" classList={{ on: settings.computer }} disabled={!settings.computer && !canSee()} aria-pressed={settings.computer} onClick={switchComputer}
+          title={!canSee() ? "The loaded model cannot see images" : settings.computer ? "The model can see your screen and use the mouse and keyboard. Click to turn off (Ctrl+U)" : "Let the model see your screen and use the mouse and keyboard (Ctrl+U). In Ask first, Tephra asks before each click and key press"}>
+          {SCREEN}{settings.computer ? "Using this PC" : "Use this PC"}
+        </Button>
         <span class="model" title={state.model}>{state.model}</span>
       </DockTray>
     </div>

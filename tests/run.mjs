@@ -225,7 +225,7 @@ const parts = {
     await key("n", CTRL); await check("Ctrl+N takes the cursor to the box", await js(`document.activeElement.tagName === "TEXTAREA"`));
     await key(",", CTRL); await check("Ctrl+, opens Settings", await has(".settings")); await key(",", CTRL); await check("and closes it", !(await has(".settings")));
     await js(`window.__dialog = null`); await click("[data-dock-surface=tray] button"); await check("cancelling the folder picker changes nothing", await has("h1[aria-label=Tephra]"));
-    if (await has(".recent button")) { await click(".recent button"); await check("a recent folder is picked", await has(".recent .on")); await click(".recent .on"); await check("and let go again", !(await has(".recent .on"))); }
+    if (await has(".recent .pick-folder")) { await click(".recent .pick-folder"); await check("a recent folder is picked", await has(".recent .on")); await click(".recent .on"); await check("and let go again", !(await has(".recent .on"))); }
   },
   async box() {
     await inProject();

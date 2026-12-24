@@ -44,12 +44,22 @@ const TOOL_NOTES: &str = " In exec scripts only what you pass to text(...) comes
 text(...) on each result. If a script returns nothing, you left that out; the command itself did not come back empty.";
 const WINDOWS_NOTES: &str = " Commands run in Windows PowerShell 5.1. Join commands with ; because && and || are errors there, \
 and use PowerShell's own commands and options, such as Get-ChildItem -Force instead of ls -la. \
-When you start a separate or background program, keep its window hidden: Start-Process -WindowStyle Hidden, or windowsHide: true in Node. \
+When you start a server or another program that runs in the background, keep its window hidden: Start-Process -WindowStyle Hidden, or windowsHide: true in Node. \
+An app the user is meant to see, such as Paint or Notepad, opens normally. \
 Never add 2>$null or 2>&1 to a program such as node, npm, git or python: PowerShell 5.1 then reports exit code 1 for any \
 warning, even when the program succeeded. Its errors are captured for you without that.";
 
-fn instructions() -> String {
-    [INSTRUCTIONS, TOOL_NOTES, if cfg!(windows) { WINDOWS_NOTES } else { "" }].concat()
+/// Without this a model that is asked to click something writes its own program for it.
+const NO_SCREEN: &str = " You cannot see or use the user's screen now, because Use this PC is switched off in Tephra. If a request \
+needs it, do not write scripts that click or take pictures of the screen: ask the user to press Ctrl+U, and stop there.";
+
+/// Older notes in a session may say that the tools are gone, and every summary carries that on.
+const SCREEN: &str = " Use this PC is switched on: the mcp__computer tools see and use the user's screen. They work now, whatever earlier \
+messages or summaries in this session say. Use them for everything on the screen and never your own scripts for clicks, keys or pictures. \
+You run inside the window titled Tephra. Its square Stop button ends your own work, so never press it; End only turns the microphone off.";
+
+fn instructions(screen: bool) -> String {
+    [INSTRUCTIONS, TOOL_NOTES, if cfg!(windows) { WINDOWS_NOTES } else { "" }, if screen { SCREEN } else { NO_SCREEN }].concat()
 }
 
 /// The user's own Codex. The native program inside an npm install starts faster than its Node wrapper.
@@ -91,7 +101,7 @@ pub fn command(codex: &Path) -> Command {
     cmd
 }
 
-fn catalog_entry(model: &Value, priority: usize) -> Option<Value> {
+fn catalog_entry(model: &Value, priority: usize, screen: bool) -> Option<Value> {
     let id = model["id"].as_str()?;
     let context = model["context_length"].as_u64().unwrap_or(131_072);
     let efforts: Vec<&str> = model["reasoning"]["supported_efforts"]
@@ -141,18 +151,18 @@ fn catalog_entry(model: &Value, priority: usize) -> Option<Value> {
         "supports_reasoning_effort_updates": true,
         "tool_mode": "code_mode_only",
         "multi_agent_version": "v2",
-        "base_instructions": instructions()
+        "base_instructions": instructions(screen)
     }))
 }
 
 /// Tephra keeps its own Codex home, so the user's Codex settings are never touched.
-fn write_home(home: &Path, models: &Value, model: &str, compact: Option<u64>) -> Result<(), String> {
+fn write_home(home: &Path, models: &Value, model: &str, compact: Option<u64>, computer: Option<&Path>) -> Result<(), String> {
     let entries: Vec<Value> = models["data"]
         .as_array()
         .into_iter()
         .flatten()
         .enumerate()
-        .filter_map(|(i, m)| catalog_entry(m, i))
+        .filter_map(|(i, m)| catalog_entry(m, i, computer.is_some()))
         .collect();
     let first = entries
         .iter()
@@ -190,9 +200,13 @@ memories = false
 
 [windows]
 sandbox = "unelevated"
-"#,
+{computer}"#,
         base = crate::relay::address(),
         compact = compact.map(|n| format!("model_auto_compact_token_limit = {n}\n")).unwrap_or_default(),
+        // Looking needs no answer from the user; everything else asks in the way the window decides.
+        computer = computer.zip(std::env::current_exe().ok()).map(|(folder, exe)| format!(
+            "\n[mcp_servers.computer]\ncommand = {}\nargs = [\"--computer\", {}]\nstartup_timeout_sec = 20\ntool_timeout_sec = 150\ndefault_tools_approval_mode = \"writes\"\n",
+            json!(exe.to_string_lossy()), json!(folder.to_string_lossy()))).unwrap_or_default(),
         model = first["slug"],
         effort = first["default_reasoning_level"],
         catalog = json!(catalog.to_string_lossy()),
@@ -204,13 +218,18 @@ sandbox = "unelevated"
 }
 
 #[tauri::command(async)]
-pub fn engine_start(app: AppHandle, engine: State<Engine>, name: String, version: Option<String>, models: Value, model: String, compact: Option<u64>, events: Channel<String>) -> Result<(), String> {
+pub fn engine_start(app: AppHandle, engine: State<Engine>, name: String, version: Option<String>, models: Value, model: String, compact: Option<u64>, computer: bool, events: Channel<String>) -> Result<(), String> {
     engine.stop(&name);
     let codex = crate::engines::find(&app, version.as_deref())?;
     let data = app.path().app_data_dir().map_err(|e| e.to_string())?;
     let (home, log) = if name == "main" { ("codex", "engine.log") } else { ("codex-trial", "trial.log") };
     let home = data.join(home);
-    write_home(&home, &models, &model, compact)?;
+    let computer = if computer && name == "main" { Some(crate::computer::folder(&app)?).filter(|f| f.is_dir()) } else { None };
+    write_home(&home, &models, &model, compact, computer.as_deref())?;
+    if name == "main" {
+        let context = models["data"].as_array().into_iter().flatten().find(|m| m["id"] == model.as_str()).and_then(|m| m["context_length"].as_u64()).unwrap_or(131_072);
+        crate::relay::set_room(compact.unwrap_or(context * 9 / 10) as usize);
+    }
     let log = fs::File::create(data.join(log)).map_err(|e| e.to_string())?;
     let mut cmd = command(&codex);
     cmd.arg("app-server")
@@ -242,4 +261,24 @@ pub fn engine_send(engine: State<Engine>, name: String, message: String) -> Resu
         .write_all(format!("{message}\n").as_bytes())
         .and_then(|_| running.stdin.flush())
         .map_err(|e| format!("Codex stopped: {e}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Leaves the folder in place, so that a real Codex can be started on it.
+    #[test]
+    fn the_screen_is_offered_only_when_asked() {
+        let home = Path::new(env!("CARGO_MANIFEST_DIR")).join("target/test-home");
+        let models = json!({ "data": [{ "id": "m", "architecture": { "input_modalities": ["text", "image"] }, "reasoning": { "supported_efforts": ["low"], "default_effort": "low" } }] });
+        write_home(&home, &models, "m", None, None).unwrap();
+        assert!(!fs::read_to_string(home.join("config.toml")).unwrap().contains("mcp_servers"));
+        let told = || fs::read_to_string(home.join("catalog.json")).unwrap().contains("press Ctrl+U");
+        assert!(told());
+        write_home(&home, &models, "m", Some(50_000), Some(Path::new("C:\\a b\\c"))).unwrap();
+        assert!(!told());
+        let config = fs::read_to_string(home.join("config.toml")).unwrap();
+        assert!(config.contains("\n[mcp_servers.computer]\n") && config.contains(r#"args = ["--computer", "C:\\a b\\c"]"#) && config.contains("\ndefault_tools_approval_mode = \"writes\"\n"));
+    }
 }

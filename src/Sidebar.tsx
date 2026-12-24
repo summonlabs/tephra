@@ -1,4 +1,4 @@
-// The session list, grouped by folder, and the start screen with recent folders.
+// The session list, grouped by folder, and the start screen with the folder used last.
 import { Button } from "@opencode/ui/button";
 import { Icon } from "@opencode/ui/icon";
 import { IconButton } from "@opencode/ui/icon-button";
@@ -11,12 +11,12 @@ import { Edge, Tool } from "./parts";
 import { UpdateNotice } from "./UpdateNotice";
 import { short } from "./ContextPanel";
 import { toggle, toggleContext } from "./panel";
-import { settings } from "./settings";
-import { exportSession, isChat, keyOf, current, currentModel, newSession, open, remove, rename, state } from "./store";
+import { change, settings } from "./settings";
+import { compactNow, exportSession, fork, isChat, keyOf, current, currentModel, newSession, open, remove, rename, state } from "./store";
 
 const CHATS = "chats";
 const groupOf = (path: string) => (isChat(path) ? CHATS : keyOf(path));
-const recent = createMemo(() => Object.values(state.sessions).sort((a, b) => b.updated - a.updated));
+const recent = createMemo(() => Object.values(state.sessions).filter((s) => !s.hidden).sort((a, b) => b.updated - a.updated));
 
 function Row(p: { id: string }) {
   const [mode, setMode] = createSignal<"" | "rename" | "delete">("");
@@ -49,7 +49,10 @@ function Row(p: { id: string }) {
           <Menu.Portal>
             <Menu.Content>
               <Menu.Item onSelect={() => setMode("rename")}>Rename</Menu.Item>
+              <Menu.Item onSelect={() => fork(p.id)}>Fork</Menu.Item>
               <Menu.Item onSelect={() => exportSession(p.id)}>Export</Menu.Item>
+              <Menu.Item onSelect={() => navigator.clipboard.writeText(p.id)}>Copy session ID</Menu.Item>
+              <Show when={p.id === state.active && !s()?.turn}><Menu.Item onSelect={compactNow}>Compact now</Menu.Item></Show>
               <Menu.Item onSelect={() => setMode("delete")}>Delete</Menu.Item>
             </Menu.Content>
           </Menu.Portal>
@@ -112,12 +115,15 @@ export function Sidebar() {
   );
 }
 
+const KEYS = [["Ctrl+D", "Dictate"], ["Ctrl+H", "Hands-free"], ["Ctrl+U", "Use this PC"], ["Ctrl+E", "File Explorer"], ["Ctrl+F", "Find"], ["Alt+↑ ↓", "Jump between messages"], ["Ctrl+N", "New session"], ["Ctrl+,", "Settings"], ["Esc", "Stop"]];
+
 export function Start() {
-  const folders = createMemo(() => {
-    const seen = new Map<string, string>();
-    for (const path of [state.folder, ...recent().map((s) => s.cwd)]) if (path && !isChat(path) && !seen.has(keyOf(path))) seen.set(keyOf(path), path);
-    return [...seen.values()].slice(0, 6);
-  });
+  // Only the folder used last, so that nothing piles up here.
+  const last = () => state.folder || recent().find((s) => !isChat(s.cwd) && s.updated > settings.dismissed)?.cwd;
+  const dismiss = () => {
+    change("dismissed", Date.now() / 1000);
+    if (state.folder) newSession();
+  };
   return (
     <div class="empty">
       <h1 aria-label="Tephra">
@@ -127,15 +133,17 @@ export function Start() {
       </h1>
       <p class="made">The coding harness for <b>Basalt</b></p>
       <Show when={state.phase !== "ready"}><p>{state.message || "Connecting to Basalt…"}</p></Show>
-      <Show when={folders().length}>
-        <div class="recent" role="group" aria-label="Recent folders">
-          <For each={folders()}>{(path) => (
-            <button classList={{ on: keyOf(path) === keyOf(state.folder) }} onClick={() => newSession(keyOf(path) === keyOf(state.folder) ? "" : path)}>
-              <span>{fileName(path)}</span><small>{path}</small>
-            </button>
-          )}</For>
+      <Show when={last()}>{(path) => (
+        <div class="recent">
+          <button class="pick-folder" classList={{ on: !!state.folder }} aria-pressed={!!state.folder} onClick={() => newSession(state.folder ? "" : path())}>
+            <span>{fileName(path())}</span><small>{path()}</small>
+          </button>
+          <Tool icon="close" class="dismiss" label={`Remove ${fileName(path())} from here`} title="Remove from here. Its sessions stay" onClick={dismiss} />
         </div>
-      </Show>
+      )}</Show>
+      <ul class="keys" aria-label="Shortcuts">
+        <For each={KEYS}>{([key, what]) => <li><kbd>{key}</kbd> {what}</li>}</For>
+      </ul>
     </div>
   );
 }

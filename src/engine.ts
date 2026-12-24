@@ -31,7 +31,7 @@ export class Engine {
   refuse = (id: number | string, message: string) => this.send({ id, error: { code: -32601, message } });
 
   /** Starts the Codex in use, or one downloaded version of it. */
-  start = async (models: object, model: string, onEvent: Handler, version: string | null = null, compact: number | null = null) => {
+  start = async (models: object, model: string, onEvent: Handler, version: string | null = null, compact: number | null = null, computer = false) => {
     const mine = ++this.generation;
     this.drop("Codex restarted");
     const events = new Channel<string>();
@@ -52,9 +52,9 @@ export class Engine {
       if (m.error) w?.reject(new Error(m.error.message));
       else w?.resolve(m.result);
     };
-    await invoke("engine_start", { name: this.name, version, models, model, compact, events });
+    await invoke("engine_start", { name: this.name, version, models, model, compact, computer, events });
     await this.request("initialize", {
-      clientInfo: { name: "tephra", title: "Tephra", version: "1.1.0" },
+      clientInfo: { name: "tephra", title: "Tephra", version: "1.2.0" },
       capabilities: { experimentalApi: true, requestAttestation: false },
     });
     await this.send({ method: "initialized" });

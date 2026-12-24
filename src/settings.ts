@@ -21,12 +21,16 @@ const DEFAULTS = {
   compactAt: 0,
   bar: { speed: true, cache: true, context: true, prefill: true, gpu: false },
   checker: true,
+  /** Lets the model see the screen and use the mouse and keyboard. */
+  computer: false,
   brightness: 50,
   zoom: 100,
   /** Widths the panels were dragged to, or 0 for their own. */
   sidebar: 0,
   panel: 0,
   address: "",
+  /** When the last folder was taken off the start screen. Only one used after that shows there. */
+  dismissed: 0,
 };
 const saved = JSON.parse(localStorage.settings ?? "{}");
 export const [settings, put] = createStore({ ...DEFAULTS, ...saved, bar: { ...DEFAULTS.bar, ...saved.bar } });

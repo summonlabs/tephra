@@ -85,6 +85,14 @@ pub fn init<R: Runtime>() -> TauriPlugin<R> {
     }).build()
 }
 
+/// Opens File Explorer, in a folder if there is one. The path is a single argument, never a command.
+#[tauri::command]
+pub fn explore(folder: String) -> Result<(), String> {
+    let mut explorer = std::process::Command::new("explorer.exe");
+    if std::path::Path::new(&folder).is_dir() { explorer.arg(folder.replace('/', "\\")); }
+    explorer.spawn().map(|_| ()).map_err(|e| format!("File Explorer did not open: {e}"))
+}
+
 #[cfg(test)]
 mod links_tests {
     use super::*;

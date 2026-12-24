@@ -92,6 +92,23 @@ function ContextLength() {
   );
 }
 
+/** Apps that run as administrator take clicks and keys only from a Tephra that does too. */
+function Admin() {
+  const [on] = createResource(() => invoke<boolean>("admin"));
+  const [wrong, setWrong] = createSignal("");
+  const set = (on: boolean) => {
+    if (!idle()) return void setWrong("Tephra has to start again for this. Wait until the current work is finished, or stop it.");
+    setWrong("");
+    invoke("set_admin", { on }).catch((e) => setWrong(sentence(e)));
+  };
+  return (
+    <>
+      <Toggle name="Run as administrator" hint="Lets the model use apps that run as administrator, such as Steam games. Its commands get those rights too. Tephra starts again" on={!!on()} set={set} />
+      <Show when={wrong()}><p class="error">{wrong()}</p></Show>
+    </>
+  );
+}
+
 export function SettingsPanel() {
   const [wrong, setWrong] = createSignal("");
   const address = async (url: string) => {
@@ -115,6 +132,10 @@ export function SettingsPanel() {
           </div>
         </section>
         <Compaction />
+        <section>
+          <h3>Use this PC</h3>
+          <div class="card"><Admin /></div>
+        </section>
         <section>
           <h3>Bottom bar</h3>
           <div class="card">

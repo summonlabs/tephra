@@ -21,12 +21,12 @@ const TARGET: (&str, &str) = ("win32-x64", "x86_64-pc-windows-msvc");
 
 /// Every message Tephra sends or listens for, by the schema file that must still name it.
 const USED: [(&str, &[&str]); 3] = [
-    ("ClientRequest.json", &["initialize", "thread/start", "thread/resume", "thread/list", "thread/name/set", "thread/delete", "thread/compact/start",
+    ("ClientRequest.json", &["initialize", "thread/start", "thread/resume", "thread/list", "thread/name/set", "thread/delete", "thread/fork", "thread/archive", "thread/compact/start",
         "turn/start", "turn/steer", "turn/interrupt", "fuzzyFileSearch"]),
     ("ServerNotification.json", &["turn/started", "turn/completed", "turn/diff/updated", "turn/plan/updated", "item/started",
         "item/completed", "item/agentMessage/delta", "item/reasoning/textDelta", "item/commandExecution/outputDelta",
-        "item/fileChange/patchUpdated", "thread/tokenUsage/updated", "serverRequest/resolved", "error"]),
-    ("ServerRequest.json", &["item/commandExecution/requestApproval", "item/fileChange/requestApproval"]),
+        "item/fileChange/patchUpdated", "thread/tokenUsage/updated", "serverRequest/resolved", "mcpServer/startupStatus/updated", "error"]),
+    ("ServerRequest.json", &["item/commandExecution/requestApproval", "item/fileChange/requestApproval", "mcpServer/elicitation/request"]),
 ];
 
 #[derive(Default, Serialize, Deserialize)]

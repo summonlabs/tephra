@@ -2,7 +2,7 @@
 
 **The coding harness for [Basalt](https://github.com/jesdga95/basalt).** Bare bones, plus the parts Basalt users actually need.
 
-Code with a model on your own GPU, and talk to it if you like. Tephra is a small, fast window for 64-bit Windows 10 and 11.
+Code with a model on your own GPU, talk to it, and let it use your PC. Tephra is a small, fast window for 64-bit Windows 10 and 11.
 
 ![The start screen](docs/start.png)
 
@@ -17,6 +17,9 @@ read everything after that again, and a long session can take minutes. Tephra is
 - **It checks its own work.** A second session looks over finished work and sends it back if something is missing.
 - **It updates with care.** A new Codex is tried on your own model first. Tephra switches only if it passes.
 - **It listens.** Press Ctrl+M or Ctrl+D and talk. Speech becomes text on your PC, on the processor, so the GPU stays with Basalt.
+- **It works hands-free.** Press Ctrl+H and just talk: each message is sent when you pause.
+- **It has full computer use**, thanks to [NVIDIA NOCA](https://github.com/NVIDIA/NOCA). Press Ctrl+U, and the model sees your
+  screen and uses the mouse and keyboard.
 
 ## Download
 
@@ -53,6 +56,16 @@ Press Ctrl+H, or the button beside the mic, to talk hands-free: the mic stays on
 
 ![Words appearing in the message box while listening](docs/voice.png)
 
+## Full computer use
+
+Press Ctrl+U, or **Use this PC** under the message box, and the model can see your screen, click, drag, scroll and type. It
+works through the Windows controller of [NVIDIA NOCA](https://github.com/NVIDIA/NOCA), which Tephra downloads once (79 MB),
+and needs a model that can see images.
+
+It is off until you turn it on. In Ask first, Tephra asks before each click and key press; in Auto and Full it does not, and
+the model can then use any app. For apps that run as administrator, turn on Run as administrator in Settings; the commands
+the model runs then get those rights too.
+
 The pictures show a real session with
 [Muse Glimmer 1.5 30B](https://huggingface.co/SummonGovernance/Muse-Glimmer-1.5-30B-abliterated-short-thinking-Basalt)
 on an RTX 5090.
@@ -61,6 +74,7 @@ on an RTX 5090.
 
 | | |
 | --- | --- |
+| Shortcuts | Ctrl+D dictate, Ctrl+H hands-free, Ctrl+U use this PC, Ctrl+E File Explorer, Ctrl+F find, Alt+Up and Alt+Down jump between messages, Up earlier messages, Ctrl+N new session, Ctrl+, settings |
 | Permissions | Ask first, Auto (works in the folder without asking) or Full |
 | While it works | Enter steers it, Tab queues a message for after, Esc stops it |
 | Chat view | From answers only to every step, in Settings |
@@ -92,6 +106,7 @@ about three minutes. `node tests/run.mjs chat settings` runs only the parts name
 - [OpenCode](https://github.com/anomalyco/opencode)'s interface kit and the look of its window
 - The idea of a separate checker from ZCode
 - The design of [dsh-context](https://github.com/bowenliang123/dsh-context) for the Context panel; the code is Tephra's own
+- The Windows controller of [NVIDIA NOCA](https://github.com/NVIDIA/NOCA) for using the PC, which runs as a separate program
 - [transcribe.cpp](https://github.com/handy-computer/transcribe.cpp) for speech
 - Anthrosevka Mono by Nan Xiao, for code
 
@@ -101,4 +116,4 @@ The volcano is the Fissure 8 cone at Kīlauea on 28 June 2018, photographed by t
 
 [MIT](LICENSE). The work of others is listed in [THIRD-PARTY-NOTICES.txt](THIRD-PARTY-NOTICES.txt).
 
-Tephra is a separate project, not made or endorsed by Basalt, OpenAI, OpenCode, Z.ai or Cohere.
+Tephra is a separate project, not made or endorsed by Basalt, OpenAI, OpenCode, Z.ai, Cohere or NVIDIA.
