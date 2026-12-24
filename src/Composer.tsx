@@ -8,9 +8,10 @@ import { Icon } from "@opencode/ui/icon";
 import { IconButton } from "@opencode/ui/icon-button";
 import { Pick, Tool } from "./parts";
 import { computer, getComputer, switchComputer } from "./computer";
+import { MIC as HEARS, WEB } from "./bridge";
 import { settings } from "./settings";
 import { finish, getVoice, quiet, sendSpoken, speaking, talk, voice } from "./voice";
-import { canSee, choose, current, currentModel, enqueue, findFiles, canUndoEdit, clearDraft, isChat, isFix, newSession, type Queued, sentence, state, stop, submit, textOf, undoEdit, unqueue } from "./store";
+import { away, canSee, choose, current, currentModel, enqueue, findFiles, canUndoEdit, clearDraft, isChat, isFix, newSession, type Queued, sentence, state, stop, submit, textOf, undoEdit, unqueue } from "./store";
 
 const MODES = [
   { value: "ask", label: "Ask first", hint: "Works in the folder, asks before going further" },
@@ -18,6 +19,7 @@ const MODES = [
   { value: "full", label: "Full", hint: "Any file, any command, internet, never asks" },
 ];
 const LONGEST = 2048;
+const TOUCH = matchMedia("(hover: none)").matches;
 
 /** PNG and JPEG go as they are; anything larger or in another format becomes a JPEG every model can read. */
 async function readImage(file: File): Promise<string> {
@@ -54,7 +56,9 @@ export function Composer() {
   const ready = () => state.phase === "ready" && filled() && !speaking();
 
   const fit = () => { box.style.height = "auto"; box.style.height = `${Math.min(box.scrollHeight, 260)}px`; };
-  const fill = (value: string) => { setText(value); box.value = value; fit(); box.focus(); };
+  const fill = (value: string) => { setText(value); box.value = value; fit(); reach(); };
+  /** On a phone the cursor would bring up the keyboard, so there the user does that. */
+  const reach = () => { if (!TOUCH) box.focus(); };
   const clear = () => { back = 0; setImages([]); setNote(""); setFiles(null); fill(""); };
   const fail = (e: any) => setNote(sentence(e));
   const post = () => {
@@ -171,6 +175,11 @@ export function Composer() {
     if (e.key === "Tab" && !e.shiftKey && busy() && filled()) { e.preventDefault(); queue(); }
   };
   const folder = async () => {
+    if (WEB) {
+      const typed = prompt("A folder on the PC, such as E:\\Projects\\my-app", state.folder)?.trim();
+      if (typed !== undefined) newSession(typed);
+      return;
+    }
     const dir = await pickFolder({ directory: true, defaultPath: state.folder || undefined });
     if (typeof dir === "string") newSession(dir);
   };
@@ -183,7 +192,7 @@ export function Composer() {
       if (!e.ctrlKey || e.shiftKey || e.altKey || !["m", "d", "h", "u"].includes(k)) return;
       e.preventDefault();
       if (e.repeat) return;
-      if (k !== "u") talk(begin, post, k === "h");
+      if (k !== "u") { if (HEARS) talk(begin, post, k === "h"); }
       else if (settings.computer || canSee()) switchComputer();
       else setNote("The loaded model cannot see images.");
     };
@@ -192,8 +201,8 @@ export function Composer() {
     addEventListener("drop", drop);
     onCleanup(() => { removeEventListener("keydown", shortcut); removeEventListener("dragover", over); removeEventListener("drop", drop); });
   });
-  createEffect(() => { state.active; state.fresh; back = 0; box.focus(); });
-  createEffect(() => { const d = state.draft; if (!d) return; clearDraft(); setImages([...d.images]); fill(d.text); });
+  createEffect(() => { state.active; state.fresh; back = 0; reach(); });
+  createEffect(() => { const d = state.draft; if (!d || away.on) return; clearDraft(); setImages([...d.images]); fill(d.text); });
 
   return (
     <div class="composer">
@@ -231,7 +240,7 @@ export function Composer() {
       </Show>
       <textarea
         ref={box} rows={1} aria-label="Message" readOnly={speaking()}
-        placeholder={busy() ? "Enter steers the work, Tab queues for after" : "What should Tephra do?"}
+        placeholder={busy() ? TOUCH ? "Add to the work" : "Enter steers the work, Tab queues for after" : "What should Tephra do?"}
         onInput={(e) => { setText(e.currentTarget.value); back = 0; setNote(""); quiet(); fit(); look(); }}
         onPaste={(e) => { if (e.clipboardData?.files.length) { e.preventDefault(); add(e.clipboardData.files); } }}
         onBlur={() => { search++; setFiles(null); }}
@@ -245,17 +254,19 @@ export function Composer() {
         <Show when={computer.stage === "download"}><span class="hint">Getting it: {Math.round(computer.done / 1048576)} of {Math.round((computer.total || 82_556_425) / 1048576)} MB</span></Show>
         <Show when={listening()}><span class="wave" aria-hidden="true"><Index each={voice.wave}>{(x) => <i style={{ transform: `scaleY(${0.08 + x() * 0.92})` }} />}</Index></span><span class="hint">{voice.free ? "Hands-free: pause to send" : `Listening ${Math.floor(voice.seconds / 60)}:${String(voice.seconds % 60).padStart(2, "0")}`}</span></Show>
         <Show when={voice.stage === "writing"}><span class="hint">Writing it down</span></Show>
-        <span class="ear" style={{ "--level": `${voice.level}` }}>
+        <Show when={WEB}><label class="attach" title="Add images"><input type="file" accept="image/*" multiple onChange={(e) => { add(e.currentTarget.files ?? []); e.currentTarget.value = ""; }} aria-label="Add images" /><Icon name="photo" /></label></Show>
+        <Show when={HEARS}><span class="ear" style={{ "--level": `${voice.level}` }}>
           <Show when={dictating()}><i /><i /><i /></Show>
           <IconButton size="large" variant="ghost-muted" class="mic" classList={{ on: dictating() }} icon={MIC} disabled={!!voice.stage && !dictating() && voice.stage !== "offer"}
             onClick={() => talk(begin, post)} aria-label={dictating() ? "Stop and write it down" : "Talk"} aria-pressed={dictating()} title={dictating() ? "Stop and write it down (Enter), or throw it away (Esc)" : "Talk (Ctrl+M or Ctrl+D)"} />
         </span>
-        <Show when={listening() && voice.free} fallback={
+        </Show>
+        <Show when={HEARS}><Show when={listening() && voice.free} fallback={
           <IconButton size="large" variant="ghost-muted" class="free" icon={TALK} disabled={!!voice.stage && voice.stage !== "offer"}
             onClick={() => talk(begin, post, true)} aria-label="Talk hands-free" title="Talk hands-free (Ctrl+H): the mic stays on and sends when you pause" />
         }>
           <Button class="end" onClick={() => finish()} title="Turn the mic off (Ctrl+H)">End</Button>
-        </Show>
+        </Show></Show>
         <Show when={busy()} fallback={<IconButton size="large" variant="submit" class="send" icon={<Icon name="arrow-up" />} disabled={!ready()} onClick={send} aria-label="Send" title="Send (Enter)" />}>
           <Show when={filled() && !speaking()} fallback={<IconButton size="large" class="stop" icon={<Icon name="stop" />} onClick={stop} aria-label="Stop" title="Stop (Esc)" />}>
             <Button onClick={queue} title="Tab: send after this finishes">Queue</Button>

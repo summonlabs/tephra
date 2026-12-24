@@ -1,4 +1,4 @@
-import { invoke } from "@tauri-apps/api/core";
+import { far, here, invoke, WEB } from "./bridge";
 import { batch, createSignal } from "solid-js";
 import { createStore, produce } from "solid-js/store";
 import { CHECKER, checkPrompt, fixPrompt, readVerdict, VERDICT, type Verdict } from "./checker";
@@ -7,7 +7,7 @@ import * as engine from "./engine";
 import { save as pickPlace } from "@tauri-apps/plugin-dialog";
 import { notify } from "./notify";
 import { onScreen } from "./computer";
-import { compactLimit, settings } from "./settings";
+import { change, compactLimit, settings } from "./settings";
 
 export type Mode = "ask" | "auto" | "full";
 export type Item = { id: string; type: string; [key: string]: any };
@@ -56,11 +56,11 @@ export const keyOf = (path: string) => path.replace(/^\\\\\?\\/, "").replace(/[\
 /** True for sessions that were started without a folder. */
 export const isChat = (path: string) => !!state.chats && keyOf(path).startsWith(`${keyOf(state.chats)}\\`);
 
-export function newSession(folder = "") {
+function newSessionHere(folder = "") {
   set({ active: null, folder, fresh: state.fresh + 1 });
 }
 
-export function choose(key: "effort" | "mode", value: string) {
+function chooseHere(key: "effort" | "mode", value: string) {
   localStorage[key] = value;
   set(key, value as any);
 }
@@ -216,7 +216,7 @@ function onRequest(method: string, p: any, id: number | string) {
   engine.refuse(id, `Tephra does not support ${method}`);
 }
 
-export function decide(a: Approval, decision: "accept" | "acceptForSession" | "decline") {
+function decideHere(a: Approval, decision: "accept" | "acceptForSession" | "decline") {
   set("approvals", (all) => all.filter((x) => x.id !== a.id));
   if (a.kind === "computer") {
     if (decision === "acceptForSession") trusted.add(a.threadId);
@@ -243,7 +243,7 @@ export function sentence(e: any) {
 
 export const idle = () => Object.values(state.sessions).every((s) => !s.turn && !s.checking);
 
-let connecting = false;
+let connecting = false, launched = false;
 export async function connect() {
   if (connecting) return;
   connecting = true;
@@ -258,10 +258,14 @@ export async function connect() {
     for (const s of Object.values(state.sessions)) set("sessions", s.id, { turn: null, loaded: false, checking: false });
     set({ phase: "ready", message: "", models: list.data, model: model.id, approvals: [] });
     const efforts: string[] = model.reasoning?.supported_efforts ?? [];
-    if (!efforts.includes(state.effort)) choose("effort", model.reasoning?.default_effort ?? "");
+    if (!efforts.includes(state.effort)) chooseHere("effort", model.reasoning?.default_effort ?? "");
     set("chats", await invoke<string>("chats_root"));
     await loadSessions();
-    if (state.active) await open(state.active);
+    // Once, and only while the start screen is still untouched.
+    const last = !launched && settings.reopen && !state.active && !state.folder && !state.fresh
+      && Object.values(state.sessions).filter((s) => !s.hidden && !settings.archived.includes(s.id)).sort((a, b) => b.updated - a.updated)[0]?.id;
+    launched = true;
+    if (state.active || last) await openHere(state.active || (last as string));
   } catch (e) {
     set({ phase: "waiting", message: sentence(e) });
     setTimeout(connect, 2000);
@@ -281,10 +285,10 @@ export async function followModel() {
   if (model && (model.id !== state.model || (idle() && facts(model) !== facts(currentModel())))) connect();
 }
 
-export const restartSoon = () => set("restart", true);
+export const restartSoon = far("restartSoon", () => set("restart", true));
 
 const compacting = new Set<string>();
-export async function compactNow() {
+async function compactNowHere() {
   const s = current();
   if (!s || s.turn || s.checking) return;
   compacting.add(s.id);
@@ -297,6 +301,15 @@ export async function compactNow() {
 export async function exportSession(id: string) {
   const title = state.sessions[id].title;
   const name = title.replace(/[<>:"/\\|?*\x00-\x1f]/g, " ").replace(/\s+/g, " ").trim().slice(0, 60).replace(/[. ]+$/, "") || "Session";
+  if (WEB) {
+    try {
+      const file = URL.createObjectURL(new Blob([await invoke<string>("session_text", { id, title })], { type: "text/markdown" }));
+      const a = Object.assign(document.createElement("a"), { href: file, download: `${name}.md` });
+      a.click();
+      setTimeout(() => URL.revokeObjectURL(file), 10_000);
+    } catch (e) { set("sessions", id, "error", sentence(e)); }
+    return;
+  }
   try {
     const path = await pickPlace({ defaultPath: `${name}.md`, filters: [{ name: "Readable text", extensions: ["md"] }, { name: "Full Codex log", extensions: ["jsonl"] }] });
     if (path) await invoke("session_export", { id, title, path });
@@ -448,8 +461,8 @@ async function copyOf(id: string, part: { lastTurnId?: string; beforeTurnId?: st
   return r.thread.id as string;
 }
 
-export async function fork(id: string, lastTurnId?: string) {
-  const base = state.sessions[id].title.replace(/ \(fork(?: \d+)?\)$/, ""), names = new Set(Object.values(state.sessions).map((s) => s.title));
+async function forkHere(id: string, lastTurnId?: string) {
+  const base = state.sessions[id].title.replace(/ \(forkHere(?: \d+)?\)$/, ""), names = new Set(Object.values(state.sessions).map((s) => s.title));
   let title = `${base} (fork)`;
   for (let n = 2; names.has(title); n++) title = `${base} (fork ${n})`;
   await copyOf(id, lastTurnId ? { lastTurnId } : {}, title).catch((e) => set("sessions", id, "error", sentence(e)));
@@ -457,15 +470,18 @@ export async function fork(id: string, lastTurnId?: string) {
 
 /** The session as it was before the last step back, to return to until the new one gets a message. */
 const [rewound, setRewound] = createSignal<{ now: string; before: string } | null>(null);
-export const canUndoEdit = () => !!rewound() && rewound()!.now === state.active && !current()?.turn;
+/** In a browser the window says whether there is one. */
+const [undo, setUndo] = createSignal(false);
+export { setUndo };
+export const canUndoEdit = () => (WEB ? undo() : !!rewound() && rewound()!.now === state.active && !current()?.turn);
 
 /** Goes back to before a message and puts it in the message box. Files stay as they are. */
-export async function edit(id: string, item: Item) {
+async function editHere(id: string, item: Item) {
   const s = state.sessions[id];
   try {
     const now = await copyOf(id, { beforeTurnId: item.turnId }, s.title);
     const last = rewound();
-    if (last?.now === id) remove(id, true); // a step back from a step back: the first one stays the one to return to
+    if (last?.now === id) removeHere(id, true); // a step back from a step back: the first one stays the one to return to
     setRewound({ now, before: last?.now === id ? last.before : id });
     set("sessions", id, "hidden", true);
     set("draft", { text: textOf(item), images: item.content.filter((c: any) => c.type === "image" && c.url?.startsWith("data:")).map((c: any) => c.url) });
@@ -474,19 +490,19 @@ export async function edit(id: string, item: Item) {
   }
 }
 export const clearDraft = () => set("draft", null);
-export function undoEdit() {
+function undoEditHere() {
   const r = rewound();
   if (!r) return;
   setRewound(null);
   set("sessions", r.before, "hidden", false);
   set("draft", { text: "", images: [] });
-  open(r.before);
-  remove(r.now, true);
+  openHere(r.before);
+  removeHere(r.now, true);
 }
 
 /** Sessions being read. A message sent meanwhile waits for that, or it would be sent to a session Codex does not have yet. */
 const loading = new Map<string, Promise<void>>();
-export async function open(id: string) {
+async function openHere(id: string) {
   set("active", id);
   const s = state.sessions[id];
   if (s.loaded) return;
@@ -508,7 +524,7 @@ export async function open(id: string) {
 
 const firstLine = (text: string) => text.trim().split("\n")[0].slice(0, 80);
 
-export async function rename(id: string, title: string) {
+async function renameHere(id: string, title: string) {
   const old = state.sessions[id].title;
   if (!title || title === old) return;
   set("sessions", id, "title", title);
@@ -517,8 +533,21 @@ export async function rename(id: string, title: string) {
   });
 }
 
+const mark = (list: "pinned" | "archived", id: string, on: boolean) => {
+  if (on !== settings[list].includes(id)) change(list, on ? [...settings[list], id] : settings[list].filter((x: string) => x !== id));
+};
+function pinHere(id: string, on: boolean) {
+  mark("pinned", id, on);
+  if (on) mark("archived", id, false);
+}
+/** Folds a session away at the end of the list, where it can still be opened and brought back. */
+function archiveHere(id: string, on: boolean) {
+  if (on && state.active === id) newSessionHere();
+  mark("archived", id, on);
+}
+
 /** Deletes a session. One that shares its folder with a copy leaves the folder alone. */
-export async function remove(id: string, shared = Object.values(state.sessions).some((s) => s.id !== id && s.cwd === state.sessions[id].cwd)) {
+async function removeHere(id: string, shared = Object.values(state.sessions).some((s) => s.id !== id && s.cwd === state.sessions[id].cwd)) {
   const s = state.sessions[id];
   stopCheck(id);
   if (s.turn) await engine.request("turn/interrupt", { threadId: id, turnId: s.turn }).catch(() => {});
@@ -529,6 +558,8 @@ export async function remove(id: string, shared = Object.values(state.sessions).
   }
   if (!shared) invoke("chat_close", { path: s.cwd });
   localStorage.removeItem(`checks/${id}`);
+  mark("pinned", id, false);
+  mark("archived", id, false);
   diffs.delete(id);
   batch(() => {
     if (state.active === id) set("active", null);
@@ -539,7 +570,7 @@ export async function remove(id: string, shared = Object.values(state.sessions).
 
 const CLUTTER = /(^|[\\/])(__pycache__|node_modules|\.git|\.venv)([\\/]|$)/;
 /** Project files matching what follows an @ in the message box. */
-export async function findFiles(query: string): Promise<string[]> {
+async function findFilesHere(query: string): Promise<string[]> {
   const root = current()?.cwd ?? state.folder;
   if (!root || !query) return [];
   const r = await engine.request("fuzzyFileSearch", { query, roots: [root], cancellationToken: "at-files" });
@@ -547,11 +578,11 @@ export async function findFiles(query: string): Promise<string[]> {
 }
 
 let queued = 0;
-export function enqueue(text: string, images: string[]) {
+function enqueueHere(text: string, images: string[]) {
   const s = current();
   if (s) set("sessions", s.id, "queue", (q) => [...q, { id: ++queued, text, images }]);
 }
-export function unqueue(id: string, item: number) {
+function unqueueHere(id: string, item: number) {
   set("sessions", id, "queue", (q) => q.filter((x) => x.id !== item));
 }
 
@@ -560,14 +591,12 @@ function drain(id: string) {
   const s = state.sessions[id];
   if (!s || s.turn || s.checking || !s.queue.length || state.phase !== "ready") return;
   const next = s.queue[0];
-  unqueue(id, next.id);
+  unqueueHere(id, next.id);
   rounds.delete(id);
   send(id, next.text, [...next.images]);
 }
 
-const NO_FOLDER = "The user started this session without choosing a project. The current folder is an empty one made for it. \
-When the user names a file or folder elsewhere, work on it there. Put new files in the current folder unless told otherwise, \
-and say where you put them. If the request needs no files, just answer.";
+const NO_FOLDER = "The user chose no project. The current folder is an empty one made for this session.";
 /** Now, as a folder name: 2026-12-22-143205. */
 const stamp = () => {
   const d = new Date(Date.now() - new Date().getTimezoneOffset() * 60_000).toISOString();
@@ -596,7 +625,7 @@ function showSent(id: string, text: string, images: string[]) {
 }
 const unshow = (id: string) => state.sessions[id] && set("sessions", id, "items", (i) => i.filter((x) => !x.local));
 
-export async function submit(text: string, images: string[] = []) {
+async function submitHere(text: string, images: string[] = []) {
   let s = current(), made = false;
   if (!s) {
     const folder = state.folder;
@@ -612,12 +641,13 @@ export async function submit(text: string, images: string[] = []) {
   }
   // What was sent shows at once, whatever still has to start before the model gets it.
   const id = s.id;
+  archiveHere(id, false);
   showSent(id, text, images);
   try {
     if (!s.turn) { await loading.get(id); await haveHands(id); }
   } catch (e) {
     unshow(id);
-    if (made) remove(id);
+    if (made) removeHere(id);
     throw e;
   }
   stopCheck(s.id);
@@ -627,6 +657,7 @@ export async function submit(text: string, images: string[] = []) {
   if (back?.now !== s.id || state.sessions[s.id].error) return;
   // The new message is in, so the session it replaces leaves the list. Codex keeps it among its archived ones.
   setRewound(null);
+  if (settings.pinned.includes(back.before)) { mark("pinned", back.before, false); mark("pinned", back.now, true); }
   await engine.request("thread/archive", { threadId: back.before }).then(() => set("sessions", back.before, undefined!), () => set("sessions", back.before, "hidden", false));
 }
 
@@ -657,7 +688,7 @@ async function send(id: string, text: string, images: string[] = [], shown = fal
   }
 }
 
-export function stop() {
+function stopHere() {
   const s = current();
   if (s) stopCheck(s.id);
   if (s?.turn) engine.request("turn/interrupt", { threadId: s.id, turnId: s.turn }).catch((e) => set("sessions", s.id, "error", sentence(e)));
@@ -671,7 +702,8 @@ export type Request = {
 
 // Basalt lists only its latest requests; the ones seen are kept so the timeline can show their prefill too.
 const past = new Map<string, Request>();
-export const pastRequest = (input: number, output: number) => past.get(`${input}/${output}`);
+export const pastRequest = (input: number, output: number) =>
+  WEB ? state.basalt.requests.find((r) => r.prompt_tokens === input && r.output_tokens === output) : past.get(`${input}/${output}`);
 
 /** Basalt's own count of the prompt it is reading now. Tokens it already had count as read. */
 let from: { id: number; at: number; done: number } | null = null;
@@ -697,7 +729,7 @@ export async function pollReading() {
 }
 
 export async function pollSpeed() {
-  if (state.phase !== "ready" || document.hidden) return;
+  if (WEB || state.phase !== "ready" || document.hidden) return;
   try {
     const m = await invoke<any>("basalt_metrics");
     const requests: Request[] = [...(m.requests ?? [])].sort((a, b) => b.time - a.time);
@@ -719,3 +751,39 @@ export async function pollSpeed() {
     set("speed", "state", "offline");
   }
 }
+
+// ---- What a browser asks the window to do. In the window these are the functions themselves.
+
+export const newSession = far("newSession", newSessionHere), choose = far("choose", chooseHere), compactNow = far("compactNow", compactNowHere);
+export const fork = far("fork", forkHere), rename = far("rename", renameHere), pin = far("pin", pinHere), archive = far("archive", archiveHere);
+export const findFiles = far("findFiles", findFilesHere), enqueue = far("enqueue", enqueueHere), unqueue = far("unqueue", unqueueHere);
+export const submit = far("submit", submitHere), stop = far("stop", stopHere);
+export const remove = far("remove", (id: string) => removeHere(id));
+export const decide = far("decide", (a: Pick<Approval, "id">, decision: "accept" | "acceptForSession" | "decline") => {
+  const mine = state.approvals.find((x) => x.id === a.id);
+  if (mine) decideHere(mine, decision);
+});
+/** Opens the chat here at once; its steps follow when the window has them. */
+const openFar = far("open", openHere);
+export const open = (id: string) => { if (WEB) set("active", id); return openFar(id); };
+
+/** True while a message goes back into the box of another device, so the one in this window stays as it is. */
+export const away = { on: false };
+const elsewhere = async (go: () => unknown) => {
+  away.on = true;
+  try { await go(); const draft = state.draft && { ...state.draft }; set("draft", null); return draft; } finally { away.on = false; }
+};
+const editFar = far("edit", (id: string, item: Pick<Item, "id">) => elsewhere(() => { const mine = state.sessions[id].items.find((i) => i.id === item.id); return mine && editHere(id, mine); }));
+export const edit = async (id: string, item: Item) => (WEB ? set("draft", await editFar(id, { id: item.id } as any)) : editHere(id, item));
+const undoFar = far("undoEdit", () => elsewhere(undoEditHere));
+export const undoEdit = async () => (WEB ? set("draft", await undoFar()) : undoEditHere());
+
+/** Uses another Basalt. */
+export const useAddress = far("useAddress", async (url: string) => {
+  await invoke("basalt_address", { url });
+  change("address", url.trim());
+  if (idle()) connect(); else restartSoon();
+});
+
+here.chat = () => state.active;
+here.folder = () => state.folder;

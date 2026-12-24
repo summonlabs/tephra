@@ -1,5 +1,5 @@
 // Keeping Codex current: look for a release, and on the user's click download, test and switch to it.
-import { Channel, invoke } from "@tauri-apps/api/core";
+import { Channel, far, invoke } from "./bridge";
 import { createStore } from "solid-js/store";
 import { connect, idle, loadedModel, sentence, state } from "./store";
 import { trial } from "./trial";
@@ -41,7 +41,7 @@ async function quiet() {
   while (!idle()) { set("step", "wait"); await sleep(1000); }
 }
 
-export async function runUpdate() {
+export const runUpdate = far("runUpdate", async () => {
   if (working()) return;
   const { latest, version } = update;
   set({ step: "download", done: 0, total: 0 });
@@ -77,9 +77,9 @@ export async function runUpdate() {
   } catch (e) {
     failed(e);
   }
-}
+});
 
-export async function goBack() {
+export const goBack = far("goBack", async () => {
   await quiet();
   try {
     await invoke("engine_go_back").catch((e) => { throw new Problem("Going back did not work.", sentence(e), false); });
@@ -89,6 +89,6 @@ export async function goBack() {
   } catch (e) {
     failed(e);
   }
-}
+});
 
-export const dismiss = () => set("step", "");
+export const dismiss = far("dismiss", () => set("step", ""));

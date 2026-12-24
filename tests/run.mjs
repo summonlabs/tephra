@@ -1,6 +1,7 @@
 // Tests the whole window: node tests/run.mjs [--build] [part ...]
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
+import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { b, server } from "./basalt.mjs";
@@ -116,7 +117,8 @@ const parts = {
     await idle(); await check("the prefill number stays", /prefill/.test(await read(".stats")), await read(".stats"));
   },
   async work() {
-    await inProject(); await mode("Full"); await settings(); if (!(await js(`document.querySelectorAll("[role=switch]")[0].checked`))) await click("[data-slot=switch-control]"); await closePanel();
+    await inProject(); await mode("Full"); await settings(); const checker = `[...document.querySelectorAll(".setting")].find((x) => x.innerText.startsWith("Checker"))`;
+    await check("the checker is off at first", !(await js(`${checker}.querySelector("[role=switch]").checked`))); await js(`${checker}.querySelector("[data-slot=switch-control]").setAttribute("data-t", "checker")`); await click(`[data-t="checker"]`); await closePanel();
     await say("run: Write-Output lava"); await idle(40000);
     await check("a finished command folds to one line", /^Worked.*ran 1 command/.test(await read(".turn .status")), await read(".turn .status"));
     same("its answer shows", await answer(), "Ran it.");
@@ -157,6 +159,63 @@ const parts = {
     await check("a reopened session shows its work", /Ran it\./.test(await read(".content")) && (await js(`document.querySelectorAll(".turn").length`)) === 3, await js(`document.querySelectorAll(".turn").length`));
     await check("and the checker's verdict", /Checked after 2 rounds/.test(await read(".content")));
     await check("and what the command took", /Worked/.test(await read(".turn .status")), await read(".turn .status"));
+  },
+  async stopping() {
+    await inProject(); await mode("Full"); await say("play: until I stop you"); await idle(); await say("play: close it now"); await idle(); const n = b.asked.length;
+    await sleep(3000); same("when the model is done, nothing starts it again", b.asked.length, n); same("no message but the user's own", await js(`document.querySelectorAll(".user").length`), 2);
+  },
+  async remote() {
+    await inProject(); await mode("Full"); await settings();
+    const flip = async (name = "Local address") => { await js(`document.querySelectorAll("[data-t]").forEach((x) => x.removeAttribute("data-t")); [...document.querySelectorAll(".setting")].find((x) => x.innerText.startsWith("${name}")).querySelector("[data-slot=switch-control]").setAttribute("data-t", "remote")`); await click(`[data-t="remote"]`); };
+    await check("no address at first", !(await has(".settings .link"))); await flip();
+    await check("the switch shows an address", await appears(".settings .link code", 5000)); await layout("remote");
+    const url = await read(".settings .link code"); await check("it is on this PC", /^http:\/\/127\.0\.0\.1:77\d\d$/.test(url), url);
+    const ask = (path, more = {}, headers = { "X-Tephra": "1" }) => fetch(`${url}/${path}`, { ...more, headers });
+    const order = (o) => ask("do", { method: "POST", body: JSON.stringify(o) }).then((r) => r.status);
+    const seen = async (test, ms = 15000) => { for (const end = Date.now() + ms; Date.now() < end; await sleep(100)) { const { parts } = await ask("state?since=0").then((r) => r.json()).catch(() => ({})); if (!parts?.base) continue;
+      const chat = parts.base.active, s = parts[`s/${chat}`], items = Object.entries(parts).filter(([k]) => k.startsWith("i/")).sort((a, b) => a[0].slice(2) - b[0].slice(2)).map(([, v]) => v);
+      const view = { parts, items, chat, ready: parts.base.phase === "ready", busy: !!(s?.turn || s?.checking), asks: parts.base.approvals, said: items.filter((i) => i.type === "userMessage" || i.type === "agentMessage").map((i) => ({ text: i.text ?? i.content.map((c) => c.text ?? "").join("") })) };
+      if (test(view)) return view; } };
+    const call = async (name, ...args) => { const v = await seen(() => true); return ask("call", { method: "POST", body: JSON.stringify({ name, args, chat: v.chat, folder: v.parts.base.folder }) }).then((r) => r.json()); };
+    await check("the page opens", await fetch(url).then((r) => r.status === 200)); await check("by localhost too", await fetch(url.replace("127.0.0.1", "localhost")).then((r) => r.status === 200));
+    same("another web page cannot give orders", (await ask("do", { method: "POST", body: '{"do":"new"}' }, {})).status, 403);
+    const named = (host) => new Promise((done) => http.get(url, { headers: { host } }, (r) => { r.resume(); done(r.statusCode); })); same("nor one that takes this address for its own", await named("evil.example:7777"), 403);
+    same("nonsense is refused", (await ask("do", { method: "POST", body: "{" })).status, 400);
+    same("an order arrives", await order({ do: "send", chat: null, text: "hello from the phone" }), 204);
+    const v = await seen((v) => !v.busy && v.said.length === 2); same("the answer comes back", v?.said[1].text, "You said: hello from the phone"); await check("the window shows it too", await has(".user=hello from the phone"));
+    await order({ do: "send", chat: v.chat, text: "slow: 400" }); await check("work shows as it goes", await seen((x) => x.busy && x.said.at(-1).text.includes("word3")));
+    await order({ do: "stop", chat: v.chat }); await check("Stop stops it", await seen((x) => !x.busy, 5000));
+    await order({ do: "new" }); await check("New clears the page", await seen((x) => !x.chat && !x.said.length)); await order({ do: "open", chat: v.chat }); await check("a chat opens again", await seen((x) => x.chat === v.chat && x.said.length));
+    // Everything else a device can do goes by the name of what the window does.
+    await call("choose", "effort", "low"); await check("thinking can be chosen", await seen((x) => x.parts.base.effort === "low")); await call("choose", "effort", "high");
+    await call("rename", v.chat, "From the phone"); await check("a chat can be renamed", await appears(".session .pick=From the phone", 3000));
+    await call("pin", v.chat, true); await check("and pinned", await seen((x) => x.parts.settings.pinned.includes(v.chat))); await call("pin", v.chat, false);
+    const first = (await seen(() => true)).items.find((i) => i.type === "userMessage"), draft = (await call("edit", v.chat, { id: first.id })).value;
+    same("a message goes back into the phone's box", draft?.text, "hello from the phone"); same("and not into the PC's", await js(`document.querySelector("textarea").value`), ""); await check("and that can be undone", (await seen((x) => x.parts.extra.undo)) && !(await call("undoEdit")).error && await seen((x) => x.chat === v.chat));
+    await call("choose", "mode", "ask"); await call("submit", "ask: Write-Output allowed", []); const asked = await seen((x) => x.asks.length, 20000); await check("a request for permission shows", !!asked); await call("decide", { id: asked?.asks[0]?.id }, "accept"); await check("and can be given", await seen((x) => !x.busy && x.said.at(-1).text === "Done asking.", 20000)); await call("choose", "mode", "full");
+    await call("change", "reopen", true); await check("settings can be changed", (await saved()).reopen === true); await call("change", "reopen", false);
+    for (const [name, ...args] of [["change", "phone", true], ["change", { devices: [] }], ["change", "zoom", 200], ["invoke", "set_admin", { on: true }], ["invoke", "engine_send", {}], ["constructor"], ["open", "nowhere"]]) await check(`${name} ${args.map((a) => JSON.stringify(a)).join(" ")} is refused`, !!(await call(name, ...args)).error);
+    await check("the whole chat can be saved", /hello from the phone/.test((await call("invoke", "session_text", { id: v.chat, title: "x" })).value));
+    same("a file of the interface comes", await fetch(url).then((r) => r.text()).then((t) => /<div id="root">/.test(t)), true); for (const path of ["/Cargo.toml", "/..%2f..%2fCargo.toml", "/C:/Windows/win.ini"]) await check("no file of the PC does", await fetch(url + path).then((r) => r.text()).then((t) => !t || /<div id="root">/.test(t)), path);
+    const phone = () => js(`[...document.querySelectorAll(".settings .link code")][1]?.textContent ?? ""`), mine = "a1".repeat(24), knock = async (key = mine, mark = { "X-Tephra": "1" }) => fetch(`${at}/state?since=0`, { headers: { ...mark, Authorization: `Bearer ${key}` } }).then((r) => r.status, () => 0);
+    same("no phone address at first", await phone(), ""); await flip("Phone too"); await until(`document.querySelectorAll(".settings .link code").length === 2`, 5000); await layout("phone");
+    const at = await phone(); await check("a phone gets an address and port", /^http:\/\/[\d.]+:77\d\d$/.test(at), at); 
+    same("a new device is not let in", await knock(), 401); await check("Tephra asks about it", await appears(".knock", 3000)); await layout("knock");
+    const number = (key, page = 0) => fetch(`${at}/state?since=0&page=${page}`, { headers: { "X-Tephra": "1", Authorization: `Bearer ${key}` } }).then((r) => r.json()).then((r) => r.number), shown = await number(mine);
+    const link = async (digits) => { await click(".knock .digits"); await type(digits); await sleep(150); };
+    same("a page keeps its number while it waits", await number(mine), shown); const more = []; for (let p = 1; p < 6; p++) more.push(await number(mine, p)); await check("every opening gets another number", new Set([shown, ...more]).size > 4, more.join()); await number(mine); await sleep(200);
+    await check("the PC does not show the number", !(await read(".knock")).includes(shown) && /^\d{3} \d{3}$/.test(shown), shown);
+    same("nor may it give orders", await fetch(`${at}/do`, { method: "POST", body: '{"do":"new"}', headers: { "X-Tephra": "1", Authorization: `Bearer ${mine}` } }).then((r) => r.status), 401);
+    await link(shown === "111 111" ? "222222" : "111111"); await check("a wrong number links nothing", /not the number/.test(await read(".knock")) && (await knock()) === 401); await link(shown.replace(" ", "")); await goes(".knock", 2000); same("the right one links it", await knock(), 200); same("another web page cannot use it", await knock(mine, {}), 403);
+    same("another device is still out", await knock("b2".repeat(24)), 401); await appears(".knock", 3000); await click(".knock button=Don't link"); same("Don't link keeps it out", await knock("b2".repeat(24)), 401); await sleep(400); await check("and it is not asked about again", !(await has(".knock")));
+    for (const bad of ["k", "function key() { [native code] }", "z".repeat(48)]) same("only a real key is taken", await knock(bad), 400);
+    await reload(); await ready(); await sleep(500); same("it stays linked after a restart", await knock(), 200); await settings(); await click(".settings button=Remove"); await sleep(200); same("Remove shuts it out", await knock(), 401); await appears(".knock", 3000); const next = await number(mine); await check("with a number that was not used before", next !== shown, next); await link(shown); same("the used one is worth nothing", await knock(), 401); await link(next); same("and it can link again", await knock(), 200);
+     same("this PC's still works", (await ask("state?since=0")).status, 200);
+    await flip("Phone too"); await until(`document.querySelectorAll(".settings .link code").length === 1`, 5000); await sleep(300); same("off shuts phones out", await knock(), 0); same("but not this PC", (await ask("state?since=0")).status, 200);
+    await flip("Phone too"); await until(`document.querySelectorAll(".settings .link code").length === 2`, 5000); const told = await fetch(`${await phone()}/state?since=0&page=9`, { headers: { "X-Tephra": "1", Authorization: `Bearer ${"c3".repeat(24)}` } }).then((r) => r.json());
+    await check("the device is told the time left", told.left > 110 && told.left <= 120, told.left); await appears(".knock", 3000); await check("and the PC counts down too", /^[12]:\d\d$/.test(await read(".knock .left span")), await read(".knock .left span")); await click(".knock button=Don't link"); await flip("Phone too"); await sleep(400);
+    await reload(); await ready(); await check("the address survives a restart", await seen((x) => x.ready));
+    await settings(); await appears(".settings .link code", 5000); await flip(); await sleep(700); await check("off means unreachable", await fetch(url).then(() => false, () => true)); await closePanel();
   },
   async asking() {
     await inProject(); await mode("Ask first");
@@ -225,7 +284,15 @@ const parts = {
     await key("n", CTRL); await check("Ctrl+N takes the cursor to the box", await js(`document.activeElement.tagName === "TEXTAREA"`));
     await key(",", CTRL); await check("Ctrl+, opens Settings", await has(".settings")); await key(",", CTRL); await check("and closes it", !(await has(".settings")));
     await js(`window.__dialog = null`); await click("[data-dock-surface=tray] button"); await check("cancelling the folder picker changes nothing", await has("h1[aria-label=Tephra]"));
-    if (await has(".recent .pick-folder")) { await click(".recent .pick-folder"); await check("a recent folder is picked", await has(".recent .on")); await click(".recent .on"); await check("and let go again", !(await has(".recent .on"))); }
+    await say("a chat to keep"); await idle(); const keep = await read(".session.on .pick");
+    await act("Pin"); await check("a pinned chat is at the top", await until(`document.querySelector("nav h2")?.innerText === "Pinned" && !!document.querySelector("nav section .session.on")`, 2000)); await layout("pinned");
+    await js(`localStorage.settings = JSON.stringify({ ...JSON.parse(localStorage.settings ?? "{}"), reopen: true })`); await reload(); await ready();
+    await check("the last chat opens at launch", await appears(".session.on .pick=" + keep, 5000) && await appears(".turn", 5000)); await same("still pinned", await js(`document.querySelector("nav h2")?.innerText`), "Pinned");
+    await act("Archive"); await check("archiving shows the start screen", await has("h1[aria-label=Tephra]")); await check("and folds the chat away", !(await has(".session .pick=" + keep)) && await has("nav h2 button=Archived")); await layout("archived");
+    await click("nav h2 button=Archived"); await click(".session .pick=" + keep); await appears(".turn"); await check("an archived chat still opens", await has(".turn"));
+    await act("Bring back"); await check("and comes back", !(await has("nav h2 button=Archived")) && await has(".session .pick=" + keep));
+    await act("Archive"); await click(".session .pick=" + keep); await say("go on"); await idle(); await check("writing in it brings it back too", !(await has("nav h2 button=Archived")));
+    await js(`localStorage.settings = JSON.stringify({ ...JSON.parse(localStorage.settings ?? "{}"), reopen: false })`); await reload(); await ready(); await check("without the switch the start screen shows", await has("h1[aria-label=Tephra]"));
   },
   async box() {
     await inProject();
@@ -248,6 +315,7 @@ const parts = {
     await inProject(); await say("hi there"); await idle(); await settings();
     const count = await js(`document.querySelectorAll("[role=switch]").length`), was = JSON.stringify(await saved());
     for (let i = 0; i < count; i++) { const on = () => js(`document.querySelectorAll("[role=switch]")[${i}].checked`), name = await js(`document.querySelectorAll("[role=switch]")[${i}].closest(".setting").innerText.split("\\n")[0]`), first = await on();
+      if (name === "Run as administrator") continue; // it would start Tephra again, out of the test's reach
       await js(`document.querySelectorAll("[data-slot=switch-control]")[${i}].setAttribute("data-t", ${i})`); await click(`[data-t="${i}"]`); await check(`${name} switches`, (await on()) !== first); await layout(`${name} switched`); await click(`[data-t="${i}"]`); await check(`${name} switches back`, (await on()) === first); }
     await check("switching back restores everything", JSON.stringify({ ...(await saved()), ...JSON.parse(was) }) === JSON.stringify(await saved()), JSON.stringify(await saved()));
     const P = "Compact at percent of context", T = "Compact at tokens", line = () => js(`parseFloat(document.querySelector(".limit-bar span").style.left)`);
@@ -331,8 +399,6 @@ const t0 = Date.now();
 if (args.includes("--build")) build();
 for (const d of [w.data, w.local]) fs.rmSync(d, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 });
 await new Promise((r) => server.listen(9911, "127.0.0.1", r));
-const made = () => { const d = path.join(os.homedir(), "Documents", "Tephra"); return fs.existsSync(d) ? fs.readdirSync(d) : []; };
-const chats = new Set(made());
 try {
   let hears = "";
   if (only.includes("voice")) {
@@ -343,6 +409,7 @@ try {
   if (only.length && !only.includes("start")) { await js(`localStorage.settings = JSON.stringify({ address: "http://127.0.0.1:9911" })`); await reload(); await ready(); }
   for (const [name, run] of Object.entries(parts)) {
     if (only.length ? !only.includes(name) : name === "voice") continue;
+    if (name !== "start" && !(await saved()).address?.includes("9911")) throw new Error("Not on the pretend Basalt, so the test stops here.");
     part = name; const t = Date.now(), errors = pageErrors.length;
     try { await run(); } catch (e) { await check("ran to the end", false, e.message); await closePanel().catch(() => {}); Object.assign(b, { up: true, refuse: 0, images: true, context: 131072, model: "stand-in-30b" }); }
     await check("no page errors", pageErrors.length === errors, pageErrors.slice(errors).join(" | "));
@@ -351,7 +418,6 @@ try {
 } finally {
   await w.quit(); fs.rmSync(path.join(w.local, "voice"), { recursive: true, force: true, maxRetries: 5, retryDelay: 300 }); server.close(); server.closeAllConnections();
   fs.rmSync(project, { recursive: true, force: true, maxRetries: 5, retryDelay: 300 });
-  for (const d of made()) if (!chats.has(d)) fs.rmSync(path.join(os.homedir(), "Documents", "Tephra", d), { recursive: true, force: true });
 }
 console.log(`\n${passed} passed, ${failures.length} failed in ${((Date.now() - t0) / 1000).toFixed(0)}s`);
 for (const f of failures) console.log(" -", f);

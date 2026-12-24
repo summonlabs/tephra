@@ -9,13 +9,13 @@ use crate::patch::{change, shrink, Patch};
 use tauri::{ipc::Channel, AppHandle, Manager};
 use ureq::tls::{Certificate, RootCerts, TlsConfig, TlsProvider};
 use windows_sys::Win32::{
-    Foundation::{CloseHandle, HANDLE, LPARAM, POINT, RECT},
+    Foundation::{CloseHandle, HANDLE, HWND, LPARAM, POINT, RECT},
     Graphics::Gdi::*,
     System::{JobObjects::*, Threading::{OpenProcess, QueryFullProcessImageNameW, PROCESS_QUERY_LIMITED_INFORMATION}},
     UI::{
         HiDpi::{SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2},
         Input::KeyboardAndMouse::{GetAsyncKeyState, SendInput, INPUT, INPUT_KEYBOARD, INPUT_MOUSE, KEYEVENTF_KEYUP, MOUSEEVENTF_LEFTUP, VK_CONTROL, VK_LBUTTON, VK_LWIN, VK_MENU, VK_SHIFT},
-        WindowsAndMessaging::{AllowSetForegroundWindow, GetAncestor, GetClientRect, GA_ROOT, DrawIconEx, GetCursorInfo, GetCursorPos, GetForegroundWindow, GetIconInfo, CURSORINFO, CURSOR_SHOWING, DI_NORMAL, ICONINFO, MONITORINFOF_PRIMARY, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, IsWindow, SetForegroundWindow, WindowFromPoint, ASFW_ANY},
+        WindowsAndMessaging::{AllowSetForegroundWindow, EnumWindows, IsIconic, IsWindowVisible, ShowWindowAsync, SW_RESTORE, GetAncestor, GetClientRect, GA_ROOT, DrawIconEx, GetCursorInfo, GetCursorPos, GetForegroundWindow, GetIconInfo, CURSORINFO, CURSOR_SHOWING, DI_NORMAL, ICONINFO, MONITORINFOF_PRIMARY, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, IsWindow, SetForegroundWindow, WindowFromPoint, ASFW_ANY},
     },
 };
 
@@ -135,6 +135,42 @@ type Running = Arc<Mutex<Option<isize>>>;
 
 fn text(e: impl std::fmt::Display) -> String { e.to_string() }
 fn front() -> usize { unsafe { GetForegroundWindow() as usize } }
+const FETCHED: &str = "Nothing was typed yet: that window was behind another and has now come to the front. ";
+/// The open windows a user can see or has minimized, the front one first.
+fn windows() -> Vec<usize> {
+    unsafe extern "system" fn note(window: HWND, list: LPARAM) -> i32 {
+        // SAFETY: `list` is the vector below, which outlives the call that lists the windows.
+        let list = unsafe { &mut *(list as *mut Vec<usize>) };
+        if unsafe { IsWindowVisible(window) } != 0 { list.push(window as usize); }
+        1
+    }
+    let mut list: Vec<usize> = vec![];
+    unsafe { EnumWindows(Some(note), &mut list as *mut _ as LPARAM); }
+    list
+}
+fn minimized(window: usize) -> bool { unsafe { IsIconic(window as _) != 0 } }
+/// The open window with these words in its title, in small letters.
+fn named(words: &str) -> Option<usize> { windows().into_iter().find(|w| title(*w).to_lowercase().contains(words)) }
+/// The keys of a press, such as ctrl+s.
+fn keys(a: &Value) -> Vec<String> {
+    a["keys"].as_str().unwrap_or_default().split('+').map(|k| k.trim().to_lowercase()).filter(|k| !k.is_empty()).collect()
+}
+/// Brings a window to the front, out of the taskbar if it is minimized.
+fn bring(window: usize) -> bool {
+    unsafe {
+        if minimized(window) { ShowWindowAsync(window as _, SW_RESTORE); }
+        // Windows lets only the program that had the last input change the window in front. An empty movement is one.
+        let nudge = INPUT { r#type: INPUT_MOUSE, Anonymous: std::mem::zeroed() };
+        SendInput(1, &nudge, std::mem::size_of::<INPUT>() as i32);
+        SetForegroundWindow(window as _);
+    }
+    for _ in 0..20 {
+        if front() == window && !minimized(window) { sleep(Duration::from_millis(250)); return true; }
+        sleep(Duration::from_millis(50));
+    }
+    false
+}
+
 fn title(window: usize) -> String {
     let mut name = [0u16; 512];
     let n = unsafe { GetWindowTextW(window as _, name.as_mut_ptr(), name.len() as i32) };
@@ -486,10 +522,26 @@ impl Computer {
 
     /// The model names the window it means to type into. Keys that open or switch windows go anywhere.
     fn meant(&self, a: &Value, keys: &[String]) -> Result<(), String> {
-        if keys.iter().any(|k| ["win", "super", "meta", "cmd", "command"].contains(&k.as_str())) || (keys.iter().any(|k| k == "alt") && keys.iter().any(|k| k == "tab")) { return Ok(()); }
-        let (meant, now) = (a["window"].as_str().unwrap_or_default().trim(), title(front()));
-        if !meant.is_empty() && now.to_lowercase().contains(&meant.to_lowercase()) { return Ok(()); }
-        Err(format!("Nothing was typed. The window in front is: {now}. Bring the window you mean to the front first, then give part of its title as window."))
+        let any = |names: &[&str]| keys.iter().any(|k| names.contains(&k.as_str()));
+        // With an arrow, the Windows key changes the window in front, which must not be another one.
+        if (any(&["win", "super", "meta", "cmd", "command"]) && !any(&["up", "down", "left", "right"])) || (any(&["alt"]) && any(&["tab"])) { return Ok(()); }
+        let (meant, now) = (a["window"].as_str().unwrap_or_default().trim().to_lowercase(), title(front()));
+        if meant.is_empty() { return Err(format!("Nothing was typed. Give part of the window's title as window. The one in front is: {now}.")); }
+        // Windows may still call a window the front one after it is minimized.
+        if now.to_lowercase().contains(&meant) && !minimized(front()) { return Ok(()); }
+        Err(match named(&meant) {
+            Some(window) => format!("Nothing was typed. {} is behind {now} and would not come to the front.", title(window)),
+            None => format!("Nothing was typed. No open window has \"{meant}\" in its title, so that program is closed or has another title. The window in front is: {now}."),
+        })
+    }
+
+    /// Brings the window to the front that is meant to get the keys. True if another was there before.
+    fn fetch(&self, name: &str, a: &Value) -> bool {
+        if name != "type" && name != "press" { return false; }
+        let keys = keys(a);
+        if self.meant(a, &keys).is_ok() { return false; }
+        let meant = a["window"].as_str().unwrap_or_default().trim().to_lowercase();
+        !meant.is_empty() && named(&meant).is_some_and(bring)
     }
 
     /// Puts the window the model last saw in front back there, if Tephra took its place to ask the user.
@@ -529,7 +581,7 @@ impl Computer {
         let point = action["target"]["point"].as_object().or(action["from"]["point"].as_object()).map(|p| POINT { x: p["x"].as_f64().unwrap_or(0.0) as i32, y: p["y"].as_f64().unwrap_or(0.0) as i32 });
         let owner = owner(point.map_or_else(front, |p| unsafe { WindowFromPoint(p) as usize }));
         if owner != 0 && !crate::admin::is_admin() && crate::admin::runs_as_admin(owner) {
-            return Err("Nothing was done: that window runs as administrator, so Windows blocks every click and key from Tephra. Do not try another way. Tell the user to turn on \"Run as administrator\" in Tephra's Settings.".into());
+            return Err("Nothing was done: that window runs as administrator, so Windows blocks every click and key from Tephra. The user can turn on \"Run as administrator\" in Tephra's Settings.".into());
         }
         let line = self.controller()?;
         // Whatever the last action still had to say comes first.
@@ -725,7 +777,9 @@ impl Computer {
                 let near = at.zip(last).is_some_and(|((x, y), (p, q))| (x - p).abs() < 40.0 && (y - q).abs() < 40.0);
                 if size > 0 && ((at.is_some() && !near) || a["later"] == true || !a["remember"].is_null()) { break; }
                 if done + size > 0 && a["later"] != true && !near && self.differs(a) { why = "what is there looks different from your last picture. ".into(); break; }
-                match self.plan(a["do"].as_str().unwrap_or_default(), a) {
+                let what = a["do"].as_str().unwrap_or_default();
+                if size == 0 && self.fetch(what, a) { why = FETCHED.into(); break; }
+                match self.plan(what, a) {
                     Ok((action, times, said)) => { group.extend(vec![action; times]); note += &said; size += 1; }
                     // Perhaps the steps before it still have to bring its window to the front.
                     Err(_) if size > 0 => break,
@@ -751,7 +805,7 @@ impl Computer {
         let same = now.0 == before.0 && change(&before.1, &now.1) < 0.01;
         let near = (x - self.dull.0).abs() < 60.0 && (y - self.dull.1).abs() < 40.0;
         self.dull = (x, y, if !same { 0 } else if near { self.dull.2 + 1 } else { 1 });
-        if self.dull.2 < 2 { "" } else { "Clicking here has changed almost nothing, more than once. If that is not what you expected, do not click it again: try a key, such as enter or escape. " }
+        if self.dull.2 < 2 { "" } else { "Clicking here has changed almost nothing, more than once. " }
     }
 
     fn run(&mut self, name: &str, a: &Value) -> Result<Value, String> {
@@ -766,6 +820,7 @@ impl Computer {
             }
             "steps" => { self.dull.2 = 0; self.steps(a["steps"].as_array().map_or(&[][..], |l| l)) }
             _ => {
+                if self.fetch(name, a) { return self.show(FETCHED); }
                 let before = (name == "click").then(glance);
                 let (action, times, mut note) = self.plan(name, a)?;
                 let mut done = self.act(action, times)?;
@@ -799,7 +854,8 @@ impl Computer {
                 once(json!({ "action": "type_text", "target": focused, "text": text, "interval_ms": KEY_GAP }))
             }
             "press" => {
-                let keys: Vec<String> = words("keys")?.split('+').map(|k| k.trim().to_lowercase()).filter(|k| !k.is_empty()).collect();
+                words("keys")?;
+                let keys = keys(a);
                 self.meant(a, &keys)?;
                 once(if keys.len() == 1 { json!({ "action": "hold_key", "target": focused, "key": keys[0], "duration_ms": HOLD }) } else { json!({ "action": "hotkey", "target": focused, "keys": keys }) })
             }
@@ -813,28 +869,28 @@ fn tools() -> Value {
     let (x, y) = (number("Pixels from the left of the last picture"), number("Pixels from the top of the last picture"));
     const LONG: &str = "A script that waits must begin with this line, or it is cut off after 10 seconds: // @exec: {\"yield_time_ms\": 130000}";
     let seconds = json!({ "type": "number", "description": "The longest to wait, up to 120" });
-    let window = json!({ "type": "string", "description": "Part of the title of the window you mean. It has to be in front, or nothing is typed" });
+    let window = json!({ "type": "string", "description": "Part of the title of the window you mean. If it is behind another, it comes to the front and nothing is typed yet" });
     let tool = |name: &str, what: &str, args: Value, need: &[&str]| json!({
         "name": name,
-        "description": format!("{what} Always read all it returns, a picture of the screen or why nothing was done: for (const c of result.content) c.type === 'image' ? image(c) : text(c.text). So there is no need to wait or to call see after an action. When one script does several things, only its last picture reaches you"),
+        "description": format!("{what} Returns a picture of the screen afterwards, or why nothing was done: for (const c of result.content) c.type === 'image' ? image(c) : text(c.text). Of several in one script, only the last picture reaches you"),
         "inputSchema": { "type": "object", "properties": args, "required": need, "additionalProperties": false },
         "annotations": { "readOnlyHint": name == "see" || name == "wait", "openWorldHint": false }
     });
     json!([
         tool("see", "Looks at the user's real screen.", json!({ "screen": { "type": "integer", "description": "1 is the main screen. Left out: the one you looked at last." } }), &[]),
         tool("click", "Clicks a point on the user's real screen.", json!({ "what": { "type": "string", "description": "What is at that point, in a few words. The user is asked with it" }, "x": x, "y": y, "button": { "type": "string", "enum": ["left", "right", "middle"] }, "count": { "type": "integer", "description": "2 for a double click" }, "hold": { "type": "integer", "description": "Milliseconds to keep the button down, up to 10000, for buttons that count on while they are held" }, "remember": { "type": "string", "description": "A name for this button, such as OK, if it will come back. wait_and_press then presses it by itself" } }), &["what", "x", "y"]),
-        tool("wait", &format!("Waits until something visibly changes in the window in front, such as a message that opens, or until the time is up. Use it in place of sleeping or looking again and again. {LONG}"), json!({ "seconds": seconds }), &["seconds"]),
-        tool("wait_and_press", &format!("Like wait, but presses remembered buttons by itself whenever they show up, and goes on waiting. Use it for messages you have seen before and always answer the same way: click their button once with remember, then let this do it. {LONG}"), json!({ "seconds": seconds, "buttons": { "type": "array", "items": { "type": "string" }, "description": "Names given with remember" } }), &["seconds", "buttons"]),
-        tool("steps", &format!("Does up to {STEPS} actions one after another and shows the screen once, at the end. It saves several seconds per action, so use it whenever you already know the next two or more, such as filling in a form, a menu you have used before, or closing a message and going on. Every point is one in your last picture. It stops by itself and tells you where if something is not as you saw it. {LONG}"), json!({ "steps": { "type": "array", "minItems": 1, "maxItems": STEPS, "items": { "type": "object", "required": ["do"], "additionalProperties": false, "properties": {
+        tool("wait", &format!("Waits until something visibly changes in the window in front, such as a message that opens, or until the time is up. {LONG}"), json!({ "seconds": seconds }), &["seconds"]),
+        tool("wait_and_press", &format!("Like wait, but presses remembered buttons by itself whenever they show up, and goes on waiting. A button is remembered by clicking it once with remember. {LONG}"), json!({ "seconds": seconds, "buttons": { "type": "array", "items": { "type": "string" }, "description": "Names given with remember" } }), &["seconds", "buttons"]),
+        tool("steps", &format!("Does up to {STEPS} actions one after another and shows the screen once, at the end. Faster than one at a time. Every point is one in your last picture. It stops by itself and tells you where if something is not as you saw it. {LONG}"), json!({ "steps": { "type": "array", "minItems": 1, "maxItems": STEPS, "items": { "type": "object", "required": ["do"], "additionalProperties": false, "properties": {
             "do": { "type": "string", "enum": ["click", "type", "press", "scroll", "drag", "move"] }, "what": { "type": "string", "description": "For click: what is at that point, in a few words" }, "x": x, "y": y, "to_x": x, "to_y": y,
             "button": { "type": "string", "enum": ["left", "right", "middle"] }, "count": { "type": "integer" }, "hold": { "type": "integer" }, "text": { "type": "string" }, "keys": { "type": "string" }, "window": window,
             "direction": { "type": "string", "enum": ["up", "down", "left", "right"] }, "amount": { "type": "integer" },
             "later": { "type": "boolean", "description": "True if this only shows up after an earlier step, so it is not in your last picture" } } } } }), &["steps"]),
-        tool("move", "Moves the mouse to a point without clicking, for example to open a menu or a tip.", json!({ "x": x, "y": y }), &["x", "y"]),
+        tool("move", "Moves the mouse to a point without clicking.", json!({ "x": x, "y": y }), &["x", "y"]),
         tool("drag", "Drags from one point to another.", json!({ "x": x, "y": y, "to_x": x, "to_y": y }), &["x", "y", "to_x", "to_y"]),
         tool("scroll", "Scrolls at a point.", json!({ "x": x, "y": y, "direction": { "type": "string", "enum": ["up", "down", "left", "right"] }, "amount": { "type": "integer", "description": "Wheel steps, 5 if left out" } }), &["x", "y", "direction"]),
         tool("type", "Types text into the window in front, where the cursor is.", json!({ "text": { "type": "string" }, "window": window }), &["text", "window"]),
-        tool("press", "Presses a key, or keys together.", json!({ "keys": { "type": "string", "description": "For example enter, win or ctrl+s" }, "window": window }), &["keys", "window"]),
+        tool("press", "Presses a key, or keys together.", json!({ "keys": { "type": "string", "description": "For example enter, ctrl+s, win+up (maximize) or alt+f4 (close)" }, "window": window }), &["keys", "window"]),
     ])
 }
 

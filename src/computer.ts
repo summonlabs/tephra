@@ -1,5 +1,5 @@
 // Letting the model see and use this PC, through the Windows controller of NVIDIA NOCA.
-import { Channel, invoke } from "@tauri-apps/api/core";
+import { Channel, far, invoke } from "./bridge";
 import { createStore } from "solid-js/store";
 import { change, settings } from "./settings";
 import { connect, idle, restartSoon, sentence } from "./store";
@@ -12,7 +12,7 @@ function use(on: boolean) {
   if (idle()) connect(); else restartSoon();
 }
 
-export async function switchComputer() {
+export const switchComputer = far("switchComputer", async () => {
   set("problem", "");
   if (settings.computer) return use(false);
   if (computer.stage === "offer") return set("stage", "");
@@ -22,9 +22,9 @@ export async function switchComputer() {
   } catch (e) {
     set("problem", sentence(e));
   }
-}
+});
 
-export async function getComputer() {
+export const getComputer = far("getComputer", async () => {
   set({ stage: "download", done: 0, total: 0, problem: "" });
   const progress = new Channel<[number, number]>();
   progress.onmessage = ([done, total]) => set({ done, total });
@@ -35,7 +35,7 @@ export async function getComputer() {
     set("problem", sentence(e));
   }
   set("stage", "");
-}
+});
 
 /** What the model is doing on the screen, or wants to do, in words. */
 export function onScreen(tool: string, a: any = {}): string {

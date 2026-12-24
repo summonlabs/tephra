@@ -2,13 +2,26 @@ import { getCurrentWindow } from "@tauri-apps/api/window";
 import { createSignal, onCleanup, onMount, Show } from "solid-js";
 import logo from "../src-tauri/icons/tephra.svg";
 import { Icon } from "@opencode/ui/icon";
-import { current, exportSession } from "./store";
+import { WEB } from "./bridge";
+import { menu, setMenu } from "./panel";
+import { current, exportSession, newSession } from "./store";
 
 const NAME = import.meta.env.DEV ? "Tephra Development" : "Tephra";
 // Windows draws its own caption buttons this way; the kit has no icons for them.
 const Caption = (p: { d: string }) => <svg viewBox="0 0 12 12" width="12" height="12" aria-hidden="true"><path d={p.d} fill="none" stroke="currentColor" /></svg>;
 
-export function TitleBar() {
+/** A browser has a window of its own; what it lacks on a phone is the way to the list of chats. */
+export const TitleBar = () => (WEB ? (
+  <header class="titlebar">
+    <button class="list" onClick={() => setMenu(!menu())} aria-label="Chats" aria-expanded={menu()}><svg viewBox="0 0 16 16" width="18" height="18" aria-hidden="true"><path d="M2 4h12M2 8h12M2 12h12" stroke="currentColor" stroke-linecap="round" /></svg></button>
+    <img src={logo} alt="" />
+    <span class="name">{current()?.title ?? "Tephra"}</span>
+    <Show when={current()}><button class="export" onClick={() => exportSession(current()!.id)} title="Save this session as readable text" aria-label="Export session"><Icon name="arrow-down-to-line" /><span>Export session</span></button></Show>
+    <button class="list" onClick={() => newSession()} aria-label="New session"><Icon name="new-session" /></button>
+  </header>
+) : <Own />);
+
+function Own() {
   const win = getCurrentWindow();
   const [max, setMax] = createSignal(false);
   onMount(async () => {

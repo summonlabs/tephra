@@ -1,5 +1,5 @@
 // Talking instead of typing: records the microphone and turns it into text on this PC.
-import { Channel, invoke } from "@tauri-apps/api/core";
+import { Channel, invoke, WEB } from "./bridge";
 import { createStore } from "solid-js/store";
 import { chatter, hearing, unfinished } from "./hearing";
 import { sentence } from "./store";
@@ -42,17 +42,39 @@ function quietest(sound: Float32Array): number {
   return at;
 }
 
+/** Turns sound of any rate into pieces of PIECE samples at the model's rate. Each sample is the mean of those it stands for. */
+function resampled(rate: number): (sound: Float32Array) => Float32Array[] {
+  if (rate === RATE) return (sound) => [sound.slice()];
+  const step = rate / RATE;
+  let piece = new Float32Array(PIECE), at = 0, sum = 0, n = 0, place = 0;
+  return (sound) => {
+    const out: Float32Array[] = [];
+    for (const x of sound) {
+      sum += x; n++; place++;
+      if (place < step) continue;
+      place -= step;
+      piece[at++] = sum / n;
+      sum = n = 0;
+      if (at === PIECE) { out.push(piece); piece = new Float32Array(PIECE); at = 0; }
+    }
+    return out;
+  };
+}
+
 let end: ((write: boolean) => void) | null = null;
 let hurry = false;
 
 async function listen(begin: () => Write, post: () => void, free: boolean) {
   const stream = await navigator.mediaDevices.getUserMedia({ audio: { channelCount: 1 } });
-  const context = new AudioContext({ sampleRate: RATE });
-  const from = context.createMediaStreamSource(stream), ear = context.createScriptProcessor(PIECE, 1, 1);
+  let context = new AudioContext({ sampleRate: RATE }), from: MediaStreamAudioSourceNode;
+  // Some browsers take a microphone only at its own rate. The sound is then brought to the model's rate below.
+  try { from = context.createMediaStreamSource(stream); } catch { context.close(); context = new AudioContext(); from = context.createMediaStreamSource(stream); }
+  context.resume();
+  const pieces = resampled(context.sampleRate), ear = context.createScriptProcessor(PIECE, 1, 1);
   const voiced = hearing();
   let parts: Float32Array[] = [], count = 0, more = () => {};
-  ear.onaudioprocess = (e) => {
-    const sound = e.inputBuffer.getChannelData(0).slice();
+  ear.onaudioprocess = (e) => { for (const sound of pieces(e.inputBuffer.getChannelData(0))) hear(sound); };
+  const hear = (sound: Float32Array) => {
     parts.push(sound);
     if (voiced.take(sound))
       // Rises at once and falls slowly, so the ripples follow the voice without flickering.
@@ -146,9 +168,9 @@ export async function talk(begin: () => Write, post: () => void, free = false) {
   starting = true;
   set("problem", "");
   try {
-    if (await invoke<boolean>("voice_ready")) await listen(begin, post, free); else set("stage", "offer");
+    if (await invoke<boolean>("voice_ready")) await listen(begin, post, free); else if (WEB) set("problem", "Tephra on the PC does not have voice yet. Press its mic button once to get it."); else set("stage", "offer");
   } catch (e: any) {
-    set("problem", e?.name === "NotFoundError" ? "No microphone was found." : e?.name === "NotAllowedError" ? "Windows is not letting Tephra use the microphone." : e?.name === "NotReadableError" ? "The microphone could not be started." : sentence(e?.message ?? e));
+    set("problem", e?.name === "NotFoundError" ? "No microphone was found." : e?.name === "NotAllowedError" ? WEB ? "The browser is not letting Tephra use the microphone." : "Windows is not letting Tephra use the microphone." : e?.name === "NotReadableError" ? "The microphone could not be started." : sentence(e?.message ?? e));
   }
   starting = false;
 }

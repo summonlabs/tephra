@@ -1,13 +1,15 @@
 import { Button } from "@opencode/ui/button";
 import { Switch } from "@opencode/ui/switch";
 import { TextInput } from "@opencode/ui/text-input";
-import { invoke } from "@tauri-apps/api/core";
+import { invoke, WEB } from "./bridge";
 import { createEffect, createMemo, createResource, createSignal, For, Show, type JSX } from "solid-js";
 import { Pick, SidePanel } from "./parts";
 import { PanelTabs } from "./PanelTabs";
 import { BAR, change, clampTokens, compactLimit, most, settings, VIEWS } from "./settings";
-import { compactNow, connect, current, currentModel, idle, restartSoon, sentence, state } from "./store";
+import { compactNow, current, currentModel, idle, restartSoon, sentence, state, useAddress } from "./store";
+import { forget, remote, switchPhone, switchRemote } from "./remote";
 import { goBack, runUpdate, update } from "./update";
+import { Copy } from "./chat";
 
 const Row = (p: { name: string; hint?: string; children: JSX.Element }) => (
   <div class="setting"><div><div>{p.name}</div><Show when={p.hint}><small>{p.hint}</small></Show></div><div class="control">{p.children}</div></div>
@@ -84,7 +86,7 @@ function ContextLength() {
   };
   return (
     <Show when={id()}>
-      <Row name="Context length" hint={saved.error ? sentence(saved.error) : value() !== now() ? `Current: ${now().toLocaleString("en-US")}; changes to ${value().toLocaleString("en-US")} on Basalt restart` : "Used each time Basalt starts"}>
+      <Row name="Context length" hint={saved.error ? sentence(saved.error) : value() !== now() ? `Current: ${now().toLocaleString("en-US")}; changes to ${value().toLocaleString("en-US")} on Basalt restart.` : "Used each time Basalt starts."}>
         <Show when={!saved.error} fallback={<span>{now().toLocaleString("en-US")} tokens</span>}><NumberBox label="Context length" value={value()} unit="tokens" set={set} typing={() => setWrong("")} /></Show>
       </Row>
       <Show when={wrong()}><p class="error">{wrong()}</p></Show>
@@ -103,23 +105,37 @@ function Admin() {
   };
   return (
     <>
-      <Toggle name="Run as administrator" hint="Lets the model use apps that run as administrator, such as Steam games. Its commands get those rights too. Tephra starts again" on={!!on()} set={set} />
+      <Toggle name="Run as administrator" hint="Lets the model use apps that run as administrator. Its commands get those rights too. Tephra will restart after turning this on." on={!!on()} set={set} />
       <Show when={wrong()}><p class="error">{wrong()}</p></Show>
     </>
+  );
+}
+
+function Remote() {
+  return (
+    <section>
+      <h3>In the browser and on your phone</h3>
+      <div class="card">
+        <Toggle name="Local address" hint="Use Tephra from a web page or a script on this PC." on={settings.remote} set={switchRemote} />
+        <Show when={remote.error}><p class="error">{remote.error}</p></Show>
+        <Show when={remote.link}><div class="link"><code>{remote.link}</code><Copy text={() => remote.link} label="Copy the address" /></div></Show>
+        <Show when={settings.remote}>
+          <Toggle name="Phone too" hint="For devices on your home network that you link, one by one." on={settings.phone} set={switchPhone} />
+          <Show when={remote.phone}>
+            <div class="link"><code>{remote.phone}</code><Copy text={() => remote.phone} label="Copy the phone's address" /></div>
+            <p class="note">{remote.asking ? "Making Windows let phones in. Say yes if it asks." : "Open it on the phone, on the same Wi-Fi. It shows a number to type here."}</p>
+          </Show>
+          <For each={settings.devices}>{(d) => <Row name={d.name} hint={`Linked ${new Date(d.since).toLocaleDateString()}`}><Button onClick={() => forget(d.id)}>Remove</Button></Row>}</For>
+        </Show>
+      </div>
+    </section>
   );
 }
 
 export function SettingsPanel() {
   const [wrong, setWrong] = createSignal("");
   const address = async (url: string) => {
-    try {
-      await invoke("basalt_address", { url });
-      setWrong("");
-      change("address", url.trim());
-      if (idle()) connect(); else restartSoon();
-    } catch (e) {
-      setWrong(sentence(e));
-    }
+    try { await useAddress(url); setWrong(""); } catch (e) { setWrong(sentence(e)); }
   };
   return (
     <SidePanel label="Settings" head={<PanelTabs />}>
@@ -128,14 +144,16 @@ export function SettingsPanel() {
           <h3>Chat</h3>
           <div class="card">
           <Row name="View" hint={VIEWS.find((v) => v.value === settings.view)?.hint}><Pick label="Chat view" value={settings.view} choices={VIEWS} onPick={(v) => change("view", v)} /></Row>
-          <Toggle name="Checker" hint="A second session checks finished work" on={settings.checker} set={(v) => change("checker", v)} />
+          <Toggle name="Open the last chat" hint="At launch, instead of the start screen." on={settings.reopen} set={(v) => change("reopen", v)} />
+          <Toggle name="Checker" hint="A second session checks finished work." on={settings.checker} set={(v) => change("checker", v)} />
           </div>
         </section>
         <Compaction />
-        <section>
+        <Show when={!WEB}><section>
           <h3>Use this PC</h3>
           <div class="card"><Admin /></div>
-        </section>
+        </section></Show>
+        <Show when={!WEB}><Remote /></Show>
         <section>
           <h3>Bottom bar</h3>
           <div class="card">
@@ -160,7 +178,7 @@ export function SettingsPanel() {
         <section>
           <h3>Codex</h3>
           <div class="card">
-          <Row name={update.version ? `Version ${update.version}` : "Not installed"} hint={update.step === "offer" ? `${update.latest} is out` : undefined}>
+          <Row name={update.version ? `Version ${update.version}` : "Not installed"} hint={update.step === "offer" ? `${update.latest} is out.` : undefined}>
             <Show when={update.step === "offer"}><Button variant="contrast" onClick={runUpdate}>{update.version ? "Update" : "Get it"}</Button></Show>
             <Show when={update.canGoBack}><Button onClick={goBack}>Go back</Button></Show>
           </Row>

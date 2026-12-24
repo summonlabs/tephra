@@ -1,7 +1,7 @@
 // What a session's context is made of, how it grew, and what every request cost. Modeled on dsh-context's design.
 import { Button } from "@opencode/ui/button";
 import { Fold, SidePanel } from "./parts";
-import { invoke } from "@tauri-apps/api/core";
+import { invoke } from "./bridge";
 import { createEffect, createMemo, createResource, createSignal, For, on, onCleanup, Show } from "solid-js";
 import { fileName, shortPath, tally } from "./Changes";
 import { describe, plainCommand } from "./command";

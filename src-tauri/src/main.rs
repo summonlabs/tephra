@@ -10,6 +10,7 @@ mod engines;
 mod links;
 mod logs;
 mod relay;
+mod remote;
 mod notify;
 mod patch;
 mod voice;
@@ -68,9 +69,16 @@ fn main() {
             logs::session_part,
             logs::all_sessions,
             logs::session_export,
+            logs::session_text,
             links::forget_pages,
             links::explore,
             notify::notify,
+            remote::remote_start,
+            remote::remote_stop,
+            remote::remote_let_in,
+            remote::remote_devices,
+            remote::remote_put,
+            remote::remote_reply,
             voice::voice_ready,
             voice::voice_download,
             voice::voice_text

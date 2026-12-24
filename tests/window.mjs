@@ -13,11 +13,11 @@ const waiting = {};
 
 export function build() {
   const conf = JSON.parse(fs.readFileSync(path.join(root, "src-tauri/tauri.conf.json"), "utf8"));
-  const window = { ...conf.app.windows[0], x: -4000, y: 100, focus: false, skipTaskbar: true };
+  const window = { ...conf.app.windows[0], x: -4000, y: 100, focus: false, visible: false, skipTaskbar: true };
   const file = path.join(root, "src-tauri/target/test.json");
   fs.mkdirSync(path.dirname(file), { recursive: true });
   fs.writeFileSync(file, JSON.stringify({ identifier: ID, productName: "Tephra Test", app: { windows: [window] } }));
-  execFileSync("npx", ["tauri", "build", "--debug", "--no-bundle", "--config", `"${file}"`], { cwd: root, shell: true, stdio: "pipe", env: { ...process.env, CARGO_TARGET_DIR: path.join(root, "src-tauri/target/ui"), CARGO_BUILD_JOBS: "8" } });
+  execFileSync("npx", ["tauri", "build", "--debug", "--no-bundle", "--config", `"${file}"`], { cwd: root, shell: true, stdio: "pipe", env: { ...process.env, CARGO_TARGET_DIR: path.join(root, "src-tauri/target/ui"), CARGO_BUILD_JOBS: "4" } });
 }
 
 export const cmd = (method, params = {}) => new Promise((r) => { waiting[++n] = r; ws.send(JSON.stringify({ id: n, method, params })); });
@@ -39,10 +39,10 @@ const STUBS = `(() => {
   const real = window.fetch; window.__calls = []; window.__dialog = null;
   window.fetch = (url, init) => {
     const name = decodeURIComponent(String(url?.url ?? url).split("localhost/")[1] ?? "");
-    if (name.startsWith("plugin:dialog|") || name === "notify") {
+    if (name.startsWith("plugin:dialog|") || name === "notify" || name === "set_admin") {
       const body = init?.body; let args = {}; try { args = JSON.parse(typeof body === "string" ? body : new TextDecoder().decode(body)); } catch {}
       window.__calls.push({ name, args });
-      return Promise.resolve(new Response(JSON.stringify(name === "notify" ? null : window.__dialog), { headers: { "Tauri-Response": "ok", "content-type": "application/json" } }));
+      return Promise.resolve(new Response(JSON.stringify(name === "notify" || name === "set_admin" ? null : window.__dialog), { headers: { "Tauri-Response": "ok", "content-type": "application/json" } }));
     }
     // Whether Windows gave the hidden window the focus is chance; Tephra notifies only without it.
     if (name === "plugin:window|is_focused") return Promise.resolve(new Response("false", { headers: { "Tauri-Response": "ok", "content-type": "application/json" } }));

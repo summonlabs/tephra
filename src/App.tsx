@@ -1,5 +1,5 @@
 import { createEffect, createMemo, createSignal, For, on, onCleanup, onMount, Show } from "solid-js";
-import { invoke } from "@tauri-apps/api/core";
+import { invoke, WEB } from "./bridge";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { Changes, closeChanges } from "./Changes";
 import { Find, Viewer } from "./chat";
@@ -8,7 +8,10 @@ import { plainCommand } from "./command";
 import { onScreen } from "./computer";
 import { ContextPanel } from "./ContextPanel";
 import { onNotificationClick } from "./notify";
-import { panel, setPanel } from "./panel";
+import { menu, panel, setMenu, setPanel } from "./panel";
+import { before } from "./sync";
+import { Left } from "./Left";
+import { rpc } from "./bridge";
 import { settings } from "./settings";
 import { SettingsPanel } from "./SettingsPanel";
 import { Turn } from "./Turn";
@@ -20,7 +23,34 @@ import { IconButton } from "@opencode/ui/icon-button";
 import { Composer } from "./Composer";
 import { Sidebar, Start } from "./Sidebar";
 import { TitleBar } from "./TitleBar";
+import { admit, openRemote, remote } from "./remote";
 import { type Approval, connect, current, decide, followModel, isFix, newSession, open, pollReading, pollSpeed, sentCount, state } from "./store";
+
+/** A device that opened the phone's address links with the number it shows, typed here. So only one in the user's hand gets in. */
+function Knocks() {
+  const [wrong, setWrong] = createSignal(false);
+  let box!: HTMLInputElement;
+  const take = (typed: string) => {
+    const digits = typed.replace(/\D/g, "");
+    setWrong(false);
+    if (digits.length < 6) return;
+    const found = remote.knocks.find((k) => k.number.replace(/\D/g, "") === digits);
+    if (found) return void admit(found, true);
+    box.value = "";
+    setWrong(true);
+  };
+  return (
+    <Show when={remote.knocks.length}>
+      <div class="knock" role="dialog" aria-label="Link a device">
+        <div>{remote.knocks.length > 1 ? "Some devices want" : `${remote.knocks[0].name} wants`} to link to Tephra</div>
+        <input ref={box} class="digits" inputMode="numeric" autocomplete="off" maxLength={7} placeholder="000 000" aria-label="Six-digit number" onInput={(e) => take(e.currentTarget.value)} />
+        <Left until={Math.min(...remote.knocks.map((k) => k.until))} />
+        <small classList={{ minus: wrong() }}>{wrong() ? "That is not the number on the device." : "Type the number the device shows."}</small>
+        <div class="buttons"><Button onClick={() => { setWrong(false); [...remote.knocks].forEach((k) => admit(k, false)); }}>Don't link</Button></div>
+      </div>
+    </Show>
+  );
+}
 
 function Ask(p: { a: Approval }) {
   return (
@@ -70,12 +100,15 @@ export function App() {
   const approvals = () => state.approvals.filter((a) => a.threadId === state.active);
 
   onMount(() => {
-    connect();
-    const timer = setInterval(pollSpeed, 1000), fast = setInterval(pollReading, 200);
-    onCleanup(() => clearInterval(fast));
-    const follow = setInterval(followModel, 3000);
-    lookForUpdate();
-    const updates = setInterval(lookForUpdate, 6 * 3600_000);
+    // In a browser all of this comes from the window.
+    if (!WEB) {
+      connect();
+      openRemote();
+      const clocks = [setInterval(pollSpeed, 1000), setInterval(pollReading, 200), setInterval(followModel, 3000), setInterval(lookForUpdate, 6 * 3600_000)];
+      lookForUpdate();
+      const clicks = onNotificationClick((id) => state.sessions[id] && open(id));
+      onCleanup(() => { clocks.forEach(clearInterval); clicks.then((off) => off()); });
+    }
     // Follow new output only while the reader is at the bottom.
     const watch = new ResizeObserver(() => { if (pinned) scroller.scrollTo(0, scroller.scrollHeight); howFar(); });
     watch.observe(content);
@@ -89,24 +122,31 @@ export function App() {
     };
     addEventListener("keydown", keys);
     addEventListener("click", copyCode);
-    const clicks = onNotificationClick((id) => state.sessions[id] && open(id));
-    onCleanup(() => { clearInterval(timer); clearInterval(follow); clearInterval(updates); watch.disconnect(); removeEventListener("keydown", keys); removeEventListener("click", copyCode); clicks.then((off) => off()); });
+    onCleanup(() => { watch.disconnect(); removeEventListener("keydown", keys); removeEventListener("click", copyCode); });
   });
   createEffect(on(() => state.active, () => { pinned = true; lastTop = 0; setFar(false); setFinding(false); closeChanges(); }));
   createEffect(on(sentCount, () => { pinned = true; requestAnimationFrame(() => scroller.scrollTo(0, scroller.scrollHeight)); }, { defer: true }));
-  createEffect(() => { getCurrentWebview().setZoom(settings.zoom / 100).catch(() => {}); });
+  createEffect(() => {
+    if (WEB) document.documentElement.style.setProperty("zoom", `${settings.zoom / 100}`);
+    else getCurrentWebview().setZoom(settings.zoom / 100).catch(() => {});
+  });
+  // On a phone the list and the panels cover the chat, so choosing something uncovers it again.
+  createEffect(on(() => [state.active, state.fresh, panel()], () => setMenu(false), { defer: true }));
 
   return (
-    <div class="app" classList={{ split: !!panel() }} style={{ "--light": `${settings.brightness / 100}`, "--side": settings.sidebar ? `${settings.sidebar}px` : "initial", "--panel": settings.panel ? `${settings.panel}px` : "initial" }}>
+    <div class="app" classList={{ split: !!panel(), web: WEB, menu: menu() }} style={{ "--light": `${settings.brightness / 100}`, "--side": settings.sidebar ? `${settings.sidebar}px` : "initial", "--panel": settings.panel ? `${settings.panel}px` : "initial" }}>
       <TitleBar />
       <Sidebar />
+      <Show when={menu()}><div class="shade" onClick={() => setMenu(false)} /></Show>
       <Viewer />
+      <Knocks />
       <main classList={{ start: !state.active }}>
         <div class="scroll" ref={scroller} onScroll={scrolled}>
           <div class="content" ref={content}>
             <Show when={current()} fallback={
               <Start />
             }>
+              <Show when={before()}><Button class="earlier" onClick={() => rpc("earlier", [])}>Show earlier messages</Button></Show>
               <For each={turns()}>{(id, i) => <Turn id={id} last={i() === turns().length - 1} />}</For>
               <For each={approvals()}>{(a) => <Ask a={a} />}</For>
               <Show when={current()!.error}><div class="error">{current()!.error}</div></Show>

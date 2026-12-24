@@ -6,6 +6,10 @@ use tauri::{AppHandle, Manager};
 
 fn root(app: &AppHandle) -> Result<PathBuf, String> {
     let path = app.path();
+    // The tests keep theirs apart from the user's.
+    if app.config().identifier.ends_with(".test") {
+        return Ok(path.app_local_data_dir().map_err(|e| e.to_string())?.join("chats"));
+    }
     let base = path.document_dir().or_else(|_| path.app_local_data_dir()).map_err(|e| e.to_string())?;
     Ok(base.join("Tephra"))
 }

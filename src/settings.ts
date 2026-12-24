@@ -1,13 +1,14 @@
 // What the user has chosen in Settings, kept between launches.
 import { createStore, unwrap } from "solid-js/store";
+import { far, WEB } from "./bridge";
 
 export const VIEWS = [
-  { value: "folded", label: "Folded", hint: "One line for the work; one click opens all of it" },
-  { value: "messages", label: "Messages only", hint: "No activity at all" },
-  { value: "quiet", label: "Quiet", hint: "Edits only, grouped" },
-  { value: "compact", label: "Compact", hint: "Work and thoughts in closed rows, in order" },
-  { value: "detailed", label: "Detailed", hint: "Commands and edits open, the rest grouped" },
-  { value: "everything", label: "Everything", hint: "Every step on its own, all open" },
+  { value: "folded", label: "Folded", hint: "One line for the work; one click opens all of it." },
+  { value: "messages", label: "Messages only", hint: "No activity at all." },
+  { value: "quiet", label: "Quiet", hint: "Edits only, grouped." },
+  { value: "compact", label: "Compact", hint: "Work and thoughts in closed rows, in order." },
+  { value: "detailed", label: "Detailed", hint: "Commands and edits open, the rest grouped." },
+  { value: "everything", label: "Everything", hint: "Every step on its own, all open." },
 ];
 export const BAR = [
   { value: "speed", label: "Writing speed" }, { value: "cache", label: "Cache" }, { value: "context", label: "Context" },
@@ -20,7 +21,9 @@ const DEFAULTS = {
   compactBy: "" as "" | "percent" | "tokens",
   compactAt: 0,
   bar: { speed: true, cache: true, context: true, prefill: true, gpu: false },
-  checker: true,
+  checker: false,
+  /** Opens the session used last instead of the start screen. */
+  reopen: false,
   /** Lets the model see the screen and use the mouse and keyboard. */
   computer: false,
   brightness: 50,
@@ -29,15 +32,36 @@ const DEFAULTS = {
   sidebar: 0,
   panel: 0,
   address: "",
-  /** When the last folder was taken off the start screen. Only one used after that shows there. */
-  dismissed: 0,
+  /** Whether Tephra can also be used from a browser on this PC. */
+  remote: false,
+  /** Whether devices the user allows may use it too, over the home network. */
+  phone: false,
+  /** The devices let in, each by the hash of its key. */
+  devices: [] as { id: string; name: string; since: number }[],
+  /** Sessions kept at the top of the list, and those folded away at its end. */
+  pinned: [] as string[],
+  archived: [] as string[],
 };
 const saved = JSON.parse(localStorage.settings ?? "{}");
 export const [settings, put] = createStore({ ...DEFAULTS, ...saved, bar: { ...DEFAULTS.bar, ...saved.bar } });
 
-export const change: typeof put = ((...args: any[]) => {
+/** What each device keeps for itself, as it depends on its screen. */
+export const OWN = ["zoom", "brightness", "sidebar", "panel"] as const;
+/** What another device may not change. */
+const LOCKED = ["remote", "phone", "devices"];
+const keep = (...args: any[]) => {
   (put as any)(...args);
   localStorage.settings = JSON.stringify(unwrap(settings));
+};
+const changeFar = far("change", (...args: any[]) => {
+  const names = typeof args[0] === "string" ? [args[0]] : Object.keys(args[0] ?? {});
+  if (names.some((n) => !(n in DEFAULTS) || LOCKED.includes(n) || (OWN as readonly string[]).includes(n))) throw new Error("That is set on the PC.");
+  keep(...args);
+});
+export const change: typeof put = ((...args: any[]) => {
+  // It shows at once, and the window's word follows.
+  keep(...args);
+  if (WEB && !(OWN as readonly string[]).includes(args[0])) Promise.resolve(changeFar(...args) as unknown).catch((e) => console.warn(e));
 }) as any;
 
 /** Codex never waits past 90% of the context, and below this a session would do little but compact. */

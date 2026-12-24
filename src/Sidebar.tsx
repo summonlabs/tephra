@@ -1,4 +1,5 @@
-// The session list, grouped by folder, and the start screen with the folder used last.
+import { version } from "../package.json";
+// The session list, grouped by folder, and the start screen.
 import { Button } from "@opencode/ui/button";
 import { Icon } from "@opencode/ui/icon";
 import { IconButton } from "@opencode/ui/icon-button";
@@ -11,11 +12,12 @@ import { Edge, Tool } from "./parts";
 import { UpdateNotice } from "./UpdateNotice";
 import { short } from "./ContextPanel";
 import { toggle, toggleContext } from "./panel";
-import { change, settings } from "./settings";
-import { compactNow, exportSession, fork, isChat, keyOf, current, currentModel, newSession, open, remove, rename, state } from "./store";
+import { settings } from "./settings";
+import { archive, compactNow, exportSession, fork, isChat, keyOf, current, currentModel, newSession, open, pin, remove, rename, state } from "./store";
 
-const CHATS = "chats";
-const groupOf = (path: string) => (isChat(path) ? CHATS : keyOf(path));
+const CHATS = "chats", PINNED = "pinned", ARCHIVED = "archived";
+const groupOf = (s: { id: string; cwd: string }) =>
+  settings.archived.includes(s.id) ? ARCHIVED : settings.pinned.includes(s.id) ? PINNED : isChat(s.cwd) ? CHATS : keyOf(s.cwd);
 const recent = createMemo(() => Object.values(state.sessions).filter((s) => !s.hidden).sort((a, b) => b.updated - a.updated));
 
 function Row(p: { id: string }) {
@@ -48,11 +50,15 @@ function Row(p: { id: string }) {
           <Menu.Trigger as={IconButton} class="tools" size="small" variant="ghost-muted" icon={<Icon name="outline-dots" />} aria-label="Session menu" />
           <Menu.Portal>
             <Menu.Content>
+              <Menu.Item onSelect={() => pin(p.id, !settings.pinned.includes(p.id))}>{settings.pinned.includes(p.id) ? "Unpin" : "Pin"}</Menu.Item>
               <Menu.Item onSelect={() => setMode("rename")}>Rename</Menu.Item>
               <Menu.Item onSelect={() => fork(p.id)}>Fork</Menu.Item>
               <Menu.Item onSelect={() => exportSession(p.id)}>Export</Menu.Item>
               <Menu.Item onSelect={() => navigator.clipboard.writeText(p.id)}>Copy session ID</Menu.Item>
               <Show when={p.id === state.active && !s()?.turn}><Menu.Item onSelect={compactNow}>Compact now</Menu.Item></Show>
+              <Show when={settings.archived.includes(p.id)} fallback={<Show when={!s()?.turn}><Menu.Item onSelect={() => archive(p.id, true)}>Archive</Menu.Item></Show>}>
+                <Menu.Item onSelect={() => archive(p.id, false)}>Bring back</Menu.Item>
+              </Show>
               <Menu.Item onSelect={() => setMode("delete")}>Delete</Menu.Item>
             </Menu.Content>
           </Menu.Portal>
@@ -70,12 +76,14 @@ function Row(p: { id: string }) {
 
 export function Sidebar() {
   const [find, setFind] = createSignal("");
+  const [old, setOld] = createSignal(false);
   const shown = createMemo(() => {
     const words = find().toLowerCase().split(/\s+/).filter(Boolean);
     return recent().filter((s) => words.every((w) => `${s.title} ${s.cwd}`.toLowerCase().includes(w)));
   });
   // Plain strings, so rows keep their place (and an open rename box) while titles and times change.
-  const folders = createMemo(() => [...new Set(shown().map((s) => groupOf(s.cwd)))]);
+  const place = (key: string) => (key === PINNED ? 0 : key === ARCHIVED ? 2 : 1);
+  const folders = createMemo(() => [...new Set(shown().map(groupOf))].sort((a, b) => place(a) - place(b)));
   return (
     <aside>
       <Edge of="sidebar" />
@@ -83,14 +91,20 @@ export function Sidebar() {
       <TextInput class="find" type="search" leadingIcon={<Icon name="magnifying-glass" />} placeholder="Search sessions" aria-label="Search sessions" value={find()} onInput={(e) => setFind(e.currentTarget.value)} />
       <nav>
         <For each={folders()} fallback={<Show when={find()}><div class="dim none">No sessions match.</div></Show>}>{(key) => {
-          const mine = createMemo(() => shown().filter((s) => groupOf(s.cwd) === key));
+          const mine = createMemo(() => shown().filter((s) => groupOf(s) === key));
           return (
             <section>
-              <h2 title={key === CHATS ? state.chats : mine()[0]?.cwd}>
-                <span>{key === CHATS ? "Chats" : fileName(mine()[0]?.cwd ?? key)}</span>
-                <Tool icon="plus" label="New session here" onClick={() => newSession(key === CHATS ? "" : mine()[0].cwd)} />
-              </h2>
-              <For each={mine().map((s) => s.id)}>{(id) => <Row id={id} />}</For>
+              <Show when={place(key) === 1} fallback={
+                <h2><Show when={key === ARCHIVED} fallback={<span>Pinned</span>}>
+                  <button aria-expanded={old() || !!find()} onClick={() => setOld(!old())}>Archived ({mine().length})</button>
+                </Show></h2>
+              }>
+                <h2 title={key === CHATS ? state.chats : mine()[0]?.cwd}>
+                  <span>{key === CHATS ? "Chats" : fileName(mine()[0]?.cwd ?? key)}</span>
+                  <Tool icon="plus" label="New session here" onClick={() => newSession(key === CHATS ? "" : mine()[0].cwd)} />
+                </h2>
+              </Show>
+              <Show when={key !== ARCHIVED || old() || find()}><For each={mine().map((s) => s.id)}>{(id) => <Row id={id} />}</For></Show>
             </section>
           );
         }}</For>
@@ -108,6 +122,7 @@ export function Sidebar() {
             <Show when={settings.bar.gpu && state.basalt.gpu}><span><b>{(state.basalt.gpu.mem_used / 2 ** 30).toFixed(1)}</b> GB</span></Show>
           </Show>
         </button>
+        <span class="version">{version}</span>
         <Tool icon="window-analytics" label="All sessions" onClick={() => toggleContext(true)} />
         <Tool icon="settings-gear" label="Settings" title="Settings (Ctrl+,)" onClick={() => toggle("settings")} />
       </footer>
@@ -115,15 +130,9 @@ export function Sidebar() {
   );
 }
 
-const KEYS = [["Ctrl+D", "Dictate"], ["Ctrl+H", "Hands-free"], ["Ctrl+U", "Use this PC"], ["Ctrl+E", "File Explorer"], ["Ctrl+F", "Find"], ["Alt+↑ ↓", "Jump between messages"], ["Ctrl+N", "New session"], ["Ctrl+,", "Settings"], ["Esc", "Stop"]];
+const KEYS = [["Ctrl+D", "Dictate"], ["Ctrl+H", "Hands-free"], ["Ctrl+U", "Use this PC"]];
 
 export function Start() {
-  // Only the folder used last, so that nothing piles up here.
-  const last = () => state.folder || recent().find((s) => !isChat(s.cwd) && s.updated > settings.dismissed)?.cwd;
-  const dismiss = () => {
-    change("dismissed", Date.now() / 1000);
-    if (state.folder) newSession();
-  };
   return (
     <div class="empty">
       <h1 aria-label="Tephra">
@@ -133,14 +142,6 @@ export function Start() {
       </h1>
       <p class="made">The coding harness for <b>Basalt</b></p>
       <Show when={state.phase !== "ready"}><p>{state.message || "Connecting to Basalt…"}</p></Show>
-      <Show when={last()}>{(path) => (
-        <div class="recent">
-          <button class="pick-folder" classList={{ on: !!state.folder }} aria-pressed={!!state.folder} onClick={() => newSession(state.folder ? "" : path())}>
-            <span>{fileName(path())}</span><small>{path()}</small>
-          </button>
-          <Tool icon="close" class="dismiss" label={`Remove ${fileName(path())} from here`} title="Remove from here. Its sessions stay" onClick={dismiss} />
-        </div>
-      )}</Show>
       <ul class="keys" aria-label="Shortcuts">
         <For each={KEYS}>{([key, what]) => <li><kbd>{key}</kbd> {what}</li>}</For>
       </ul>

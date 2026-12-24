@@ -2,7 +2,7 @@
 
 **The coding harness for [Basalt](https://github.com/jesdga95/basalt).** Bare bones, plus the parts Basalt users actually need.
 
-Code with a model on your own GPU, talk to it, and let it use your PC. Tephra is a small, fast window for 64-bit Windows 10 and 11.
+Code with a model on your own GPU, talk to it, let it use your PC, and run all of it from your phone. Tephra is a small, fast window for 64-bit Windows 10 and 11.
 
 ![The start screen](docs/start.png)
 
@@ -14,7 +14,10 @@ read everything after that again, and a long session can take minutes. Tephra is
 - **It keeps Basalt's cache.** Compaction starts exactly like the session did, so Basalt reuses what it has already read.
 - **It shows what is happening.** Writing speed, cache, context and prefill are always at the bottom left, and prefill
   counts up while a prompt is read.
-- **It checks its own work.** A second session looks over finished work and sends it back if something is missing.
+- **It runs on your phone too.** The same Tephra, in your phone's browser, over your home Wi-Fi. Nothing to install.
+- **It leaves the model alone.** Tephra tells it what it cannot know, about a hundred words, and not how to work.
+- **It can check its own work.** Turn on Checker in Settings, and a second session looks over finished work and sends it
+  back if something is missing.
 - **It updates with care.** A new Codex is tried on your own model first. Tephra switches only if it passes.
 - **It listens.** Press Ctrl+M or Ctrl+D and talk. Speech becomes text on your PC, on the processor, so the GPU stays with Basalt.
 - **It works hands-free.** Press Ctrl+H and just talk: each message is sent when you pause.
@@ -31,6 +34,26 @@ Windows names an unknown publisher.
 3. Pick a folder, or none, and say what you want.
 
 There is no model picker. Tephra uses whatever Basalt has loaded.
+
+## Use it from your phone
+
+<img src="docs/phone.png" width="560" alt="Linking a phone with a six-digit number, and Tephra's start page on it">
+
+1. In Settings, turn on **Local address**, then **Phone too**. Tephra lets phones through Windows Firewall itself; Windows may
+   ask you once.
+2. Open the address it shows on your phone, on the same Wi-Fi.
+3. Type the six digits from the phone into Tephra on the PC. They are random, work once and last two minutes.
+
+It is the same interface as on the PC and stays in step with it: chats, live answers, Stop, permissions, Use this PC, settings.
+Only devices you have linked get in, and you can remove one at any time. Both switches are off until you turn them on. The
+connection is plain http, meant for your own Wi-Fi at home. Phones give their microphone only to https pages, so on the phone
+use the mic of its keyboard.
+
+With Local address on, Tephra also opens in a browser on the PC, at `http://127.0.0.1:7777`. A script can send it a message there:
+
+```powershell
+Invoke-RestMethod http://127.0.0.1:7777/do -Method Post -Headers @{ 'X-Tephra' = '1' } -Body '{"do":"send","text":"Run the tests"}'
+```
 
 ## See where the context goes
 
@@ -51,6 +74,8 @@ Every message, answer and command output has a copy button. Edit an earlier mess
 stay as they are. Fork any answer into a session of its own. Ctrl+F finds text in the session, and Up in an empty message box
 brings back what you asked before.
 
+Pin the chats you come back to, and archive the ones you are done with. They fold away at the end of the list.
+
 ## Talk instead of typing
 
 Press Ctrl+M or Ctrl+D, or the mic, to start, and again to stop. The words appear as you speak, and nothing is sent until you send
@@ -65,7 +90,7 @@ Press Ctrl+H, or the button beside the mic, to talk hands-free: the mic stays on
 Press Ctrl+U, or **Use this PC** under the message box, and the model can see your screen, click, drag, scroll and type. It
 works through the Windows controller of [NVIDIA NOCA](https://github.com/NVIDIA/NOCA), which Tephra downloads once (79 MB),
 and needs a model that can see images. It can do several actions in one go, stops to look when something gets in the way, and
-knows a remembered button again when the window has another size.
+knows a remembered button again when the window has another size. It brings the window it means to the front by itself.
 
 It is off until you turn it on. In Ask first, Tephra asks before each click and key press; in Auto and Full it does not, and
 the model can then use any app. For apps that run as administrator, turn on Run as administrator in Settings; the commands
@@ -83,6 +108,7 @@ on an RTX 5090.
 | Permissions | Ask first, Auto (works in the folder without asking) or Full |
 | While it works | Enter steers it, Tab queues a message for after, Esc stops it |
 | Chat view | From answers only to every step, in Settings |
+| At launch | The start page, or the last chat, in Settings |
 | Compaction | Set it by percentage or by tokens |
 | Context length | Set it in Settings; Basalt uses it from its next start |
 | Export | Saves a session as readable text or as Codex's full log |
@@ -103,7 +129,7 @@ npm install
 The installer ends up in `src-tauri/target/release/bundle/nsis`. `npm run tauri dev` starts a copy that changes as you edit.
 
 `npm test` drives the window off the screen, with its own data, against a stand-in for Basalt. It needs no model and takes
-about three minutes. `node tests/run.mjs chat settings` runs only the parts named.
+about four minutes. `node tests/run.mjs chat settings` runs only the parts named.
 
 ## Built on
 

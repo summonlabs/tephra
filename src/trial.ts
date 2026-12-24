@@ -1,5 +1,5 @@
 // The test every new Codex must pass before Tephra uses it: one small real task, touching each message Tephra relies on.
-import { invoke } from "@tauri-apps/api/core";
+import { invoke } from "./bridge";
 import { Engine } from "./engine";
 
 const LIMIT = 240_000;

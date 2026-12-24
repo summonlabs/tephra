@@ -41,9 +41,14 @@ const LANGUAGES: [&str; 14] = ["en", "fr", "de", "it", "es", "pt", "el", "nl", "
 #[tauri::command(async)]
 pub fn voice_text(app: AppHandle, request: Request<'_>) -> Result<String, String> {
     let InvokeBody::Raw(bytes) = request.body() else { return Err("the recording did not arrive".into()) };
+    write_down(&app, bytes, request.headers().get("language").and_then(|v| v.to_str().ok()).map(String::from))
+}
+
+/// The same for sound that came from a phone.
+pub fn write_down(app: &AppHandle, bytes: &[u8], language: Option<String>) -> Result<String, String> {
     let sound: Vec<f32> = bytes.chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect();
-    let language = request.headers().get("language").and_then(|v| v.to_str().ok()).filter(|l| LANGUAGES.contains(l)).map(String::from);
+    let language = language.filter(|l| LANGUAGES.contains(&l.as_str()));
     let options = RunOptions { language, transcript_style: TranscriptStyle::Clean, ..Default::default() };
-    let said = Model::load(file(&app)?).and_then(|m| m.session()?.run(&sound, &options)).map_err(|e| e.to_string())?;
+    let said = Model::load(file(app)?).and_then(|m| m.session()?.run(&sound, &options)).map_err(|e| e.to_string())?;
     Ok(said.text.trim().to_string())
 }

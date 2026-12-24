@@ -7,7 +7,7 @@ use windows_sys::Win32::{
     Foundation::{CloseHandle, HANDLE},
     Security::{GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY},
     System::Threading::{OpenProcess, OpenProcessToken, WaitForSingleObject, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE},
-    UI::{Shell::{IsUserAnAdmin, ShellExecuteW}, WindowsAndMessaging::SW_SHOWNORMAL},
+    UI::{Shell::{IsUserAnAdmin, ShellExecuteW}, WindowsAndMessaging::{SW_HIDE, SW_SHOWNORMAL}},
 };
 
 /// Holds files that must be read before there is a window: whether to run as administrator, and which copy to wait for.
@@ -49,6 +49,14 @@ fn start(admin: bool) -> bool {
     };
     let verb = wide(verb.as_ref());
     let done = unsafe { ShellExecuteW(std::ptr::null_mut(), verb.as_ptr(), what.as_ptr(), with.as_ref().map_or(std::ptr::null(), |w| w.as_ptr()), std::ptr::null(), SW_SHOWNORMAL) };
+    done as isize > 32
+}
+
+/// Runs one hidden command as administrator, after Windows has asked the user. False if they say no.
+pub fn run_as_admin(program: &str, with: &str) -> bool {
+    let wide = |s: &str| s.encode_utf16().chain([0]).collect::<Vec<u16>>();
+    let (verb, what, with) = (wide("runas"), wide(program), wide(with));
+    let done = unsafe { ShellExecuteW(std::ptr::null_mut(), verb.as_ptr(), what.as_ptr(), with.as_ptr(), std::ptr::null(), SW_HIDE) };
     done as isize > 32
 }
 

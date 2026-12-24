@@ -233,6 +233,14 @@ pub fn session_export(app: AppHandle, id: String, title: String, path: PathBuf) 
     if path.extension().is_some_and(|x| x.eq_ignore_ascii_case("jsonl")) {
         return fs::copy(log, path).map(drop).map_err(failed);
     }
+    fs::write(path, session_text(app, id, title)?).map_err(failed)
+}
+
+/// The conversation as readable text.
+#[tauri::command(async)]
+pub fn session_text(app: AppHandle, id: String, title: String) -> Result<String, String> {
+    let log = log_of(&app, &id)?;
+    let failed = |e: std::io::Error| format!("The session could not be read: {e}");
     let mut out = format!("# {title}\n");
     for text in BufReader::new(fs::File::open(log).map_err(failed)?).lines().map_while(Result::ok) {
         let Ok(v) = serde_json::from_str::<Value>(&text) else { continue };
@@ -263,7 +271,7 @@ pub fn session_export(app: AppHandle, id: String, title: String, path: PathBuf) 
             out += &format!("{}\n", body.trim());
         }
     }
-    fs::write(path, out).map_err(failed)
+    Ok(out)
 }
 
 /// Tokens and requests per day, over every session.

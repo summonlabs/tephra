@@ -15,7 +15,7 @@ export const MARKDOWN = "# Title\n\nSome **bold** text and `code`.\n\n- one\n- t
 
 function script(q) {
   const all = JSON.stringify(q.input);
-  if (!q.tools?.length || all.includes("CONTEXT CHECKPOINT")) return { text: "SUMMARY: the work so far.", tokens: 900 };
+  if (!q.tools?.length || all.includes("CONTEXT CHECKPOINT")) return { text: "SUMMARY: the work so far.", tokens: 900, pace: 120 };
   const last = q.input.findLastIndex(said), words = last < 0 ? "" : texts(q.input[last]);
   const steps = q.input.slice(last + 1).filter((i) => i.type.endsWith("_call_output")).length;
   if (all.includes("You are checking another agent's")) {
@@ -25,6 +25,7 @@ function script(q) {
   }
   const m = words.match(/^(\w+): ?([\s\S]*)/), [, kind, rest] = m ?? [];
   if (words.startsWith("Tephra's checker found")) return steps ? { text: "Fixed the second half." } : { tool: patch("second.txt", "two") };
+  if (kind === "play") return steps ? { text: /ask/.test(rest) ? "Which slot may I use?" : "End of July." } : { tool: run("Write-Output played") };
   if (kind === "run") return steps ? { text: "Ran it." } : { think: "I should run this.", text: "Running it now.", tool: run(rest) };
   if (kind === "ask") return steps ? { text: "Done asking." } : { tool: run(rest, `, sandbox_permissions: "require_escalated", justification: "May I run this?"`) };
   if (kind === "write") return steps ? { text: `Wrote ${rest}.` } : { think: "A file is needed.\nIt holds two lines.\nThen I am done.", tool: patch(rest.split(" ")[0], "const one = 1;\nconst two = 2;") };

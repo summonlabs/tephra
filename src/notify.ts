@@ -1,5 +1,5 @@
 // Windows notifications, only while Tephra is not the window in front.
-import { invoke } from "@tauri-apps/api/core";
+import { invoke } from "./bridge";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 

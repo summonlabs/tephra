@@ -1,5 +1,5 @@
 // JSON-RPC over the Codex app-server. Nothing outside this file and store.ts knows the protocol.
-import { Channel, invoke } from "@tauri-apps/api/core";
+import { Channel, invoke } from "./bridge";
 
 type Handler = (method: string, params: any, id?: number | string) => void;
 
@@ -54,7 +54,7 @@ export class Engine {
     };
     await invoke("engine_start", { name: this.name, version, models, model, compact, computer, events });
     await this.request("initialize", {
-      clientInfo: { name: "tephra", title: "Tephra", version: "1.2.2" },
+      clientInfo: { name: "tephra", title: "Tephra", version: "1.3.0" },
       capabilities: { experimentalApi: true, requestAttestation: false },
     });
     await this.send({ method: "initialized" });

@@ -29,35 +29,15 @@ impl Engine {
     }
 }
 
-const INSTRUCTIONS: &str = "You are the engineer inside Tephra, a coding harness for Basalt, sharing one local workspace with the user. \
-Work until the request is fully handled. Read the relevant code before changing it, keep changes to what was \
-asked, and follow the style already there. \
-Every round trip costs time: decide everything you need to look at next, then read and search all of it in one step, \
-and combine commands that do not depend on each other. \
-Never edit a file you have not read in this session. If a file may have changed since you read it, because a command, \
-a formatter or the user touched it, read it again first. \
-Before you finish, run the project's own tests or build when it has them, and fix what your change broke. \
-If something could not be checked, say so. Finish with a short plain summary of what changed.";
-
-/// Mistakes that cost local models a round trip in real runs.
-const TOOL_NOTES: &str = " In exec scripts only what you pass to text(...) comes back to you, so end every script with \
-text(...) on each result. If a script returns nothing, you left that out; the command itself did not come back empty.";
-const WINDOWS_NOTES: &str = " Commands run in Windows PowerShell 5.1. Join commands with ; because && and || are errors there, \
-and use PowerShell's own commands and options, such as Get-ChildItem -Force instead of ls -la. \
-When you start a server or another program that runs in the background, keep its window hidden: Start-Process -WindowStyle Hidden, or windowsHide: true in Node. \
-An app the user is meant to see, such as Paint or Notepad, opens normally. \
-Never add 2>$null or 2>&1 to a program such as node, npm, git or python: PowerShell 5.1 then reports exit code 1 for any \
-warning, even when the program succeeded. Its errors are captured for you without that.";
-
-/// Without this a model that is asked to click something writes its own program for it.
-const NO_SCREEN: &str = " You cannot see or use the user's screen now, because Use this PC is switched off in Tephra. If a request \
-needs it, do not write scripts that click or take pictures of the screen: ask the user to press Ctrl+U, and stop there.";
-
+// Only what a model cannot know by itself. How to work is left to the model.
+const INSTRUCTIONS: &str = "You are a coding agent in Tephra, working with the user on their PC.";
+const TOOL_NOTES: &str = " In exec scripts only what is passed to text(...) comes back.";
+const WINDOWS_NOTES: &str = " Commands run in Windows PowerShell 5.1, where && and || are errors, and where 2>&1 or 2>$null on a \
+program such as git or npm gives exit code 1 for any warning.";
+const NO_SCREEN: &str = " Use this PC is off, so you cannot see or use the user's screen. The user turns it on with Ctrl+U.";
 /// Older notes in a session may say that the tools are gone, and every summary carries that on.
-const SCREEN: &str = " Use this PC is switched on: the mcp__computer tools see and use the user's screen. They work now, whatever earlier \
-messages or summaries in this session say. Use them for everything on the screen and never your own scripts for clicks, keys or pictures. \
-When you know the next two or more actions, do them in one call of steps instead of one at a time. \
-You run inside the window titled Tephra. Its square Stop button ends your own work, so never press it; End only turns the microphone off.";
+const SCREEN: &str = " Use this PC is on: the mcp__computer tools see and use the user's screen now, whatever earlier messages say. \
+You run in the window titled Tephra, and its Stop button ends your work.";
 
 fn instructions(screen: bool) -> String {
     [INSTRUCTIONS, TOOL_NOTES, if cfg!(windows) { WINDOWS_NOTES } else { "" }, if screen { SCREEN } else { NO_SCREEN }].concat()

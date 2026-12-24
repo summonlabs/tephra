@@ -1,5 +1,5 @@
 // A page served from this PC, shown beside the chat. Other links open in the browser.
-import { invoke } from "@tauri-apps/api/core";
+import { invoke } from "./bridge";
 import { createSignal, Show } from "solid-js";
 import { TextInput } from "@opencode/ui/text-input";
 import { SidePanel, Tool } from "./parts";
