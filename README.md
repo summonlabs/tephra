@@ -37,13 +37,19 @@ There is no model picker. Tephra uses whatever Basalt has loaded.
 Click the numbers at the bottom left. The panel shows what fills the session, what each request cost, how much was
 reused, and totals over all sessions.
 
-![The Context panel beside a finished request](docs/context.png)
+<img src="docs/context.png" width="510" alt="The Context panel">
 
 ## See every change
 
 Each request lists the files it changed. Pages that you are building open in a preview beside the chat.
 
-![A new file in the Changes panel](docs/changes.png)
+<img src="docs/changes.png" width="510" alt="A new file in the Changes panel">
+
+## Go back, copy, fork
+
+Every message, answer and command output has a copy button. Edit an earlier message to go on from there; the files on disk
+stay as they are. Fork any answer into a session of its own. Ctrl+F finds text in the session, and Up in an empty message box
+brings back what you asked before.
 
 ## Talk instead of typing
 
@@ -53,8 +59,6 @@ it. Esc throws them away.
 Press Ctrl+H, or the button beside the mic, to talk hands-free: the mic stays on and each message is sent when you pause, a little later if you stop in the middle of a sentence. Press Ctrl+H again, or End, to stop. The voice model is
 [Cohere Transcribe 2 Nano](https://huggingface.co/CohereLabs/cohere-transcribe-2.0-nano), which Tephra downloads once
 (528 MB). It writes 14 languages and uses the one Windows is set to.
-
-![Words appearing in the message box while listening](docs/voice.png)
 
 ## Full computer use
 
