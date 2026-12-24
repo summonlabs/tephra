@@ -150,7 +150,7 @@ main { position: relative; } .find-bar { position: absolute; top: 8px; right: 20
 /* In a browser, and on a phone, where the list and the panels lie over the chat. */
 .web .edge, .web [data-component="resize-handle"] { touch-action: none; }
 .titlebar .list, .shade { display: none; } .web .titlebar { user-select: auto; }
-.attach { display: grid; place-items: center; width: 32px; height: 32px; border-radius: 6px; color: var(--dim); cursor: pointer; } .attach:hover { background: var(--hover); color: var(--text); }
+.attach { display: grid; place-items: center; width: 32px; height: 32px; border-radius: 6px; color: var(--dim); cursor: pointer; } @media (hover: hover) { .attach:hover { background: var(--hover); color: var(--text); } }
 .attach input { position: absolute; width: 1px; height: 1px; opacity: 0; } .attach:focus-within { outline: 2px solid var(--hot); }
 .earlier { align-self: center; } .web * { scrollbar-color: var(--dim) transparent; }
 .linking { display: grid; place-content: center; gap: 8px; height: 100dvh; padding: 24px; text-align: center; color: var(--dim); background: #000; } .linking strong { color: var(--text); font-size: 44px; font-weight: 600; letter-spacing: 4px; font-variant-numeric: tabular-nums; }
@@ -165,7 +165,7 @@ main { position: relative; } .find-bar { position: absolute; top: 8px; right: 20
   .web main { border: 0; border-top: 1px solid var(--line); border-radius: 0; } .web .content { padding: 16px 12px; gap: 24px; } .web .empty { padding-top: 14vh; }
   .web .side-panel { position: fixed; z-index: 20; inset: 0; width: 100%; padding: env(safe-area-inset-top) 0 env(safe-area-inset-bottom); border: 0; } .web [data-component="resize-handle"] { display: none; }
   .web .composer { padding-bottom: calc(8px + env(safe-area-inset-bottom)); } .web .composer textarea { font-size: 16px; } .web .side-panel input { font-size: 16px; }
-  .web .keys { display: none; } .web .attach { width: 40px; height: 40px; }
+  .web .keys { display: none; } .web .go { gap: 10px; } .web .go .attach, .web .go .send, .web .go .stop { width: 44px; height: 44px; border-radius: 10px; } .web .go .send svg, .web .go .stop svg, .web .go .attach svg { width: 22px; height: 22px; } .web .go > [data-component^="button"] { height: 44px; padding: 0 14px; border-radius: 10px; }
 }
 .left { display: grid; justify-items: center; gap: 6px; margin: 4px auto; width: min(260px, 100%); color: var(--dim); font-size: 14px; font-variant-numeric: tabular-nums; } .left .track { width: 100%; } .left .track div { transition: width .25s linear; background: var(--text); } .left.soon { color: var(--hot); } .left.soon .track div { background: var(--hot); }
 input[type="range"]::-moz-range-track { height: 4px; background: var(--line); border-radius: 4px; } input[type="range"]::-moz-range-progress { height: 4px; background: var(--hot); border-radius: 4px; } input[type="range"]::-moz-range-thumb { width: 14px; height: 14px; background: var(--text); border: 0; border-radius: 50%; }
