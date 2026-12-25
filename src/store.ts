@@ -694,6 +694,7 @@ async function send(id: string, text: string, images: string[] = [], shown = fal
       set("sessions", id, "items", (i) => !!i.local, "steers", true);
       try {
         await engine.request("turn/steer", { threadId: id, expectedTurnId: s.turn, input });
+        if (tools) invoke("computer_spoke").catch(() => {});
       } catch {
         // The work ended, or cannot be steered, at that moment: send it next instead of losing it.
         unshow(id);

@@ -4,7 +4,7 @@
 use base64::{prelude::BASE64_STANDARD, Engine};
 use image::codecs::jpeg::JpegEncoder;
 use serde_json::{json, Value};
-use std::{collections::HashSet, fs, hash::{DefaultHasher, Hash, Hasher}, io::{BufRead, Write}, net::TcpListener, path::{Path, PathBuf}, process::{Child, Command, Stdio}, sync::{atomic::{AtomicBool, Ordering}, mpsc, Arc, Mutex}, thread::{sleep, JoinHandle}, time::{Duration, Instant}};
+use std::{collections::HashSet, fs, hash::{DefaultHasher, Hash, Hasher}, io::{BufRead, Write}, net::TcpListener, path::{Path, PathBuf}, process::{Child, Command, Stdio}, sync::{atomic::{AtomicBool, Ordering}, mpsc, Arc, Mutex}, thread::{sleep, JoinHandle}, time::{Duration, Instant, SystemTime}};
 use crate::patch::{change, shrink, Patch};
 use tauri::{ipc::Channel, AppHandle, Manager};
 use ureq::tls::{Certificate, RootCerts, TlsConfig, TlsProvider};
@@ -37,6 +37,16 @@ pub fn computer_ready(app: AppHandle) -> Result<bool, String> {
 /// The switch is a file, which the tools look for before every action. It lies beside the controller's folder, as a new
 /// version replaces that one.
 fn switch(folder: &Path) -> PathBuf { folder.with_file_name("on") }
+
+/// When the user last wrote to a model at work. That ends a wait, so that the message is read at once.
+fn spoke(folder: &Path) -> Option<SystemTime> { fs::metadata(folder.with_file_name("spoke")).and_then(|m| m.modified()).ok() }
+
+#[tauri::command(async)]
+pub fn computer_spoke(app: AppHandle) -> Result<(), String> {
+    let file = folder(&app)?.with_file_name("spoke");
+    if file.parent().is_some_and(Path::is_dir) { fs::write(file, "").map_err(text)?; }
+    Ok(())
+}
 
 /// Turns the tools on or off, at once and for every session.
 #[tauri::command(async)]
@@ -107,6 +117,8 @@ const FRESH: Duration = Duration::from_secs(20);
 /// How long a click or a key is held, in milliseconds. A game looks at the mouse once per frame and misses a shorter one.
 const STEPS: usize = 10;
 const PAUSED: Duration = Duration::from_secs(8);
+/// The same for a wait that presses nothing. A model once spent minutes in front of a clock that stood still.
+const DEAD: Duration = Duration::from_secs(3);
 /// What the controller needs between two actions of one request.
 const GAP: Duration = Duration::from_millis(60);
 const HOLD: u64 = 80;
@@ -677,6 +689,7 @@ impl Computer {
         self.wake()?;
         let limit = Duration::from_secs_f64(seconds.clamp(1.0, 120.0));
         let began = Instant::now();
+        let asked = SystemTime::now();
         let first = front();
         let mut seen: Vec<(Instant, Vec<u8>)> = vec![];
         let (mut stirred, mut still): (Option<Instant>, Instant) = (None, Instant::now());
@@ -693,6 +706,8 @@ impl Computer {
             let mut sum = DefaultHasher::new();
             now.hash(&mut sum);
             if shown.insert(sum.finish()) { fresh = Instant::now(); }
+            if spoke(&self.folder).is_some_and(|at| at > asked) { break "the user wrote to you"; }
+            if names.is_empty() && fresh.elapsed() >= DEAD { break "nothing new had shown for 3 seconds. The app stands still"; }
             if !names.is_empty() && fresh.elapsed() >= PAUSED { break "nothing new had shown for 8 seconds. The app is probably paused or waits for you, so do not just wait again"; }
             // One that is still moving is pressed only once it has come to rest.
             let found = if names.is_empty() { None } else { self.look_for(window, names) };
@@ -897,7 +912,7 @@ fn tools() -> Value {
     json!([
         tool("see", "Looks at the user's real screen.", json!({ "screen": { "type": "integer", "description": "1 is the main screen. Left out: the one you looked at last." } }), &[]),
         tool("click", "Clicks a point on the user's real screen.", json!({ "what": { "type": "string", "description": "What is at that point, in a few words. The user is asked with it" }, "x": x, "y": y, "button": { "type": "string", "enum": ["left", "right", "middle"] }, "count": { "type": "integer", "description": "2 for a double click" }, "hold": { "type": "integer", "description": "Milliseconds to keep the button down, up to 10000, for buttons that count on while they are held" }, "remember": { "type": "string", "description": "A name for this button, such as OK, if it will come back. wait_and_press then presses it by itself" } }), &["what", "x", "y"]),
-        tool("wait", &format!("Waits until something visibly changes in the window in front, such as a message that opens, or until the time is up. {LONG}"), json!({ "seconds": seconds }), &["seconds"]),
+        tool("wait", &format!("Waits until something visibly changes in the window in front, such as a message that opens. Ends after 3 seconds in which nothing moves. {LONG}"), json!({ "seconds": seconds }), &["seconds"]),
         tool("wait_and_press", &format!("Like wait, but presses remembered buttons by itself whenever they show up, and goes on waiting. A button is remembered by clicking it once with remember. {LONG}"), json!({ "seconds": seconds, "buttons": { "type": "array", "items": { "type": "string" }, "description": "Names given with remember" } }), &["seconds", "buttons"]),
         tool("steps", &format!("Does up to {STEPS} actions one after another and shows the screen once, at the end. Faster than one at a time. Every point is one in your last picture. It stops by itself and tells you where if something is not as you saw it. {LONG}"), json!({ "steps": { "type": "array", "minItems": 1, "maxItems": STEPS, "items": { "type": "object", "required": ["do"], "additionalProperties": false, "properties": {
             "do": { "type": "string", "enum": ["click", "type", "press", "scroll", "drag", "move"] }, "what": { "type": "string", "description": "For click: what is at that point, in a few words" }, "x": x, "y": y, "to_x": x, "to_y": y,

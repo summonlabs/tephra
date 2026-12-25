@@ -1,4 +1,3 @@
-import { version } from "../package.json";
 // The session list, grouped by folder, and the start screen.
 import { Button } from "@opencode/ui/button";
 import { Icon } from "@opencode/ui/icon";
@@ -122,7 +121,6 @@ export function Sidebar() {
             <Show when={settings.bar.gpu && state.basalt.gpu}><span><b>{(state.basalt.gpu.mem_used / 2 ** 30).toFixed(1)}</b> GB</span></Show>
           </Show>
         </button>
-        <span class="version">{version}</span>
         <Tool icon="window-analytics" label="All sessions" onClick={() => toggleContext(true)} />
         <Tool icon="settings-gear" label="Settings" title="Settings (Ctrl+,)" onClick={() => toggle("settings")} />
       </footer>

@@ -1,3 +1,4 @@
+import { version } from "../package.json";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { createSignal, onCleanup, onMount, Show } from "solid-js";
 import logo from "../src-tauri/icons/tephra.svg";
@@ -15,7 +16,7 @@ export const TitleBar = () => (WEB ? (
   <header class="titlebar">
     <button class="list" onClick={() => setMenu(!menu())} aria-label="Chats" aria-expanded={menu()}><svg viewBox="0 0 16 16" width="18" height="18" aria-hidden="true"><path d="M2 4h12M2 8h12M2 12h12" stroke="currentColor" stroke-linecap="round" /></svg></button>
     <img src={logo} alt="" />
-    <span class="name">{current()?.title ?? "Tephra"}</span>
+    <span class="name">{current() ? `${version} · ${current()!.title}` : `Tephra ${version}`}</span>
     <Show when={current()}><button class="export" onClick={() => exportSession(current()!.id)} title="Save this session as readable text" aria-label="Export session"><Icon name="arrow-down-to-line" /><span>Export session</span></button></Show>
     <button class="list" onClick={() => newSession()} aria-label="New session"><Icon name="new-session" /></button>
   </header>
@@ -33,7 +34,7 @@ function Own() {
   return (
     <header class="titlebar" data-tauri-drag-region>
       <img src={logo} alt="" data-tauri-drag-region />
-      <span class="name" data-tauri-drag-region>{current() ? `${NAME} · ${current()!.title}` : NAME}</span>
+      <span class="name" data-tauri-drag-region>{current() ? `${NAME} ${version} · ${current()!.title}` : `${NAME} ${version}`}</span>
       <Show when={current()}><button class="export" onClick={() => exportSession(current()!.id)} title="Save this session as readable text or as the full log"><Icon name="arrow-down-to-line" />Export session</button></Show>
       <button onClick={() => win.minimize()} aria-label="Minimize"><Caption d="M1.5 6.5h9" /></button>
       <button onClick={() => win.toggleMaximize()} aria-label={max() ? "Restore" : "Maximize"}><Caption d={max() ? "M1.5 4.5h6v6h-6zM4.5 4.5v-3h6v6h-3" : "M1.5 1.5h9v9h-9z"} /></button>

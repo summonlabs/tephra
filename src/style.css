@@ -36,8 +36,7 @@ nav h2 button[aria-expanded]::after { content: "▸"; margin-left: 6px; font-siz
 .session input { flex: 1; min-width: 0; padding: 4px 8px; background: none; } .pick { flex: 1; padding: 6px 8px; text-align: left; }
 .session .tools { opacity: 0; } .session:hover .tools, .session:focus-within .tools, .tools[data-expanded] { opacity: 1; }
 .sure { display: flex; gap: 4px; } .none { padding: 8px; } .wait { color: var(--hot); margin-right: 6px; } .working { display: inline-block; width: 14px; height: 14px; margin-right: 6px; vertical-align: -2px; }
-footer { display: flex; flex-wrap: wrap; align-items: center; padding: 8px; }
-.version { margin-right: auto; padding-left: 8px; color: var(--dim); font-size: 12px; }
+footer { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; padding: 8px; }
 .stats { flex: 1 0 100%; display: grid; grid-template-columns: auto auto; justify-content: space-between; gap: 0 10px; padding: 4px 8px; border-radius: 6px; text-align: left; white-space: nowrap; color: var(--dim); font-size: 12px; font-variant-numeric: tabular-nums; }
 .stats:hover { background: var(--card); } .stats .right { grid-column: 2; } .stats b { color: var(--text); font-weight: 600; }
 
@@ -173,4 +172,4 @@ input[type="range"]::-moz-range-track { height: 4px; background: var(--line); bo
 /* The moving line about the work ends in dots where there is no room, and its time stays in one piece. */
 .what[data-component="text-shimmer"] { max-width: 100%; } .what [data-slot="text-shimmer-char"] { min-width: 0; max-width: 100%; grid-template-columns: minmax(0, 1fr); } .what [data-slot="text-shimmer-char-base"], .what [data-slot="text-shimmer-char-shimmer"] { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 .status .what + .dim, .status .what ~ .dim { flex: none; white-space: nowrap; }
-@media (max-width: 760px) { .web footer > :not(.stats, .version), .web .side-panel > header > :last-child { display: grid; place-items: center; width: 44px; height: 44px; } .web footer > :not(.stats, .version) svg { width: 24px; height: 24px; } .web .side-panel > header > :last-child svg { width: 20px; height: 20px; } .web footer { padding-bottom: 4px; } .web .side-panel > header { align-items: center; padding: 4px 6px 4px 12px; } .web .side-panel > header > :first-child { flex: 1 1 0; min-width: 0; height: auto; align-self: center; } .web .side-panel > header > :last-child { flex: none; translate: 0 -4px; } }
+@media (max-width: 760px) { .web footer > :not(.stats), .web .side-panel > header > :last-child { display: grid; place-items: center; width: 44px; height: 44px; } .web footer > :not(.stats) svg { width: 24px; height: 24px; } .web .side-panel > header > :last-child svg { width: 20px; height: 20px; } .web footer { padding-bottom: 4px; } .web .side-panel > header { align-items: center; padding: 4px 6px 4px 12px; } .web .side-panel > header > :first-child { flex: 1 1 0; min-width: 0; height: auto; align-self: center; } .web .side-panel > header > :last-child { flex: none; translate: 0 -4px; } }
