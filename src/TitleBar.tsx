@@ -11,6 +11,9 @@ const NAME = import.meta.env.DEV ? "Tephra Development" : "Tephra";
 // Windows draws its own caption buttons this way; the kit has no icons for them.
 const Caption = (p: { d: string }) => <svg viewBox="0 0 12 12" width="12" height="12" aria-hidden="true"><path d={p.d} fill="none" stroke="currentColor" /></svg>;
 
+// The name of the browser's tab.
+if (WEB) document.title = `Tephra ${version}`;
+
 /** A browser has a window of its own; what it lacks on a phone is the way to the list of chats. */
 export const TitleBar = () => (WEB ? (
   <header class="titlebar">
@@ -34,7 +37,7 @@ function Own() {
   return (
     <header class="titlebar" data-tauri-drag-region>
       <img src={logo} alt="" data-tauri-drag-region />
-      <span class="name" data-tauri-drag-region>{current() ? `${NAME} ${version} · ${current()!.title}` : `${NAME} ${version}`}</span>
+      <span class="name" data-tauri-drag-region>{current() ? `${NAME} · ${current()!.title}` : NAME}</span>
       <Show when={current()}><button class="export" onClick={() => exportSession(current()!.id)} title="Save this session as readable text or as the full log"><Icon name="arrow-down-to-line" />Export session</button></Show>
       <button onClick={() => win.minimize()} aria-label="Minimize"><Caption d="M1.5 6.5h9" /></button>
       <button onClick={() => win.toggleMaximize()} aria-label={max() ? "Restore" : "Maximize"}><Caption d={max() ? "M1.5 4.5h6v6h-6zM4.5 4.5v-3h6v6h-3" : "M1.5 1.5h9v9h-9z"} /></button>

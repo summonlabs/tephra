@@ -27,7 +27,10 @@ code, pre { font-family: var(--font-family-mono); font-size: 13px; }
 .titlebar button:hover { background: var(--hover); color: var(--text); } .titlebar .quit:hover { background: #c42b3a; color: #fff; }
 
 aside { position: relative; display: flex; flex-direction: column; min-width: 0; min-height: 0; container-type: inline-size; }
-.new { margin: 4px 12px 8px; } aside .find { width: auto; min-width: 0; margin: 0 12px 8px; }
+.new { margin: 4px 12px 8px; } .finding { display: flex; gap: 4px; margin: 0 12px 8px; } aside .find { flex: 1; width: auto; min-width: 0; }
+.choose { display: grid; place-items: center; flex: none; width: 32px; border-radius: 6px; color: var(--dim); } .choose:hover, .choose.on { background: var(--hover); color: var(--text); } .choose:disabled { opacity: .4; }
+.chosen { display: flex; align-items: center; gap: 6px; min-height: 32px; margin: 0 12px 4px; padding-left: 4px; font-size: 13px; } .chosen > :first-child { flex: 1; min-width: 0; }
+.tick { display: flex; align-items: center; gap: 8px; min-width: 0; cursor: pointer; } .tick input[type="checkbox"] { flex: none; width: 16px; height: 16px; margin: 0; padding: 0; accent-color: var(--hot); cursor: pointer; } .tick span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 nav { flex: 1; overflow-y: auto; padding: 0 8px 8px; }
 nav h2 { display: flex; align-items: center; justify-content: space-between; min-height: 28px; margin-top: 8px; padding-left: 8px; font-size: 13px; font-weight: 500; color: var(--dim); }
 nav h2 button[aria-expanded]::after { content: "▸"; margin-left: 6px; font-size: 11px; } nav h2 button[aria-expanded="true"]::after { content: "▾"; }
@@ -37,6 +40,7 @@ nav h2 button[aria-expanded]::after { content: "▸"; margin-left: 6px; font-siz
 .session .tools { opacity: 0; } .session:hover .tools, .session:focus-within .tools, .tools[data-expanded] { opacity: 1; }
 .sure { display: flex; gap: 4px; } .none { padding: 8px; } .wait { color: var(--hot); margin-right: 6px; } .working { display: inline-block; width: 14px; height: 14px; margin-right: 6px; vertical-align: -2px; }
 footer { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; padding: 8px; }
+.version { margin-right: auto; padding-left: 8px; color: var(--dim); font-size: 12px; }
 .stats { flex: 1 0 100%; display: grid; grid-template-columns: auto auto; justify-content: space-between; gap: 0 10px; padding: 4px 8px; border-radius: 6px; text-align: left; white-space: nowrap; color: var(--dim); font-size: 12px; font-variant-numeric: tabular-nums; }
 .stats:hover { background: var(--card); } .stats .right { grid-column: 2; } .stats b { color: var(--text); font-weight: 600; }
 
@@ -160,6 +164,7 @@ main { position: relative; } .find-bar { position: absolute; top: 8px; right: 20
   .web .titlebar { padding-top: env(safe-area-inset-top); } .web .titlebar img { display: none; } .web .titlebar .list { display: grid; width: 48px; color: var(--text); } .web .titlebar .name { padding: 0 4px; font-size: 14px; color: var(--text); } .web .titlebar .export { width: 44px; justify-content: center; padding: 0; } .web .titlebar .export span { display: none; }
   .web aside { position: fixed; z-index: 30; inset: 0 auto 0 0; width: min(320px, 86vw); padding: calc(8px + env(safe-area-inset-top)) 0 env(safe-area-inset-bottom); background: #000; border-right: 1px solid var(--line); visibility: hidden; translate: -100%; transition: translate .18s, visibility .18s; }
   .web.menu aside { visibility: visible; translate: 0; } .web .shade { display: block; position: fixed; z-index: 29; inset: 0; background: rgb(0 0 0 / .65); }
+  .web .choose { width: 44px; min-height: 40px; } .web .chosen { min-height: 44px; } .web .tick { min-height: 44px; } .web .tick input { width: 20px; height: 20px; }
   .web .session { min-height: 44px; } .web .pick { padding: 11px 8px; } .web nav h2 { min-height: 36px; }
   .web main { border: 0; border-top: 1px solid var(--line); border-radius: 0; } .web .content { padding: 16px 12px; gap: 24px; } .web .empty { padding-top: 14vh; }
   .web .side-panel { position: fixed; z-index: 20; inset: 0; width: 100%; padding: env(safe-area-inset-top) 0 env(safe-area-inset-bottom); border: 0; } .web [data-component="resize-handle"] { display: none; }

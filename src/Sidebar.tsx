@@ -5,19 +5,44 @@ import { IconButton } from "@opencode/ui/icon-button";
 import { Menu } from "@opencode/ui/menu";
 import { Spinner } from "@opencode/ui/spinner";
 import { TextInput } from "@opencode/ui/text-input";
-import { createMemo, createSignal, For, Show } from "solid-js";
+import { createEffect, createMemo, createSignal, For, onCleanup, Show } from "solid-js";
+import { version } from "../package.json";
+import { WEB } from "./bridge";
 import { fileName } from "./Changes";
 import { Edge, Tool } from "./parts";
 import { UpdateNotice } from "./UpdateNotice";
 import { short } from "./ContextPanel";
 import { toggle, toggleContext } from "./panel";
 import { settings } from "./settings";
-import { archive, compactNow, exportSession, fork, isChat, keyOf, current, currentModel, newSession, open, pin, remove, rename, state } from "./store";
+import { archive, compactNow, exportSession, fork, isChat, keyOf, current, currentModel, newSession, open, pin, remove, removeAll, rename, state } from "./store";
 
 const CHATS = "chats", PINNED = "pinned", ARCHIVED = "archived";
 const groupOf = (s: { id: string; cwd: string }) =>
   settings.archived.includes(s.id) ? ARCHIVED : settings.pinned.includes(s.id) ? PINNED : isChat(s.cwd) ? CHATS : keyOf(s.cwd);
 const recent = createMemo(() => Object.values(state.sessions).filter((s) => !s.hidden).sort((a, b) => b.updated - a.updated));
+
+/** The ticked chats, or nothing while the list is an ordinary one. */
+const [ticked, setTicked] = createSignal<Set<string> | null>(null);
+
+function Tick(p: { id: string; range: (id: string) => void }) {
+  const on = () => !!ticked()?.has(p.id);
+  const flip = () => setTicked((t) => { const now = new Set(t); if (!now.delete(p.id)) now.add(p.id); return now; });
+  return (
+    <div class="session" classList={{ on: on() }}>
+      <label class="pick tick" title={state.sessions[p.id]?.title} onMouseDown={(e) => { if (e.shiftKey) e.preventDefault(); }}
+        onClick={(e) => {
+          // With Shift, Firefox does not pass a click on the words to the box, so the row takes it.
+          if (e.shiftKey) { e.preventDefault(); setTimeout(() => p.range(p.id)); }
+          else if (e.target instanceof HTMLInputElement) { flip(); from = p.id; }
+        }}>
+        <input type="checkbox" checked={on()} />
+        <span><Show when={state.sessions[p.id]?.turn}><Spinner class="working" /></Show>{state.sessions[p.id]?.title}</span>
+      </label>
+    </div>
+  );
+}
+/** Where a range that Shift extends begins. */
+let from = "";
 
 function Row(p: { id: string }) {
   const [mode, setMode] = createSignal<"" | "rename" | "delete">("");
@@ -83,11 +108,56 @@ export function Sidebar() {
   // Plain strings, so rows keep their place (and an open rename box) while titles and times change.
   const place = (key: string) => (key === PINNED ? 0 : key === ARCHIVED ? 2 : 1);
   const folders = createMemo(() => [...new Set(shown().map(groupOf))].sort((a, b) => place(a) - place(b)));
+  /** The chats on show, in their order. A closed archive is left out, so nothing goes that cannot be seen. */
+  const seen = createMemo(() => folders().flatMap((key) => (key === ARCHIVED && !old() && !find() ? [] : shown().filter((s) => groupOf(s) === key).map((s) => s.id))));
+  const chosen = createMemo(() => seen().filter((id) => ticked()?.has(id)));
+  const range = (to: string) => {
+    const [a, b] = [seen().indexOf(from), seen().indexOf(to)].sort((x, y) => x - y);
+    setTicked((t) => new Set([...(t ?? []), ...(a < 0 ? [to] : seen().slice(a, b + 1))]));
+    from = to;
+  };
+  const [sure, setSure] = createSignal(false), [busy, setBusy] = createSignal(false);
+  const leave = () => { setTicked(null); setSure(false); from = ""; };
+  // A changed choice has to be confirmed anew.
+  createEffect(() => { chosen(); if (!busy()) setSure(false); });
+  createEffect(() => {
+    if (!ticked()) return;
+    const key = (e: KeyboardEvent) => { if (e.key === "Escape" && !busy()) leave(); };
+    document.addEventListener("keydown", key);
+    onCleanup(() => document.removeEventListener("keydown", key));
+  });
+  const wipe = async () => {
+    const ids = chosen();
+    setBusy(true);
+    await removeAll(ids).catch(() => {});
+    setBusy(false);
+    // One that could not be deleted stays ticked.
+    const left = ids.filter((id) => state.sessions[id]);
+    if (left.length && !WEB) { setSure(false); setTicked(new Set(left)); } else leave();
+  };
   return (
     <aside>
       <Edge of="sidebar" />
       <Button class="new" size="large" icon="new-session" onClick={() => newSession()} title="Ctrl+N">New session</Button>
+      <div class="finding">
       <TextInput class="find" type="search" leadingIcon={<Icon name="magnifying-glass" />} placeholder="Search sessions" aria-label="Search sessions" value={find()} onInput={(e) => setFind(e.currentTarget.value)} />
+        <button class="choose" classList={{ on: !!ticked() }} aria-pressed={!!ticked()} aria-label="Select sessions" title="Select sessions to delete" disabled={busy() || (!ticked() && !seen().length)} onClick={() => (ticked() ? leave() : setTicked(new Set<string>()))}>
+          <svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true"><path d="M2.5 2.5h11v11h-11zM5 8.2l2.2 2.2L11 6" fill="none" stroke="currentColor" /></svg>
+        </button>
+      </div>
+      <Show when={ticked()}>
+        <div class="chosen">
+          <Show when={!sure()} fallback={<>
+            <span>{busy() ? "Deleting…" : `Delete ${chosen().length} for good?`}</span>
+            <Button size="small" variant="danger" disabled={busy()} onClick={wipe}>Delete</Button>
+            <Button size="small" disabled={busy()} onClick={() => setSure(false)}>Keep</Button>
+          </>}>
+            <label class="tick"><input type="checkbox" checked={!!seen().length && chosen().length === seen().length} ref={(el) => createEffect(() => { el.indeterminate = chosen().length > 0 && chosen().length < seen().length; })} onChange={(e) => setTicked(new Set<string>(e.currentTarget.checked ? seen() : []))} /><span>All ({seen().length})</span></label>
+            <Button size="small" variant="danger" disabled={!chosen().length} onClick={() => setSure(true)}>Delete{chosen().length ? ` ${chosen().length}` : ""}</Button>
+            <Button size="small" onClick={leave}>Cancel</Button>
+          </Show>
+        </div>
+      </Show>
       <nav>
         <For each={folders()} fallback={<Show when={find()}><div class="dim none">No sessions match.</div></Show>}>{(key) => {
           const mine = createMemo(() => shown().filter((s) => groupOf(s) === key));
@@ -103,7 +173,7 @@ export function Sidebar() {
                   <Tool icon="plus" label="New session here" onClick={() => newSession(key === CHATS ? "" : mine()[0].cwd)} />
                 </h2>
               </Show>
-              <Show when={key !== ARCHIVED || old() || find()}><For each={mine().map((s) => s.id)}>{(id) => <Row id={id} />}</For></Show>
+              <Show when={key !== ARCHIVED || old() || find()}><For each={mine().map((s) => s.id)}>{(id) => <Show when={ticked()} fallback={<Row id={id} />}><Tick id={id} range={range} /></Show>}</For></Show>
             </section>
           );
         }}</For>
@@ -121,6 +191,7 @@ export function Sidebar() {
             <Show when={settings.bar.gpu && state.basalt.gpu}><span><b>{(state.basalt.gpu.mem_used / 2 ** 30).toFixed(1)}</b> GB</span></Show>
           </Show>
         </button>
+        <Show when={!WEB}><span class="version">{version}</span></Show>
         <Tool icon="window-analytics" label="All sessions" onClick={() => toggleContext(true)} />
         <Tool icon="settings-gear" label="Settings" title="Settings (Ctrl+,)" onClick={() => toggle("settings")} />
       </footer>

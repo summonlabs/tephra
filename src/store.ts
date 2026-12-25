@@ -786,6 +786,8 @@ export const fork = far("fork", forkHere), rename = far("rename", renameHere), p
 export const findFiles = far("findFiles", findFilesHere), enqueue = far("enqueue", enqueueHere), unqueue = far("unqueue", unqueueHere);
 export const submit = far("submit", submitHere), stop = far("stop", stopHere);
 export const remove = far("remove", (id: string) => removeHere(id));
+/** One after another, so that the last chat of a folder knows it is the last. One that fails stays, with the reason in it. */
+export const removeAll = far("removeAll", async (ids: string[]) => { for (const id of ids) if (state.sessions[id]) await removeHere(id); });
 export const decide = far("decide", (a: Pick<Approval, "id">, decision: "accept" | "acceptForSession" | "decline") => {
   const mine = state.approvals.find((x) => x.id === a.id);
   if (mine) decideHere(mine, decision);
