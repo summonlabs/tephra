@@ -15,8 +15,8 @@ use windows_sys::Win32::{
     System::{JobObjects::*, Threading::{OpenProcess, QueryFullProcessImageNameW, PROCESS_QUERY_LIMITED_INFORMATION}},
     UI::{
         HiDpi::{SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2},
-        Input::KeyboardAndMouse::{GetAsyncKeyState, SendInput, INPUT, INPUT_KEYBOARD, INPUT_MOUSE, KEYEVENTF_KEYUP, MOUSEEVENTF_LEFTUP, VK_CONTROL, VK_LBUTTON, VK_LWIN, VK_MENU, VK_SHIFT},
-        WindowsAndMessaging::{AllowSetForegroundWindow, EnumWindows, IsIconic, IsWindowVisible, ShowWindowAsync, SW_RESTORE, GetAncestor, GetClientRect, GA_ROOT, DrawIconEx, GetCursorInfo, GetCursorPos, GetForegroundWindow, GetIconInfo, CURSORINFO, CURSOR_SHOWING, DI_NORMAL, ICONINFO, MONITORINFOF_PRIMARY, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, IsWindow, SetForegroundWindow, WindowFromPoint, ASFW_ANY},
+        Input::KeyboardAndMouse::{GetAsyncKeyState, SendInput, INPUT, INPUT_KEYBOARD, INPUT_MOUSE, KEYEVENTF_KEYUP, MOUSEEVENTF_LEFTUP, VK_CONTROL, VK_LBUTTON, VK_LWIN, VK_MBUTTON, VK_MENU, VK_RBUTTON, VK_SHIFT},
+        WindowsAndMessaging::{AllowSetForegroundWindow, EnumWindows, IsIconic, IsWindowVisible, ShowWindowAsync, SW_RESTORE, GetAncestor, GetClientRect, GA_ROOT, DrawIconEx, GetCursorInfo, GetCursorPos, SetCursorPos, GetForegroundWindow, GetIconInfo, CURSORINFO, CURSOR_SHOWING, DI_NORMAL, ICONINFO, MONITORINFOF_PRIMARY, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, IsWindow, SetForegroundWindow, WindowFromPoint, ASFW_ANY},
     },
 };
 
@@ -118,8 +118,7 @@ const DEAD: Duration = Duration::from_secs(3);
 const GAP: Duration = Duration::from_millis(60);
 /// How long a key is held, in milliseconds. A game looks at it once per frame and misses a shorter one.
 const HOLD: u64 = 80;
-/// How long a click is held. A game that stands still for a moment misses a press that ends within it: at 80 about one
-/// click in fifteen was lost in Balatro.
+/// How long a click is held.
 const PRESS: u64 = 150;
 /// The most text typed at once, so that it ends well before the controller gives up after two minutes.
 const TYPED: usize = 2000;
@@ -225,6 +224,26 @@ fn act(name: &str, a: &Value) -> Act {
         for (x, y) in [("x", "y"), ("to_x", "to_y")] { at.extend(p[x].as_f64().zip(p[y].as_f64())); }
     }
     Act { name: told, at }
+}
+
+/// Sees when the mouse button has been let go, which is when a click is over. The controller tells only much later.
+struct Release { down: bool, ups: usize, last: Option<Instant> }
+impl Release {
+    fn new() -> Self { Release { down: false, ups: 0, last: None } }
+    fn look(&mut self) {
+        let down = [VK_LBUTTON, VK_RBUTTON, VK_MBUTTON].iter().any(|k| unsafe { GetAsyncKeyState(*k as i32) } < 0);
+        if self.down && !down { self.ups += 1; self.last = Some(Instant::now()); }
+        self.down = down;
+    }
+    /// When an action with so many clicks ended. `meant` is when it should have, which counts if the clicks are never seen.
+    fn end(&self, clicks: usize, meant: Instant) -> Instant {
+        const LATE: Duration = Duration::from_millis(800);
+        match self.last {
+            _ if clicks == 0 => meant,
+            Some(at) if self.ups >= clicks => at,
+            _ => meant + LATE,
+        }
+    }
 }
 
 /// Names the steps that were left out. Models took a click that was skipped for one that was made.
@@ -680,6 +699,10 @@ impl Computer {
         let mut mouse = POINT { x: -1, y: -1 };
         unsafe { GetCursorPos(&mut mouse); }
         let actions = &point_first(actions, (mouse.x, mouse.y))[..];
+        // The mouse is put there at once, while the controller still gets ready. A game that stutters needs that time to
+        // notice, and would otherwise take the press for the thing the mouse was on before.
+        if let (Some("drag"), Some(p)) = (action["action"].as_str(), &point) { unsafe { SetCursorPos(p.x, p.y); } }
+        let clicks = actions.iter().filter(|a| a["action"] == "drag").count();
         let line = self.controller()?;
         // Whatever the last action still had to say comes first.
         let mut note = match self.pending.take().map(|p| p.recv().unwrap_or(Err(Fault::Broken("computer control stopped".into())))) {
@@ -701,22 +724,29 @@ impl Computer {
             let (tell, told) = mpsc::channel();
             let (to, body, began) = (line.clone(), json!({ "state_id": state, "deadline_ms": 120_000, "actions": actions }), Instant::now());
             std::thread::spawn(move || tell.send(to.call("/actions", Some(&body))));
+            let mut button = Release::new();
             // A refusal comes at once. Otherwise the action is done by the time the window has settled, and the controller
             // only takes its own picture, which it can finish while the model thinks.
             let answer = loop {
-                match told.recv_timeout(Duration::from_millis(20)) {
+                button.look();
+                match told.recv_timeout(Duration::from_millis(15)) {
                     Err(mpsc::RecvTimeoutError::Timeout) => {}
                     Err(_) => return Err("computer control stopped".into()),
                     Ok(answer) => break Some(answer),
                 }
-                if self.settled(began + takes, asked) { break None; }
+                button.look();
+                if self.settled(button.end(clicks, began + takes), asked) { break None; }
             };
             match answer.map(|a| self.outcome(a)) {
                 None => self.pending = Some(told),
                 // The kept picture may be out of date, for example if a window opened since. Nothing was done, so try on a new one.
                 Some(Err(Fault::Refused(_))) if again => { again = false; state = line.picture()?; continue; }
                 Some(Err(fault)) => note += &format!("It was not carried out: {} ", String::from(fault)),
-                Some(Ok(())) => while !self.settled(began + takes, asked) { sleep(Duration::from_millis(20)); },
+                // The controller has answered, so the clicks are over, seen or not.
+                Some(Ok(())) => {
+                    let end = button.last.filter(|_| button.ups >= clicks).unwrap_or(began + takes);
+                    while !self.settled(end, asked) { sleep(Duration::from_millis(20)); }
+                }
             }
             break;
         }
