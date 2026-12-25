@@ -3,6 +3,7 @@
 mod admin;
 mod basalt;
 mod chats;
+mod closeup;
 mod codex;
 mod computer;
 mod context;
@@ -12,6 +13,8 @@ mod links;
 mod logs;
 mod relay;
 mod remote;
+mod rounds;
+mod settle;
 mod tray;
 mod notify;
 mod patch;

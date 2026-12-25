@@ -4,6 +4,7 @@
 use base64::{prelude::BASE64_STANDARD, Engine};
 use image::codecs::jpeg::JpegEncoder;
 use serde_json::{json, Value};
+use crate::{closeup::{self, Tries}, rounds::{self, Act, Rounds}, settle::{self, Settle}};
 use std::{collections::HashSet, fs, hash::{DefaultHasher, Hash, Hasher}, io::{BufRead, Write}, net::TcpListener, path::{Path, PathBuf}, process::{Child, Command, Stdio}, sync::{atomic::{AtomicBool, Ordering}, mpsc, Arc, Mutex}, thread::{sleep, JoinHandle}, time::{Duration, Instant, SystemTime}};
 use crate::patch::{change, shrink, Patch};
 use tauri::{ipc::Channel, AppHandle, Manager};
@@ -104,24 +105,22 @@ pub const IN_FRONT: &str = "Window in front, which gets the keys:";
 /// The longest side of a picture for the model. Points come back in its pixels.
 /// Measured on Muse Glimmer: at 1600 it hits more small buttons than at 1920 and reads the picture a quarter faster.
 const LONGEST: u32 = 1600;
-/// How long an app gets to show what an action did before the next picture, counted from the end of the action.
-const SETTLE: Duration = Duration::from_millis(700);
-/// It gets less if it has reacted and then kept still for a moment, but never less than this.
-const LEAST: Duration = Duration::from_millis(300);
-const STILL: Duration = Duration::from_millis(150);
 /// The wait between typed characters. Without one, Windows 11's Notepad writes the last character over and over.
 const KEY_GAP: u64 = 15;
 /// Every action starts from a picture the controller took itself, which it forgets after 30 seconds. Its picture from
 /// after the last action serves for the next one, unless it is older than this.
 const FRESH: Duration = Duration::from_secs(20);
-/// How long a click or a key is held, in milliseconds. A game looks at the mouse once per frame and misses a shorter one.
 const STEPS: usize = 10;
 const PAUSED: Duration = Duration::from_secs(8);
 /// The same for a wait that presses nothing. A model once spent minutes in front of a clock that stood still.
 const DEAD: Duration = Duration::from_secs(3);
 /// What the controller needs between two actions of one request.
 const GAP: Duration = Duration::from_millis(60);
+/// How long a key is held, in milliseconds. A game looks at it once per frame and misses a shorter one.
 const HOLD: u64 = 80;
+/// How long a click is held. A game that stands still for a moment misses a press that ends within it: at 80 about one
+/// click in fifteen was lost in Balatro.
+const PRESS: u64 = 150;
 /// The most text typed at once, so that it ends well before the controller gives up after two minutes.
 const TYPED: usize = 2000;
 
@@ -152,15 +151,82 @@ struct Computer {
     running: Running,
     /// The user pressed Stop, or Codex is gone.
     stopped: Arc<AtomicBool>,
+    /// What moves all the time in the window, how often in a row it did not come to rest after an action, and whether the
+    /// picture for the last one has to be taken before it did.
+    settle: Settle,
+    restless: u8,
+    moving: bool,
     buttons: Vec<Button>,
     /// Where the last click was, and how many in a row there changed nothing.
     dull: (f64, f64, u8),
+    tries: Tries,
+    rounds: Rounds,
 }
 
 /// The controller's job, so that Stop can end it in the middle of an action.
 type Running = Arc<Mutex<Option<isize>>>;
 
 fn text(e: impl std::fmt::Display) -> String { e.to_string() }
+/// Tells news from the movement that is always there, such as a drifting background or a blinking light. The window is cut
+/// into patches, and one counts only if it moves after having been calm. Measured on Balatro: its background makes 0 to 3
+/// such patches, and a pack that opens or a hand that is dealt makes 36 to 439.
+struct News { wide: usize, last: Vec<u8>, moved: Vec<Option<Instant>> }
+impl News {
+    const ACROSS: usize = 32;
+    const DOWN: usize = 18;
+    const CALM: Duration = Duration::from_millis(1500);
+    const LITTLE: usize = 3;
+    fn new(wide: usize) -> Self { News { wide, last: vec![], moved: vec![None; Self::ACROSS * Self::DOWN] } }
+    fn shows(&mut self, now: &[u8], at: Instant) -> bool {
+        let high = now.len() / 4 / self.wide;
+        let (w, h) = (self.wide / Self::ACROSS, high / Self::DOWN);
+        let mut fresh = 0;
+        if self.last.len() == now.len() {
+            for (n, moved) in self.moved.iter_mut().enumerate() {
+                let (left, top) = (n % Self::ACROSS * w, n / Self::ACROSS * h);
+                let other = (top..top + h).map(|y| {
+                    let row = (y * self.wide + left) * 4..(y * self.wide + left + w) * 4;
+                    now[row.clone()].chunks_exact(4).zip(self.last[row].chunks_exact(4)).filter(|(a, b)| (0..3).any(|c| a[c].abs_diff(b[c]) > 24)).count()
+                }).sum::<usize>();
+                if other * 25 <= w * h { continue; }
+                if moved.is_none_or(|then| at.duration_since(then) >= Self::CALM) { fresh += 1; }
+                *moved = Some(at);
+            }
+        }
+        self.last = now.to_vec();
+        fresh > Self::LITTLE
+    }
+}
+
+/// Puts the mouse on a point before it is pressed there. The controller does both in the same instant, and a program that
+/// looks at the mouse once per frame then takes the press for the thing the mouse was on before.
+fn point_first(actions: &[Value], mouse: (i32, i32)) -> Vec<Value> {
+    let mut mouse = Some((mouse.0 as f64, mouse.1 as f64));
+    let mut all = vec![];
+    for a in actions {
+        let spot = |k: &str| a[k]["point"]["x"].as_f64().zip(a[k]["point"]["y"].as_f64());
+        if a["action"] == "drag" {
+            if spot("from") != mouse { all.push(json!({ "action": "move_pointer", "target": a["from"] })); }
+            mouse = spot("to");
+        } else if !a["target"]["point"].is_null() { mouse = spot("target"); }
+        all.push(a.clone());
+    }
+    // The controller takes no more than this at once.
+    if all.len() > 20 { actions.to_vec() } else { all }
+}
+
+/// An action without its words, to tell whether it is the same as another.
+fn act(name: &str, a: &Value) -> Act {
+    let one = std::slice::from_ref(a);
+    let parts = a["steps"].as_array().map_or(one, |l| l);
+    let (mut told, mut at) = (name.to_string(), vec![]);
+    for p in parts {
+        for k in ["do", "keys", "text", "direction", "button"] { if let Some(w) = p[k].as_str() { told += &format!(" {w}"); } }
+        for (x, y) in [("x", "y"), ("to_x", "to_y")] { at.extend(p[x].as_f64().zip(p[y].as_f64())); }
+    }
+    Act { name: told, at }
+}
+
 /// Names the steps that were left out. Models took a click that was skipped for one that was made.
 fn not_done(steps: &[Value]) -> String {
     let name = |a: &Value| {
@@ -404,16 +470,6 @@ fn photograph([left, top, wide, high]: [i32; 4], scale: f64) -> Result<image::Rg
     image::RgbImage::from_raw(width as u32, height as u32, rgb).ok_or("the picture has the wrong size".into())
 }
 
-/// Watches the window in front for a reaction. One that shows none, or never keeps still, gets the full time.
-struct Watch { last: (usize, Vec<u8>), since: Option<Instant> }
-impl Watch {
-    fn new() -> Self { Watch { last: glance(), since: None } }
-    fn settled(&mut self) -> bool {
-        let now = glance();
-        if now != self.last { (self.last, self.since) = (now, Some(Instant::now())); }
-        self.since.is_some_and(|s| s.elapsed() >= STILL)
-    }
-}
 /// The window in front and a small copy of what it shows, without the mouse.
 fn glance() -> (usize, Vec<u8>) {
     let window = front();
@@ -603,8 +659,9 @@ impl Computer {
     }
     /// A picture with a remark in front of its text.
     fn show(&mut self, note: &str) -> Result<Value, String> {
+        let moving = if std::mem::take(&mut self.moving) { "The screen was still changing when this picture was taken. " } else { "" };
         let mut now = self.see(None)?;
-        now[1]["text"] = json!(format!("{note}{}", now[1]["text"].as_str().unwrap_or_default()));
+        now[1]["text"] = json!(format!("{note}{moving}{}", now[1]["text"].as_str().unwrap_or_default()));
         Ok(now)
     }
 
@@ -620,6 +677,9 @@ impl Computer {
         if owner != 0 && !crate::admin::is_admin() && crate::admin::runs_as_admin(owner) {
             return Err("Nothing was done: that window runs as administrator, so Windows blocks every click and key from Tephra. The user can turn on \"Run as administrator\" in Tephra's Settings.".into());
         }
+        let mut mouse = POINT { x: -1, y: -1 };
+        unsafe { GetCursorPos(&mut mouse); }
+        let actions = &point_first(actions, (mouse.x, mouse.y))[..];
         let line = self.controller()?;
         // Whatever the last action still had to say comes first.
         let mut note = match self.pending.take().map(|p| p.recv().unwrap_or(Err(Fault::Broken("computer control stopped".into())))) {
@@ -627,17 +687,18 @@ impl Computer {
             None => None,
         }.unwrap_or_default();
         let kept = self.state.take().filter(|(_, at)| at.elapsed() < FRESH).map(|(id, _)| id);
-        let takes = SETTLE + GAP * (actions.len() as u32 - 1) + actions.iter().map(|a| match a["action"].as_str() {
+        let takes = GAP * (actions.len() as u32 - 1) + actions.iter().map(|a| match a["action"].as_str() {
             Some("type_text") => Duration::from_millis(KEY_GAP) * a["text"].as_str().map_or(0, |t| t.chars().count()) as u32,
             Some("drag") => Duration::from_millis(a["duration_ms"].as_u64().unwrap_or(800)),
             Some("hold_key") => Duration::from_millis(HOLD),
             _ => Duration::ZERO,
         }).sum::<Duration>();
         let mut again = kept.is_some();
+        let asked = SystemTime::now();
+        self.settle = self.settle.next();
         let mut state = match kept { Some(id) => id, None => line.picture()? };
         loop {
             let (tell, told) = mpsc::channel();
-            let mut watch = Watch::new();
             let (to, body, began) = (line.clone(), json!({ "state_id": state, "deadline_ms": 120_000, "actions": actions }), Instant::now());
             std::thread::spawn(move || tell.send(to.call("/actions", Some(&body))));
             // A refusal comes at once. Otherwise the action is done by the time the window has settled, and the controller
@@ -648,18 +709,32 @@ impl Computer {
                     Err(_) => return Err("computer control stopped".into()),
                     Ok(answer) => break Some(answer),
                 }
-                if began.elapsed() >= takes || (began.elapsed() + SETTLE >= takes + LEAST && watch.settled()) { break None; }
+                if self.settled(began + takes, asked) { break None; }
             };
             match answer.map(|a| self.outcome(a)) {
                 None => self.pending = Some(told),
                 // The kept picture may be out of date, for example if a window opened since. Nothing was done, so try on a new one.
                 Some(Err(Fault::Refused(_))) if again => { again = false; state = line.picture()?; continue; }
                 Some(Err(fault)) => note += &format!("It was not carried out: {} ", String::from(fault)),
-                Some(Ok(())) => while began.elapsed() < takes && !(began.elapsed() + SETTLE >= takes + LEAST && watch.settled()) { sleep(Duration::from_millis(20)); },
+                Some(Ok(())) => while !self.settled(began + takes, asked) { sleep(Duration::from_millis(20)); },
             }
             break;
         }
         Ok(note)
+    }
+
+    /// Whether the window has finished showing an action that ended at `end`. Stop and a message from the user end the wait.
+    fn settled(&mut self, end: Instant, asked: SystemTime) -> bool {
+        if self.settle.due(Instant::now()) {
+            let (window, now) = glance();
+            self.settle.look(window, now, Instant::now());
+        }
+        let Some(how) = self.settle.done(end, Instant::now(), settle::limit(self.restless)) else {
+            return self.stopped.load(Ordering::Relaxed) || spoke(&self.folder).is_some_and(|at| at > asked);
+        };
+        self.moving = how == settle::End::Moving;
+        self.restless = if self.moving { self.restless.saturating_add(1) } else { 0 };
+        true
     }
 
     /// Keeps what a button looks like, both on its own and with the mouse on it, since many change then.
@@ -684,7 +759,7 @@ impl Computer {
     }
 
     /// Waits until the window in front changes visibly, and presses the named buttons by itself whenever they show up.
-    fn wait(&mut self, seconds: f64, names: &[&str]) -> Result<Value, String> {
+    fn wait(&mut self, seconds: f64, names: &[&str], through: bool) -> Result<Value, String> {
         /// How much of the window has to change within a second, for example by a message that opens.
         const MUCH: f64 = 0.06;
         if !names.is_empty() {
@@ -705,6 +780,7 @@ impl Computer {
         // A paused game may still blink, but it soon shows only what it has shown before. One that runs shows something new.
         let mut shown = HashSet::new();
         let mut fresh = Instant::now();
+        let (mut news, mut told) = (News::new(960), Instant::now());
         let (mut presses, mut idle, mut last): (Vec<&str>, usize, Option<(i32, i32)>) = (vec![], 0, None);
         let why = loop {
             if self.stopped.load(Ordering::Relaxed) { return Err("Stopped.".into()); }
@@ -716,14 +792,17 @@ impl Computer {
             now.hash(&mut sum);
             if shown.insert(sum.finish()) { fresh = Instant::now(); }
             if spoke(&self.folder).is_some_and(|at| at > asked) { break "the user wrote to you"; }
-            if names.is_empty() && fresh.elapsed() >= DEAD { break "nothing new had shown for 3 seconds. The app stands still"; }
+            if names.is_empty() && !through {
+                if news.shows(&now, Instant::now()) { told = Instant::now(); }
+                if told.elapsed() >= DEAD { break "nothing new had shown for 3 seconds. What still moves was moving all along"; }
+            }
             if !names.is_empty() && fresh.elapsed() >= PAUSED { break "nothing new had shown for 8 seconds. The app is probably paused or waits for you, so do not just wait again"; }
             // One that is still moving is pressed only once it has come to rest.
             let found = if names.is_empty() { None } else { self.look_for(window, names) };
             if let Some((name, x, y)) = found {
                 if last == Some((x, y)) {
                     let point = json!({ "point": { "space": "desktop_px", "x": x, "y": y } });
-                    let note = self.carry(json!({ "action": "drag", "from": point, "to": point, "button": "left", "duration_ms": HOLD, "steps": 2 }), 1)?;
+                    let note = self.carry(json!({ "action": "drag", "from": point, "to": point, "button": "left", "duration_ms": PRESS, "steps": 2 }), 1)?;
                     if !note.is_empty() { return self.show(&note); }
                     presses.push(name);
                     idle = if change(&now, &glance().1) < 0.001 { idle + 1 } else { 0 };
@@ -748,6 +827,8 @@ impl Computer {
             seen.retain(|(at, _)| at.elapsed() < Duration::from_millis(1100));
             sleep(Duration::from_millis(120));
         };
+        self.moving = false;
+        if why.starts_with("nothing new") { self.restless = 0; }
         let mut pressed = String::new();
         for name in names {
             let n = presses.iter().filter(|p| p == &name).count();
@@ -851,17 +932,55 @@ impl Computer {
         if self.dull.2 < 2 { "" } else { "Clicking here has changed almost nothing, more than once. " }
     }
 
+    fn tried(&mut self, a: &Value) -> bool { a["x"].as_f64().zip(a["y"].as_f64()).is_some_and(|(x, y)| self.tries.stuck(x, y)) }
+    /// Adds a close-up of the last point to the picture, for a model that keeps missing a small button there.
+    fn closer(&self, mut done: Value, stuck: bool, a: &Value) -> Result<Value, String> {
+        let (Some(s), Some(x), Some(y), true) = (&self.seen, a["x"].as_f64(), a["y"].as_f64(), stuck) else { return Ok(done) };
+        let (wide, high) = closeup::SHOWS;
+        let (left, top) = ((x - wide / 2.0).min(s.width - wide).max(0.0).round(), (y - high / 2.0).min(s.height - high).max(0.0).round());
+        let real = |n: f64| (n * s.scale).round() as i32;
+        let mut near = photograph([s.x as i32 + real(left), s.y as i32 + real(top), real(wide), real(high)], s.scale / closeup::LARGER)?;
+        closeup::rule(&mut near, left, top);
+        let mut jpeg = Vec::new();
+        JpegEncoder::new_with_quality(&mut jpeg, 88).encode_image(&near).map_err(text)?;
+        let list = done.as_array_mut().ok_or("the picture is missing")?;
+        list.push(json!({ "type": "image", "mimeType": "image/jpeg", "data": BASE64_STANDARD.encode(jpeg) }));
+        list.push(json!({ "type": "text", "text": format!("The second picture is a close-up of the same screen around your last click, {} times as large. The numbers on its edges are the ones of the first picture.", closeup::LARGER) }));
+        Ok(done)
+    }
+
     fn run(&mut self, name: &str, a: &Value) -> Result<Value, String> {
+        if ["see", "wait", "wait_and_press"].contains(&name) { return self.carry_out(name, a); }
+        let act = act(name, a);
+        if self.rounds.enough(&act) {
+            return self.show(&format!("Nothing was done: this action and the one before it brought back the same two pictures {} times each. Tephra carries them out again once something else was done. ", self.rounds.times()));
+        }
+        let mut done = self.carry_out(name, a)?;
+        self.rounds.done(act, glance().1);
+        if self.rounds.times() >= rounds::TOLD {
+            done[1]["text"] = json!(format!("The last two actions keep bringing back the same two pictures, {} times each by now. {}", self.rounds.times(), done[1]["text"].as_str().unwrap_or_default()));
+        }
+        Ok(done)
+    }
+
+    fn carry_out(&mut self, name: &str, a: &Value) -> Result<Value, String> {
         if name != "see" && name != "wait" { self.step_back(); }
         match name {
             "see" => self.see(a["screen"].as_u64()),
-            "wait" => self.wait(a["seconds"].as_f64().unwrap_or(30.0), &[]),
+            "wait" => self.wait(a["seconds"].as_f64().unwrap_or(30.0), &[], a["through"] == true),
             "wait_and_press" => {
                 let names: Vec<&str> = a["buttons"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
                 if names.is_empty() { return Err("buttons is missing.".into()); }
-                self.wait(a["seconds"].as_f64().unwrap_or(30.0), &names)
+                self.wait(a["seconds"].as_f64().unwrap_or(30.0), &names, false)
             }
-            "steps" => { self.dull.2 = 0; self.steps(a["steps"].as_array().map_or(&[][..], |l| l)) }
+            "steps" => {
+                self.dull.2 = 0;
+                let list = a["steps"].as_array().map_or(&[][..], |l| l);
+                let done = self.steps(list)?;
+                let mut stuck = false;
+                for s in list.iter().filter(|s| s["do"] == "click") { stuck = self.tried(s); }
+                self.closer(done, stuck, list.last().unwrap_or(&Value::Null))
+            }
             _ => {
                 if self.fetch(name, a) { return self.show(FETCHED); }
                 let before = (name == "click").then(glance);
@@ -869,7 +988,8 @@ impl Computer {
                 let mut done = self.act(action, times)?;
                 if let Some(before) = before { note += self.dulled(a, &before); } else { self.dull.2 = 0; }
                 done[1]["text"] = json!(note + done[1]["text"].as_str().unwrap_or_default());
-                Ok(done)
+                let stuck = name == "click" && self.tried(a);
+                self.closer(done, stuck, a)
             }
         }
     }
@@ -883,7 +1003,7 @@ impl Computer {
             // A drag that ends where it starts is a click that is held. The controller's own click is over too soon for games.
             "click" => {
                 let target = self.point(a, "x", "y")?;
-                let hold = a["hold"].as_u64().unwrap_or(HOLD).clamp(HOLD, 10_000);
+                let hold = a["hold"].as_u64().unwrap_or(PRESS).clamp(PRESS, 10_000);
                 let note = match a["remember"].as_str().map(str::trim).filter(|n| !n.is_empty()) { Some(name) => self.remember(name, &target)?, None => String::new() };
                 Ok((json!({ "action": "drag", "from": target, "to": target, "button": a["button"].as_str().unwrap_or("left"), "duration_ms": hold, "steps": 2 }), a["count"].as_u64().unwrap_or(1).clamp(1, 3) as usize, note))
             }
@@ -922,7 +1042,7 @@ fn tools() -> Value {
     json!([
         tool("see", "Looks at the user's real screen.", json!({ "screen": { "type": "integer", "description": "1 is the main screen. Left out: the one you looked at last." } }), &[]),
         tool("click", "Clicks a point on the user's real screen.", json!({ "what": { "type": "string", "description": "What is at that point, in a few words. The user is asked with it" }, "x": x, "y": y, "button": { "type": "string", "enum": ["left", "right", "middle"] }, "count": { "type": "integer", "description": "2 for a double click" }, "hold": { "type": "integer", "description": "Milliseconds to keep the button down, up to 10000, for buttons that count on while they are held" }, "remember": { "type": "string", "description": "A name for this button, such as OK, if it will come back. wait_and_press then presses it by itself" } }), &["what", "x", "y"]),
-        tool("wait", &format!("Waits until something visibly changes in the window in front, such as a message that opens. Ends after 3 seconds in which nothing moves. {LONG}"), json!({ "seconds": seconds }), &["seconds"]),
+        tool("wait", &format!("Waits until something visibly changes in the window in front, such as a message that opens. Ends after 3 seconds without anything new, and movement that goes on all the time is not new. {LONG}"), json!({ "seconds": seconds, "through": { "type": "boolean", "description": "True to wait even if nothing new shows, for example for an install or a download" } }), &["seconds"]),
         tool("wait_and_press", &format!("Like wait, but presses remembered buttons by itself whenever they show up, and goes on waiting. A button is remembered by clicking it once with remember. {LONG}"), json!({ "seconds": seconds, "buttons": { "type": "array", "items": { "type": "string" }, "description": "Names given with remember" } }), &["seconds", "buttons"]),
         tool("steps", &format!("Does up to {STEPS} actions one after another and shows the screen once, at the end. Faster than one at a time. Every point is one in your last picture. It stops by itself and tells you where if something is not as you saw it. {LONG}"), json!({ "steps": { "type": "array", "minItems": 1, "maxItems": STEPS, "items": { "type": "object", "required": ["do"], "additionalProperties": false, "properties": {
             "do": { "type": "string", "enum": ["click", "type", "press", "scroll", "drag", "move"] }, "what": { "type": "string", "description": "For click: what is at that point, in a few words" }, "x": x, "y": y, "to_x": x, "to_y": y,
@@ -943,7 +1063,7 @@ pub fn serve(folder: PathBuf) {
     // Points are real pixels, whatever size Windows shows things at.
     unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2); }
     let buttons = load_buttons(&folder);
-    let mut computer = Computer { folder, controller: None, starting: None, seen: None, state: None, pending: None, running: running.clone(), stopped: Arc::default(), dull: (0.0, 0.0, 0), buttons };
+    let mut computer = Computer { folder, controller: None, starting: None, seen: None, state: None, pending: None, running: running.clone(), stopped: Arc::default(), dull: (0.0, 0.0, 0), tries: Tries::default(), rounds: Rounds::default(), settle: Settle::new(960), restless: 0, moving: false, buttons };
     let stop = computer.stopped.clone();
     // Requests are read here while one is carried out, so that Stop reaches it at once.
     let now: Arc<Mutex<Option<Value>>> = Arc::default();
