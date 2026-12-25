@@ -262,11 +262,20 @@ export function Turn(p: { id: string; last: boolean }) {
   const each = keyed(() => (settings.view === "folded" ? work() : []).map((i) => ({ how: "step", items: [i] })));
   const changes = createMemo(() => rest().filter((i) => i.type === "fileChange" && i.status !== "declined").flatMap((i) => i.changes));
   const files = createMemo(() => new Set(changes().map((c: any) => c.path)).size);
-  const began = createMemo(() => rest().find((i) => i.startedAtMs)?.startedAtMs ?? 0);
+  /** When each piece of work began and ended. Compacting later is one of its own, and the days before it are not work. */
+  const spans = createMemo(() => {
+    const out = new Map<string, [number, number]>();
+    for (const i of rest()) {
+      if (!i.turnId || !i.startedAtMs) continue;
+      const span = out.get(i.turnId);
+      if (!span) out.set(i.turnId, [i.startedAtMs, i.completedAtMs ?? 0]);
+      else span[1] = Math.max(span[1], i.completedAtMs ?? 0);
+    }
+    return out;
+  });
   const took = () => {
-    if (live()) return began() ? (now() - began()) / 1000 : 0;
-    const end = Math.max(0, ...rest().map((i) => i.completedAtMs ?? 0));
-    return began() && end ? (end - began()) / 1000 : 0;
+    if (live()) { const turn = current()?.turn, from = (turn ? spans().get(turn) : [...spans().values()].at(-1))?.[0]; return from ? (now() - from) / 1000 : 0; }
+    return [...spans().values()].reduce((n, [from, to]) => n + Math.max(0, to - from), 0) / 1000;
   };
   const summary = () => [took() >= 1 ? `Worked for ${clock(took())}` : "Worked", gist(work())].filter(Boolean).join(", ");
   const folded = () => settings.view === "folded";
