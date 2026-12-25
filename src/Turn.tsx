@@ -1,5 +1,5 @@
 // One request: what was asked, a single line for the work, the answer, what changed and the checker's verdict.
-import { createEffect, createMemo, createSignal, For, Match, onCleanup, Show, Switch } from "solid-js";
+import { createEffect, createMemo, createRoot, createSignal, For, type JSX, Match, onCleanup, Show, Switch, untrack } from "solid-js";
 import { Diff, fileName, openChanges, tally } from "./Changes";
 import { describe, plainCommand } from "./command";
 import { onScreen } from "./computer";
@@ -100,22 +100,53 @@ function Thought(p: { items: Item[]; open?: boolean }) {
   );
 }
 
-/** Steps in order, with neighbouring thoughts joined. Rows are keyed by their first step, so an open one stays open. */
+const same = (a: Item[], b: Item[]) => a.length === b.length && a.every((x, n) => x === b[n]);
+
+type Row = { id: string; how: string; items: () => Item[]; put: (items: Item[]) => void };
+/** Keeps the row of every first step, so an open one stays open, and only a row that got more steps is looked at again. */
+function keyed(make: () => { how: string; items: Item[] }[]) {
+  return createMemo<Row[]>((old) => {
+    const had = new Map(old.map((r) => [r.id, r]));
+    return make().map(({ how, items }) => {
+      const row = had.get(items[0].id);
+      if (row?.how === how) { row.put(items); return row; }
+      const [now, put] = createSignal(items, { equals: same });
+      return { id: items[0].id, how, items: now, put: (v) => void put(v) };
+    });
+  }, []);
+}
+
+const AT_ONCE = 60;
+/** Draws the newest rows at once and the older ones above them bit by bit, so that a long chat opens without a wait. */
+function Rows(p: { rows: Row[]; children: (r: Row) => JSX.Element }) {
+  const [many, setMany] = createSignal(AT_ONCE);
+  createEffect(() => {
+    if (p.rows.length <= many()) return;
+    const timer = setTimeout(() => setMany((n) => n + AT_ONCE), 16);
+    onCleanup(() => clearTimeout(timer));
+  });
+  // What was drawn stays, also when a new row comes.
+  let first = "";
+  const shown = createMemo(() => {
+    const all = p.rows, at = untrack(() => all.findIndex((r) => r.id === first)), from = Math.max(0, all.length - many());
+    const start = at < 0 ? from : Math.min(at, from);
+    first = all[start]?.id ?? "";
+    return start ? all.slice(start) : all;
+  });
+  return <For each={shown()}>{p.children}</For>;
+}
+
+/** Steps in order, with neighbouring thoughts joined. */
 function Steps(p: { items: Item[] }) {
-  const rows = createMemo(() => {
-    const out = new Map<string, Item[]>();
-    let run: Item[] | null = null;
+  const rows = keyed(() => {
+    const out: { how: string; items: Item[] }[] = [];
     for (const i of p.items) {
-      if (i.type === "reasoning" && run) run.push(i);
-      else out.set(i.id, i.type === "reasoning" ? (run = [i]) : ((run = null), [i]));
+      const how = i.type === "reasoning" ? "thought" : "step", last = out.at(-1);
+      if (how === "thought" && last?.how === how) last.items.push(i); else out.push({ how, items: [i] });
     }
     return out;
   });
-  return (
-    <For each={[...rows().keys()]}>{(id) => (
-      <Show when={rows().get(id)?.[0].type === "reasoning"} fallback={<Step item={rows().get(id)![0]} />}><Thought items={rows().get(id) ?? []} /></Show>
-    )}</For>
-  );
+  return <Rows rows={rows()}>{(r) => (r.how === "step" ? <Step item={r.items()[0]} /> : <Thought items={r.items()} />)}</Rows>;
 }
 
 /** What a stretch of work came to, such as "read 3 files, ran 2 commands". */
@@ -150,22 +181,15 @@ function Group(p: { items: Item[] }) {
 }
 
 function Timeline(p: { items: Item[] }) {
-  // Rows are keyed by their first step, so an open row stays open while more work arrives.
-  const rows = createMemo(() => {
-    const out = new Map<string, { how: string; items: Item[] }>();
-    let group: Item[] | null = null;
+  const rows = keyed(() => {
+    const out: { how: string; items: Item[] }[] = [];
     for (const i of p.items) {
-      const how = place(i, settings.view);
-      if (how === "group") { if (group) group.push(i); else out.set(i.id, { how, items: (group = [i]) }); }
-      if (how === "alone") { group = null; out.set(i.id, { how, items: [i] }); }
+      const how = place(i, settings.view), last = out.at(-1);
+      if (how === "group" && last?.how === how) last.items.push(i); else if (how) out.push({ how, items: [i] });
     }
     return out;
   });
-  return (
-    <For each={[...rows().keys()]}>{(id) => (
-      <Show when={rows().get(id)?.how === "alone"} fallback={<Group items={rows().get(id)?.items ?? []} />}><Step item={rows().get(id)!.items[0]} open /></Show>
-    )}</For>
-  );
+  return <Rows rows={rows()}>{(r) => (r.how === "alone" ? <Step item={r.items()[0]} open /> : <Group items={r.items()} />)}</Rows>;
 }
 
 const VERDICTS: Record<string, string> = {
@@ -199,16 +223,26 @@ function Asked(p: { text: string }) {
   );
 }
 
+/** Where each request of the open chat starts and ends. Ids are plain strings, so a finished one is never redrawn. */
+export const turns = createRoot(() => createMemo(() => {
+  const out = new Map<string, [number, number]>(), all = current()?.items ?? [];
+  let last: [number, number] | undefined;
+  all.forEach((i, n) => {
+    if (n && (i.type !== "userMessage" || isFix(i))) return;
+    if (last) last[1] = n;
+    out.set(i.id, (last = [n, all.length]));
+  });
+  return out;
+}));
+
 export function Turn(p: { id: string; last: boolean }) {
   const [open, setOpen] = createSignal(false);
   const [now, setNow] = createSignal(Date.now());
+  // A step that is added belongs to the last turn. The ones before it stay as they are.
   const items = createMemo(() => {
-    const all = current()?.items ?? [];
-    const from = all.findIndex((i) => i.id === p.id);
-    if (from < 0) return [];
-    const to = all.findIndex((i, n) => n > from && i.type === "userMessage" && !isFix(i));
-    return all.slice(from, to < 0 ? undefined : to);
-  });
+    const span = turns().get(p.id);
+    return span ? current()!.items.slice(...span) : [];
+  }, [], { equals: same });
   const prompt = () => (items()[0]?.type === "userMessage" ? items()[0] : undefined);
   const turnId = () => items().findLast((i) => i.turnId)?.turnId as string | undefined;
   const stopped = () => !!items().at(-1)?.stopped;
@@ -225,6 +259,7 @@ export function Turn(p: { id: string; last: boolean }) {
     return !live() || steps.at(-1) === found ? found : undefined;
   });
   const work = createMemo(() => rest().filter((i) => i !== answer() && i.type !== "check" && !(i.type === "reasoning" && !i.text)));
+  const each = keyed(() => (settings.view === "folded" ? work() : []).map((i) => ({ how: "step", items: [i] })));
   const changes = createMemo(() => rest().filter((i) => i.type === "fileChange" && i.status !== "declined").flatMap((i) => i.changes));
   const files = createMemo(() => new Set(changes().map((c: any) => c.path)).size);
   const began = createMemo(() => rest().find((i) => i.startedAtMs)?.startedAtMs ?? 0);
@@ -269,7 +304,7 @@ export function Turn(p: { id: string; last: boolean }) {
       <Show when={!folded()}><Timeline items={work()} /></Show>
       <Show when={folded() && (live() || work().length)}>
         <Fold class={live() ? "status live" : "status"} open={open()} onOpen={setOpen} head={<Now />}>
-          <div class="steps"><For each={work()}>{(i) => <Step item={i} />}</For></div>
+          <div class="steps"><Rows rows={each()}>{(r) => <Step item={r.items()[0]} />}</Rows></div>
         </Fold>
       </Show>
       <Show when={live() && current()!.plan.length}>

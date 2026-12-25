@@ -14,6 +14,7 @@ mod logs;
 mod relay;
 mod remote;
 mod rounds;
+mod spots;
 mod settle;
 mod tray;
 mod notify;

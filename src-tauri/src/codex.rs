@@ -200,6 +200,30 @@ sandbox = "unelevated"
         .map_err(|e| format!("could not write Tephra's settings: {e}"))
 }
 
+/// Leaves out the pictures that tools gave the model. The window never shows them, and in a long chat they are nearly all
+/// of what Codex sends when it is opened. Pictures the user attached are written another way and stay.
+fn slim(line: String) -> String {
+    const LEAST: usize = 1000;
+    let b = line.as_bytes();
+    if b.len() < LEAST { return line; }
+    let mut out = String::new();
+    let (mut kept, mut from) = (0, 0);
+    while let Some(n) = line[from..].find("\"data") {
+        let name = from + n + 5;
+        // The controller's answer is a text inside the message, where every quote has a backslash.
+        let Some(start) = ["\":\"", "\\\":\\\""].iter().find(|q| b[name..].starts_with(q.as_bytes())).map(|q| name + q.len()) else { from = name; continue };
+        let end = b[start..].iter().position(|c| matches!(c, b'"' | b'\\')).map_or(b.len(), |n| start + n);
+        if end - start >= LEAST && b[start..start + LEAST].iter().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'+' | b'/' | b'=')) {
+            out.push_str(&line[kept..start]);
+            kept = end;
+        }
+        from = end;
+    }
+    if kept == 0 { return line; }
+    out.push_str(&line[kept..]);
+    out
+}
+
 #[tauri::command(async)]
 pub fn engine_start(app: AppHandle, engine: State<Engine>, name: String, version: Option<String>, models: Value, model: String, compact: Option<u64>, computer: bool, events: Channel<String>) -> Result<(), String> {
     engine.stop(&name);
@@ -225,7 +249,7 @@ pub fn engine_start(app: AppHandle, engine: State<Engine>, name: String, version
     let stdout = child.stdout.take().unwrap();
     std::thread::spawn(move || {
         for line in BufReader::new(stdout).lines().map_while(Result::ok) {
-            if events.send(line).is_err() {
+            if events.send(slim(line)).is_err() {
                 return;
             }
         }
@@ -249,6 +273,21 @@ pub fn engine_send(engine: State<Engine>, name: String, message: String) -> Resu
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_pictures_from_tools_are_left_out() {
+        let picture = "/9j/".repeat(400);
+        let plain = |d: &str| serde_json::json!({ "result": { "content": [{ "type": "image", "data": d, "mimeType": "image/jpeg" }, { "type": "text", "text": "Screen é" }] } }).to_string();
+        let inside = |d: &str| serde_json::json!({ "content": [{ "type": "text", "text": plain(d) }] }).to_string();
+        assert_eq!(slim(plain(&picture)), plain(""));
+        // One that Codex cut short has words in the middle.
+        assert_eq!(slim(inside(&format!("{picture}…9000 tokens truncated…{picture}"))), inside(""));
+        for keep in [
+            serde_json::json!({ "content": [{ "type": "image", "url": format!("data:image/png;base64,{picture}") }] }).to_string(),
+            serde_json::json!({ "data": "word ".repeat(600), "text": format!("\"data\": {picture}") }).to_string(),
+            plain("abcd"),
+        ] { assert_eq!(slim(keep.clone()), keep); }
+    }
 
     /// Leaves the folder in place, so that a real Codex can be started on it.
     #[test]

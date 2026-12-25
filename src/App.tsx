@@ -14,7 +14,7 @@ import { Left } from "./Left";
 import { rpc } from "./bridge";
 import { settings } from "./settings";
 import { SettingsPanel } from "./SettingsPanel";
-import { Turn } from "./Turn";
+import { Turn, turns } from "./Turn";
 import { lookForUpdate } from "./update";
 import { Preview } from "./Preview";
 import { Button } from "@opencode/ui/button";
@@ -24,7 +24,7 @@ import { Composer } from "./Composer";
 import { Sidebar, Start } from "./Sidebar";
 import { TitleBar } from "./TitleBar";
 import { admit, openRemote, remote } from "./remote";
-import { type Approval, connect, current, decide, followModel, isFix, newSession, open, pollReading, pollSpeed, sentCount, state } from "./store";
+import { type Approval, connect, current, decide, followModel, newSession, open, pollReading, pollSpeed, sentCount, state } from "./store";
 
 /** A device that opened the phone's address links with the number it shows, typed here. So only one in the user's hand gets in. */
 function Knocks() {
@@ -97,7 +97,7 @@ export function App() {
     scroller.scrollBy({ top: to });
   };
   // One entry per request. Ids are plain strings, so a finished turn is never redrawn while the next one streams.
-  const turns = createMemo(() => (current()?.items ?? []).filter((i, n) => n === 0 || (i.type === "userMessage" && !isFix(i))).map((i) => i.id));
+  const ids = createMemo(() => [...turns().keys()]);
   const approvals = () => state.approvals.filter((a) => a.threadId === state.active);
 
   onMount(() => {
@@ -149,7 +149,7 @@ export function App() {
               <Start />
             }>
               <Show when={before()}><Button class="earlier" onClick={() => rpc("earlier", [])}>Show earlier messages</Button></Show>
-              <For each={turns()}>{(id, i) => <Turn id={id} last={i() === turns().length - 1} />}</For>
+              <For each={ids()}>{(id, i) => <Turn id={id} last={i() === ids().length - 1} />}</For>
               <For each={approvals()}>{(a) => <Ask a={a} />}</For>
               <Show when={current()!.error}><div class="error">{current()!.error}</div></Show>
             </Show>

@@ -4,7 +4,7 @@
 use base64::{prelude::BASE64_STANDARD, Engine};
 use image::codecs::jpeg::JpegEncoder;
 use serde_json::{json, Value};
-use crate::{closeup::{self, Tries}, rounds::{self, Act, Rounds}, settle::{self, Settle}};
+use crate::{closeup::{self, Tries}, rounds::{self, Act, Rounds}, settle::{self, Settle}, spots};
 use std::{collections::HashSet, fs, hash::{DefaultHasher, Hash, Hasher}, io::{BufRead, Write}, net::TcpListener, path::{Path, PathBuf}, process::{Child, Command, Stdio}, sync::{atomic::{AtomicBool, Ordering}, mpsc, Arc, Mutex}, thread::{sleep, JoinHandle}, time::{Duration, Instant, SystemTime}};
 use crate::patch::{change, shrink, Patch};
 use tauri::{ipc::Channel, AppHandle, Manager};
@@ -916,6 +916,7 @@ impl Computer {
     /// Several actions the model already knows, one after another, with one picture at the end.
     fn steps(&mut self, list: &[Value]) -> Result<Value, String> {
         if list.is_empty() || list.len() > STEPS { return Err(format!("Give 1 to {STEPS} steps.")); }
+        let before = self.seen.as_ref().map(|s| (s.screen, s.width as usize, s.look.clone()));
         let mut last: Option<(f64, f64)> = None;
         let mut why = String::new();
         // Whether a step that went wrong was carried out is not known, so only the ones after it are named as not done.
@@ -949,7 +950,16 @@ impl Computer {
             }
         }
         let note = if done == list.len() { format!("All {done} steps done. ") } else { format!("Did {done} of {} steps, then stopped at step {}: {why}{}", list.len(), done + 1, not_done(&list[done + unsure..])) };
-        self.show(&note)
+        let mut now = self.show(&note)?;
+        // What each click did, for a model that cannot tell it from the picture. What only showed up later was not in the last one.
+        let clicks: Vec<_> = list[..done].iter().filter(|a| a["do"] == "click" && a["later"] != true)
+            .filter_map(|a| a["x"].as_f64().zip(a["y"].as_f64())).collect();
+        if let (Some((screen, wide, look)), Some(s)) = (before, &self.seen) {
+            if screen == s.screen && wide == s.width as usize {
+                now[1]["text"] = json!(now[1]["text"].as_str().unwrap_or_default().replacen(&note, &(note.clone() + &spots::report(&look, &s.look, wide, &clicks)), 1));
+            }
+        }
+        Ok(now)
     }
 
     /// Two clicks on one spot that change nothing are enough to say so. Keys often do what a click there does not.
