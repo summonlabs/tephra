@@ -161,6 +161,15 @@ struct Computer {
 type Running = Arc<Mutex<Option<isize>>>;
 
 fn text(e: impl std::fmt::Display) -> String { e.to_string() }
+/// Names the steps that were left out. Models took a click that was skipped for one that was made.
+fn not_done(steps: &[Value]) -> String {
+    let name = |a: &Value| {
+        let word = |k: &str| a[k].as_str().filter(|s| !s.is_empty());
+        let action = word("do").unwrap_or("step");
+        match word("what").or(word("keys")).or(word("text")) { Some(on) => format!("{action} {}", on.chars().take(40).collect::<String>()), None => action.to_string() }
+    };
+    if steps.is_empty() { String::new() } else { format!("Not done: {}. ", steps.iter().map(name).collect::<Vec<_>>().join(", ")) }
+}
 fn front() -> usize { unsafe { GetForegroundWindow() as usize } }
 const OFF: &str = "Nothing was done: Use this PC is off in Tephra. The user can turn it on with Ctrl+U.";
 const FETCHED: &str = "Nothing was typed yet: that window was behind another and has now come to the front. ";
@@ -798,7 +807,8 @@ impl Computer {
         if list.is_empty() || list.len() > STEPS { return Err(format!("Give 1 to {STEPS} steps.")); }
         let mut last: Option<(f64, f64)> = None;
         let mut why = String::new();
-        let mut done = 0;
+        // Whether a step that went wrong was carried out is not known, so only the ones after it are named as not done.
+        let (mut done, mut unsure) = (0, 0);
         // Steps that belong together go to the controller at once: a click and what is typed there, or many clicks on one spot.
         while done < list.len() && why.is_empty() {
             if self.stopped.load(Ordering::Relaxed) { return Err("Stopped.".into()); }
@@ -823,11 +833,11 @@ impl Computer {
             if size == 0 { break; }
             match self.carry_all(&group) {
                 Ok(fault) if fault.is_empty() => done += size,
-                Ok(fault) => why = fault,
+                Ok(fault) => (why, unsure) = (fault, size),
                 Err(e) => why = format!("{e} "),
             }
         }
-        let note = if done == list.len() { format!("All {done} steps done. ") } else { format!("Did {done} of {} steps, then stopped at step {}: {why}", list.len(), done + 1) };
+        let note = if done == list.len() { format!("All {done} steps done. ") } else { format!("Did {done} of {} steps, then stopped at step {}: {why}{}", list.len(), done + 1, not_done(&list[done + unsure..])) };
         self.show(&note)
     }
 
