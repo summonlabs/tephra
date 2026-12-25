@@ -2,6 +2,7 @@
 import { createEffect, createMemo, createRoot, createSignal, For, type JSX, Match, onCleanup, Show, Switch, untrack } from "solid-js";
 import { Diff, fileName, openChanges, tally } from "./Changes";
 import { describe, plainCommand } from "./command";
+import { moveWords } from "./folders";
 import { onScreen } from "./computer";
 import { Markdown } from "./Markdown";
 import { Button } from "@opencode/ui/button";
@@ -241,8 +242,10 @@ export function Turn(p: { id: string; last: boolean }) {
   // A step that is added belongs to the last turn. The ones before it stay as they are.
   const items = createMemo(() => {
     const span = turns().get(p.id);
-    return span ? current()!.items.slice(...span) : [];
+    return span ? current()!.items.slice(...span).filter((i) => i.type !== "moved") : [];
   }, [], { equals: same });
+  /** Folders that got another name come from Tephra and are no part of the work. */
+  const moves = createMemo(() => { const span = turns().get(p.id); return span ? current()!.items.slice(...span).filter((i) => i.type === "moved") : []; }, [], { equals: same });
   const prompt = () => (items()[0]?.type === "userMessage" ? items()[0] : undefined);
   const turnId = () => items().findLast((i) => i.turnId)?.turnId as string | undefined;
   const stopped = () => !!items().at(-1)?.stopped;
@@ -265,7 +268,8 @@ export function Turn(p: { id: string; last: boolean }) {
   /** When each piece of work began and ended. Compacting later is one of its own, and the days before it are not work. */
   const spans = createMemo(() => {
     const out = new Map<string, [number, number]>();
-    for (const i of rest()) {
+    // The message itself is the start, so what the model reads before its first word counts too.
+    for (const i of items()) {
       if (!i.turnId || !i.startedAtMs) continue;
       const span = out.get(i.turnId);
       if (!span) out.set(i.turnId, [i.startedAtMs, i.completedAtMs ?? 0]);
@@ -277,7 +281,7 @@ export function Turn(p: { id: string; last: boolean }) {
     if (live()) { const turn = current()?.turn, from = (turn ? spans().get(turn) : [...spans().values()].at(-1))?.[0]; return from ? (now() - from) / 1000 : 0; }
     return [...spans().values()].reduce((n, [from, to]) => n + Math.max(0, to - from), 0) / 1000;
   };
-  const summary = () => [took() >= 1 ? `Worked for ${clock(took())}` : "Worked", gist(work())].filter(Boolean).join(", ");
+  const summary = () => [took() ? `Worked for ${took() < 1 ? "under 1s" : clock(took())}` : "Worked", gist(work())].filter(Boolean).join(", ");
   const folded = () => settings.view === "folded";
   // Steps opened to watch the work fold away once it is finished; opening them afterwards keeps them open.
   createEffect((was) => {
@@ -340,6 +344,7 @@ export function Turn(p: { id: string; last: boolean }) {
           <Show when={checks().length && !live()}><Badge checks={checks()} /></Show>
         </div>
       </Show>
+      <For each={moves()}>{(m) => <div class="moved" title={`${m.from}\n${m.to}`}>{moveWords(m.from, m.to)}</div>}</For>
     </section>
   );
 }

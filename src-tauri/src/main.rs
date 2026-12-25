@@ -8,6 +8,7 @@ mod codex;
 mod computer;
 mod context;
 mod engines;
+mod folders;
 mod guard;
 mod links;
 mod logs;
@@ -73,6 +74,8 @@ fn main() {
             chats::chats_root,
             chats::chat_open,
             chats::chat_close,
+            folders::folder_look,
+            folders::folder_rename,
             codex::engine_start,
             codex::engine_send,
             engines::engine_info,

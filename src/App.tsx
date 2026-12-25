@@ -7,6 +7,7 @@ import { copyCode } from "./code";
 import { plainCommand } from "./command";
 import { onScreen } from "./computer";
 import { ContextPanel } from "./ContextPanel";
+import { lookAgain } from "./folders";
 import { onNotificationClick } from "./notify";
 import { menu, panel, setMenu, setPanel } from "./panel";
 import { before } from "./sync";
@@ -107,8 +108,9 @@ export function App() {
       openRemote();
       const clocks = [setInterval(pollSpeed, 1000), setInterval(pollReading, 200), setInterval(followModel, 3000), setInterval(lookForUpdate, 6 * 3600_000)];
       lookForUpdate();
+      addEventListener("focus", lookAgain);
       const clicks = onNotificationClick((id) => state.sessions[id] && open(id));
-      onCleanup(() => { clocks.forEach(clearInterval); clicks.then((off) => off()); });
+      onCleanup(() => { removeEventListener("focus", lookAgain); clocks.forEach(clearInterval); clicks.then((off) => off()); });
     }
     // Follow new output only while the reader is at the bottom.
     const watch = new ResizeObserver(() => { if (pinned) scroller.scrollTo(0, scroller.scrollHeight); howFar(); });

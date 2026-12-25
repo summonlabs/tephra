@@ -1099,6 +1099,8 @@ fn tools() -> Value {
 
 /// Answers MCP requests, one JSON object per line, until Codex closes the pipe.
 pub fn serve(folder: PathBuf) {
+    // Codex starts this in the project folder, and Windows lets nobody rename a folder that a program sits in.
+    if std::env::set_current_dir(&folder).is_err() { let _ = std::env::set_current_dir(std::env::temp_dir()); }
     let running = Running::default();
     // Points are real pixels, whatever size Windows shows things at.
     unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2); }

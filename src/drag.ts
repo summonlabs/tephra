@@ -1,4 +1,4 @@
-// Moves a row of a list with the mouse or, after a long press, with a finger. The row follows it and the others make room.
+// Moves a row of a list, or a whole folder, with the mouse or, after a long press, with a finger. The row follows it and the others make room.
 
 /** Starts with a press on a row. `rows` are the elements in their order; `done` gets where the row was and where it went. */
 export function drag(e: PointerEvent, row: HTMLElement, rows: HTMLElement[], done: (from: number, to: number) => void) {
@@ -7,11 +7,13 @@ export function drag(e: PointerEvent, row: HTMLElement, rows: HTMLElement[], don
   const finger = e.pointerType !== "mouse", list = row.closest<HTMLElement>("nav")!;
   const startX = e.clientX, startY = e.clientY, startScroll = list.scrollTop;
   let on = false, over = false, y = startY, to = from, frame = 0;
-  let tops: number[] = [], highs: number[] = [];
+  let tops: number[] = [], highs: number[] = [], room = 0;
 
   const begin = () => {
     on = true;
     tops = rows.map((r) => r.getBoundingClientRect().top); highs = rows.map((r) => r.offsetHeight);
+    // Folders stand a little apart, so what makes room moves by that as well.
+    room = highs[from] + Math.max(0, tops[1] - tops[0] - highs[0]);
     for (const r of rows) r.classList.add(r === row ? "held" : "aside");
     document.body.classList.add("dragging");
     frame = requestAnimationFrame(turn);
@@ -26,7 +28,7 @@ export function drag(e: PointerEvent, row: HTMLElement, rows: HTMLElement[], don
     while (to < last && low > middle(to + 1)) to++;
     if (to === from) while (to > 0 && top < middle(to - 1)) to--;
     row.style.translate = `0 ${by}px`;
-    rows.forEach((r, n) => { if (n !== from) r.style.translate = n > from && n <= to ? `0 ${-highs[from]}px` : n < from && n >= to ? `0 ${highs[from]}px` : ""; });
+    rows.forEach((r, n) => { if (n !== from) r.style.translate = n > from && n <= to ? `0 ${-room}px` : n < from && n >= to ? `0 ${room}px` : ""; });
   };
   /** A long list scrolls along when the row is held at its edge. */
   const turn = () => {

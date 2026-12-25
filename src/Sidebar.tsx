@@ -15,7 +15,8 @@ import { short } from "./ContextPanel";
 import { toggle, toggleContext } from "./panel";
 import { drag } from "./drag";
 import { change, settings } from "./settings";
-import { archive, compactNow, exportSession, fork, isChat, keyOf, current, currentModel, newSession, open, pin, remove, removeAll, rename, state } from "./store";
+import { archive, compactNow, exportSession, fork, isChat, keyOf, current, currentModel, newSession, open, pin, remove, removeAll, rename, sentence, state } from "./store";
+import { renameFolder } from "./folders";
 
 const CHATS = "chats", PINNED = "pinned", ARCHIVED = "archived";
 const groupOf = (s: { id: string; cwd: string }) =>
@@ -27,15 +28,15 @@ const inOrder = (list: typeof state.sessions[string][]) => {
   const at = new Map((settings.order as string[]).map((id, n) => [id, n]));
   return [...list].sort((a, b) => (at.get(a.id) ?? -1) - (at.get(b.id) ?? -1) || b.updated - a.updated);
 };
-/** Puts one chat of a group elsewhere. The list may have changed while it was held. */
-function reorder(ids: string[], from: number, to: number, now: string[]) {
+/** Puts one chat of a group, or one folder, elsewhere. The list may have changed while it was held. */
+function reorder(ids: string[], from: number, to: number, now: string[], what: "order" | "folders" = "order") {
   const list = ids.filter((id) => now.includes(id) || id === ids[from]);
   const [moved] = ids.slice(from, from + 1), next = ids[to];
   list.splice(list.indexOf(moved), 1);
   const place = list.indexOf(next);
   list.splice(place < 0 ? list.length : place + (to > from ? 1 : 0), 0, moved);
   const group = [...now.filter((id) => !ids.includes(id)), ...list];
-  change("order", [...settings.order.filter((id: string) => !group.includes(id)), ...group]);
+  change(what, [...settings[what].filter((id: string) => !group.includes(id)), ...group]);
 }
 
 /** The ticked chats, or nothing while the list is an ordinary one. */
@@ -115,6 +116,33 @@ function Row(p: { id: string }) {
   );
 }
 
+/** The heading of a project. Its name is the name of the real folder, so changing one changes the other. */
+function Folder(p: { path: string }) {
+  const [editing, setEditing] = createSignal(false), [wrong, setWrong] = createSignal(""), [busy, setBusy] = createSignal(false);
+  const save = async (name: string) => {
+    if (!editing() || busy()) return;
+    setBusy(true); setWrong("");
+    try { await renameFolder(p.path, name.trim() || fileName(p.path)); setEditing(false); } catch (e) { setWrong(sentence(e)); }
+    setBusy(false);
+  };
+  const leave = () => { setEditing(false); setWrong(""); };
+  return (
+    <>
+      <h2 title={p.path}>
+        <Show when={editing()} fallback={<>
+          <span>{fileName(p.path)}</span>
+          <Tool icon="edit" label="Rename folder" title="Rename this folder, here and on the PC" onClick={() => setEditing(true)} />
+          <Tool icon="plus" label="New session here" onClick={() => newSession(p.path)} />
+        </>}>
+          <input value={fileName(p.path)} aria-label="Folder name" readOnly={busy()} ref={(el) => queueMicrotask(() => { el.focus(); el.select(); })} onInput={() => setWrong("")}
+            onKeyDown={(e) => { if (e.key === "Enter") save(e.currentTarget.value); if (e.key === "Escape") { e.stopPropagation(); leave(); } }} onBlur={() => { if (!busy()) leave(); }} />
+        </Show>
+      </h2>
+      <Show when={editing()}><p class="folder-note" classList={{ error: !!wrong() }}>{wrong() || "Enter renames the real folder on your PC, too."}</p></Show>
+    </>
+  );
+}
+
 export function Sidebar() {
   const [find, setFind] = createSignal("");
   const [old, setOld] = createSignal(false);
@@ -124,7 +152,11 @@ export function Sidebar() {
   });
   // Plain strings, so rows keep their place (and an open rename box) while titles and times change.
   const place = (key: string) => (key === PINNED ? 0 : key === ARCHIVED ? 2 : 1);
-  const folders = createMemo(() => [...new Set(shown().map(groupOf))].sort((a, b) => place(a) - place(b)));
+  const folders = createMemo(() => {
+    const at = new Map((settings.folders as string[]).map((key, n) => [key, n]));
+    return [...new Set(shown().map(groupOf))].sort((a, b) => place(a) - place(b) || (at.get(a) ?? -1) - (at.get(b) ?? -1));
+  });
+  const movable = () => folders().filter((key) => place(key) === 1);
   /** The chats on show, in their order. A closed archive is left out, so nothing goes that cannot be seen. */
   const seen = createMemo(() => folders().flatMap((key) => (key === ARCHIVED && !old() && !find() ? [] : inOrder(shown().filter((s) => groupOf(s) === key)).map((s) => s.id))));
   const chosen = createMemo(() => seen().filter((id) => ticked()?.has(id)));
@@ -180,21 +212,26 @@ export function Sidebar() {
           const mine = createMemo(() => inOrder(shown().filter((s) => groupOf(s) === key)));
           const hold = (e: PointerEvent & { currentTarget: HTMLElement }) => {
             const row = (e.target as Element).closest<HTMLElement>(".session");
-            if (!row || find() || ticked()) return;
+            if (find() || ticked()) return;
+            if (!row) {
+              // Its heading moves the whole folder.
+              if (place(key) !== 1 || !(e.target as Element).closest("h2") || (e.target as Element).closest("button")) return;
+              const keys = movable(), all = [...e.currentTarget.parentElement!.querySelectorAll<HTMLElement>(":scope > .folder")];
+              return drag(e, e.currentTarget, all, (a, b) => reorder(keys, a, b, movable(), "folders"));
+            }
             const ids = mine().map((s) => s.id);
             drag(e, row, [...e.currentTarget.querySelectorAll<HTMLElement>(".session")], (a, b) => reorder(ids, a, b, mine().map((s) => s.id)));
           };
           return (
-            <section onPointerDown={hold}>
+            <section classList={{ folder: place(key) === 1 }} onPointerDown={hold}>
               <Show when={place(key) === 1} fallback={
                 <h2><Show when={key === ARCHIVED} fallback={<span>Pinned</span>}>
                   <button aria-expanded={old() || !!find()} onClick={() => setOld(!old())}>Archived ({mine().length})</button>
                 </Show></h2>
               }>
-                <h2 title={key === CHATS ? state.chats : mine()[0]?.cwd}>
-                  <span>{key === CHATS ? "Chats" : fileName(mine()[0]?.cwd ?? key)}</span>
-                  <Tool icon="plus" label="New session here" onClick={() => newSession(key === CHATS ? "" : mine()[0].cwd)} />
-                </h2>
+                <Show when={key !== CHATS} fallback={<h2 title={state.chats}><span>Chats</span><Tool icon="plus" label="New session here" onClick={() => newSession("")} /></h2>}>
+                  <Folder path={mine()[0]?.cwd ?? key} />
+                </Show>
               </Show>
               <Show when={key !== ARCHIVED || old() || find()}><For each={mine().map((s) => s.id)}>{(id) => <Show when={ticked()} fallback={<Row id={id} />}><Tick id={id} range={range} /></Show>}</For></Show>
             </section>

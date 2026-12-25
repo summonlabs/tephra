@@ -15,7 +15,7 @@ const STEP = 200;
 const [reach, setReach] = createSignal(2 * STEP);
 deeds.earlier = () => void setReach((n) => n + 2 * STEP);
 /** What only this window needs to know. */
-const PRIVATE = new Set<string>([...OWN, "tray", "remote", "phone", "devices"]);
+const PRIVATE = new Set<string>([...OWN, "moved", "ids", "tray", "remote", "phone", "devices"]);
 
 /** Starts giving out parts. Returns what ends it. */
 export function share(): () => void {

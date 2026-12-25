@@ -52,6 +52,11 @@ export const DEFAULTS = {
   archived: [] as string[],
   /** Sessions in the order they were dragged into. One that is not here is new, and comes before them. */
   order: [] as string[],
+  /** The same for the folders between the pinned chats and the archive. */
+  folders: [] as string[],
+  /** Where the folder of a chat is now, if Codex knows it under another name, and the number Windows gives each folder. */
+  moved: {} as Record<string, string>,
+  ids: {} as Record<string, string>,
 };
 const saved = JSON.parse(localStorage.settings ?? "{}");
 export const [settings, put] = createStore({ ...DEFAULTS, ...saved, bar: { ...DEFAULTS.bar, ...saved.bar }, readout: { ...DEFAULTS.readout, ...saved.readout } });
@@ -59,7 +64,7 @@ export const [settings, put] = createStore({ ...DEFAULTS, ...saved, bar: { ...DE
 /** What each device keeps for itself: how the chat looks there. */
 export const OWN = ["view", "zoom", "brightness", "sidebar", "panel"] as const;
 /** What another device may not change. */
-const LOCKED = ["readout", "tray", "remote", "phone", "devices"];
+const LOCKED = ["moved", "ids", "readout", "tray", "remote", "phone", "devices"];
 const keep = (...args: any[]) => {
   (put as any)(...args);
   localStorage.settings = JSON.stringify(unwrap(settings));

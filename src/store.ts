@@ -7,6 +7,7 @@ import * as engine from "./engine";
 import { save as pickPlace } from "@tauri-apps/plugin-dialog";
 import { notify } from "./notify";
 import { onScreen } from "./computer";
+import { isThere, lookAt, remember, where } from "./folders";
 import { change, compactLimit, settings } from "./settings";
 
 export type Mode = "ask" | "auto" | "full";
@@ -20,6 +21,8 @@ export type Session = {
   tokens: number; window: number; error: string; checking: boolean; queue: Queued[]; checkTokens: number;
   /** Replaced by a session that went back a step, and kept only until that one gets a message. */
   hidden?: boolean;
+  /** Its folder is gone, and where that is now, if it only got another name. */
+  missing?: { now: string | null } | null;
 };
 
 export const [state, set] = createStore({
@@ -285,6 +288,7 @@ export async function connect() {
     if (!efforts.includes(state.effort)) chooseHere("effort", model.reasoning?.default_effort ?? "");
     set("chats", await invoke<string>("chats_root"));
     await loadSessions();
+    remember();
     // Once, and only while the start screen is still untouched.
     const last = !launched && settings.reopen && !state.active && !state.folder && !state.fresh
       && Object.values(state.sessions).filter((s) => !s.hidden && !settings.archived.includes(s.id)).sort((a, b) => b.updated - a.updated)[0]?.id;
@@ -351,7 +355,7 @@ async function loadSessions() {
   batch(() => {
     for (const t of data)
       if (!state.sessions[t.id])
-        set("sessions", t.id, { ...blank(t.id, t.cwd), title: t.name || firstLine(t.preview ?? "") || "New session", updated: t.updatedAt });
+        set("sessions", t.id, { ...blank(t.id, settings.moved[t.id] ?? t.cwd), title: t.name || firstLine(t.preview ?? "") || "New session", updated: t.updatedAt });
   });
 }
 
@@ -458,7 +462,20 @@ function withChecks(id: string, items: Item[]): Item[] {
     out.push(i);
   }
   if (prompt) flushChecks();
+  // Where a folder got another name is known by the time, as that can happen while a chat is closed.
+  for (const m of movesOf(id)) {
+    const next = out.findIndex((i) => isPrompt(i) && i.at > m.at);
+    out.splice(next < 0 ? out.length : next, 0, m);
+  }
   return out;
+}
+
+/** The times the folder of a chat changed. Codex keeps no note of them that could be shown. */
+const movesOf = (id: string): Item[] => JSON.parse(localStorage[`moves/${id}`] ?? "[]");
+export function noteMove(id: string, from: string, to: string) {
+  const old = movesOf(id), at = Date.now(), item = { id: `moved-${at}-${old.length}`, type: "moved", from, to, at };
+  localStorage[`moves/${id}`] = JSON.stringify([...old, item]);
+  if (state.sessions[id].loaded) set("sessions", id, "items", (i) => [...i, item]);
 }
 
 const running = new Map<string, string>(); // session -> its checker's thread
@@ -483,6 +500,10 @@ async function copyOf(id: string, part: { lastTurnId?: string; beforeTurnId?: st
   const items = itemsOf(r.thread), prompts = items.filter(isPrompt).length;
   const kept = JSON.parse(localStorage[`checks/${id}`] ?? "[]").filter((k: any) => k.prompt <= prompts);
   if (kept.length) localStorage[`checks/${r.thread.id}`] = JSON.stringify(kept);
+  // A copy of only the first part has only what happened until then.
+  const whole = !part.lastTurnId && !part.beforeTurnId, until = Math.max(0, ...items.map((i) => i.at ?? 0));
+  const moves = movesOf(id).filter((m) => whole || m.at <= until);
+  if (moves.length) localStorage[`moves/${r.thread.id}`] = JSON.stringify(moves);
   set("sessions", r.thread.id, { ...blank(r.thread.id, r.cwd ?? old.cwd), title, items: withChecks(r.thread.id, items), loaded: true });
   engine.request("thread/name/set", { threadId: r.thread.id, name: title }).catch(() => {});
   set("active", r.thread.id);
@@ -533,11 +554,11 @@ const loading = new Map<string, Promise<void>>();
 async function openHere(id: string) {
   set("active", id);
   const s = state.sessions[id];
-  if (s.loaded) return;
+  if (s.loaded) return void lookAt(id);
   let done!: () => void;
   loading.set(id, new Promise((r) => (done = r)));
   try {
-    const r = await engine.request("thread/resume", { threadId: id, model: state.model, modelProvider: "basalt", ...approvals() });
+    const r = await engine.request("thread/resume", { threadId: id, model: state.model, modelProvider: "basalt", ...approvals(), ...where(id) });
     set("sessions", id, { items: [...withChecks(id, itemsOf(r.thread)), ...state.sessions[id].items.filter((i) => i.local)], loaded: true });
     // Codex counts again only with the next answer; until then the log knows how full the session was.
     const size = await invoke<number>("session_size", { id }).catch(() => 0);
@@ -547,6 +568,7 @@ async function openHere(id: string) {
   } finally {
     loading.delete(id);
     done();
+    lookAt(id);
   }
 }
 
@@ -586,9 +608,11 @@ async function removeHere(id: string, shared = Object.values(state.sessions).som
   }
   if (!shared) invoke("chat_close", { path: s.cwd });
   localStorage.removeItem(`checks/${id}`);
+  localStorage.removeItem(`moves/${id}`);
   mark("pinned", id, false);
   mark("archived", id, false);
   mark("order", id, false);
+  if (settings.moved[id]) change("moved", id, undefined!);
   diffs.delete(id);
   batch(() => {
     if (state.active === id) set("active", null);
@@ -616,10 +640,15 @@ function unqueueHere(id: string, item: number) {
 }
 
 /** Start the next queued message, if nothing is running. A stop leaves the queue waiting. */
-function drain(id: string) {
+const draining = new Set<string>();
+export async function drain(id: string) {
   const s = state.sessions[id];
   if (s && !s.turn && !s.checking && compactLater.delete(id)) return void compactNowHere(id);
   if (!s || s.turn || s.checking || !s.queue.length || state.phase !== "ready") return;
+  if (draining.has(id)) return;
+  draining.add(id);
+  const there = await lookAt(id).finally(() => draining.delete(id));
+  if (!there || !state.sessions[id] || s.turn || s.checking || !s.queue.length) return;
   const next = s.queue[0];
   unqueueHere(id, next.id);
   rounds.delete(id);
@@ -659,6 +688,7 @@ async function submitHere(text: string, images: string[] = []) {
   let s = current(), made = false;
   if (!s) {
     const folder = state.folder;
+    if (folder && !(await isThere(folder))) throw "That folder is not there any more, so nothing was sent.";
     const cwd = folder || (await invoke<string>("chat_open", { name: stamp() }));
     const r = await engine.request("thread/start", {
       cwd, model: state.model, sandbox: sandbox(), ...approvals(), ...(folder ? {} : { developerInstructions: NO_FOLDER }),
@@ -669,6 +699,8 @@ async function submitHere(text: string, images: string[] = []) {
     s = state.sessions[id];
     made = true;
   }
+  // Without its folder the model would find nothing there and might start all over.
+  if (!made && !s.turn && !(await lookAt(s.id))) throw "The folder of this chat is missing, so nothing was sent.";
   // What was sent shows at once, whatever still has to start before the model gets it.
   const id = s.id;
   archiveHere(id, false);
@@ -710,7 +742,7 @@ async function send(id: string, text: string, images: string[] = [], shown = fal
         drain(id);
       }
     } else {
-      const r = await engine.request("turn/start", { threadId: id, input, model: state.model, effort: state.effort || null, ...turnPolicy() });
+      const r = await engine.request("turn/start", { threadId: id, input, model: state.model, effort: state.effort || null, ...turnPolicy(), ...where(id) });
       if (r.turn.status === "inProgress") set("sessions", id, "turn", r.turn.id);
     }
   } catch (e) {

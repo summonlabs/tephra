@@ -10,7 +10,7 @@ export async function restore() {
   // Another device has only its own look to put back.
   if (WEB) return void change(Object.fromEntries(OWN.map((k) => [k, DEFAULTS[k]])) as any);
   if (!idle()) throw "Wait until the current work is finished, or stop it.";
-  const { pinned, archived, order, ...first } = copy(DEFAULTS);
+  const { pinned, archived, order, folders, moved, ids, ...first } = copy(DEFAULTS);
   change(first);
   choose("mode", "ask");
   choose("effort", currentModel()?.reasoning?.default_effort ?? "");

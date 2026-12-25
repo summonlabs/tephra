@@ -114,6 +114,7 @@ on an RTX 5090.
 | --- | --- |
 | Shortcuts | Ctrl+D dictate, Ctrl+H hands-free, Ctrl+U use this PC, Ctrl+E File Explorer, Ctrl+F find, Alt+Up and Alt+Down jump between messages, Up earlier messages, Ctrl+N new session, Ctrl+, settings |
 | Commands | Type `/` in an empty message box: `/compact`, `/new`, `/pc`, `/numbers`, `/effort`, `/mode`, `/fork`, `/rename`, `/context`, `/export`. Tephra does them itself, so they never reach the model |
+| Projects | A project is a real folder. Drag it by its name to order the list, or click the pencil to rename it, here and on the PC. If you rename it in Windows, its chats ask before they use the new name |
 | Permissions | Ask first, Auto (works in the folder without asking) or Full |
 | While it works | Enter steers it, Tab queues a message for after, Esc stops it |
 | Chat view | From answers only to every step, in Settings |

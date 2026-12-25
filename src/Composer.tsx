@@ -7,6 +7,7 @@ import { DockShell, DockTray } from "@opencode/ui/dock-surface";
 import { Icon } from "@opencode/ui/icon";
 import { IconButton } from "@opencode/ui/icon-button";
 import { Pick, Tool } from "./parts";
+import { useFolder } from "./folders";
 import { computer, getComputer, switchComputer } from "./computer";
 import { MIC as HEARS, WEB } from "./bridge";
 import { settings } from "./settings";
@@ -193,15 +194,13 @@ export function Composer() {
     if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); send(); }
     if (e.key === "Tab" && !e.shiftKey && busy() && filled()) { e.preventDefault(); queue(); }
   };
-  const folder = async () => {
-    if (WEB) {
-      const typed = prompt("A folder on the PC, such as E:\\Projects\\my-app", state.folder)?.trim();
-      if (typed !== undefined) newSession(typed);
-      return;
-    }
-    const dir = await pickFolder({ directory: true, defaultPath: state.folder || undefined });
-    if (typeof dir === "string") newSession(dir);
+  const askFolder = async (from: string) => {
+    if (WEB) return prompt("A folder on the PC, such as E:\\Projects\\my-app", from)?.trim();
+    const dir = await pickFolder({ directory: true, defaultPath: from || undefined });
+    return typeof dir === "string" ? dir : undefined;
   };
+  const folder = async () => { const dir = await askFolder(state.folder); if (dir !== undefined) newSession(dir); };
+  const follow = (path: string | null) => { setNote(""); useFolder(current()!.id, path).catch(fail); };
 
   onMount(() => {
     const over = (e: DragEvent) => e.preventDefault();
@@ -244,6 +243,14 @@ export function Composer() {
         </div>
       </Show>
       <DockShell>
+      <Show when={current()?.missing}>{(m) => (
+        <div class="went-back no-folder">
+          <span title={[current()!.cwd, m().now].filter(Boolean).join("\n")}>{!m().now ? `The folder ${fileName(current()!.cwd)} is not there any more.`
+            : fileName(m().now!) === fileName(current()!.cwd) ? `The folder is now at ${m().now}.` : `The folder ${fileName(current()!.cwd)} is now called ${fileName(m().now!)}.`}</span>
+          <Show when={m().now}><Button size="small" variant="contrast" onClick={() => follow(null)}>Use it</Button></Show>
+          <Button size="small" onClick={async () => { const dir = await askFolder(current()!.cwd); if (dir) follow(dir); }}>Pick a folder</Button>
+        </div>
+      )}</Show>
       <Show when={canUndoEdit()}>
         <div class="went-back"><span>Editing an earlier message. What came after it leaves this chat when you send.</span><Button size="small" onClick={undoEdit}>Undo</Button></div>
       </Show>
