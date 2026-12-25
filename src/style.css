@@ -112,6 +112,7 @@ main.start { background: linear-gradient(rgb(0 0 0 / calc(1 - var(--light, .5)))
 .images { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 8px; } .images button { position: relative; } .images img { height: 64px; max-width: 140px; object-fit: cover; border-radius: 6px; } .images svg { position: absolute; top: 3px; right: 3px; background: #000; border-radius: 4px; }
 .files-found { position: absolute; bottom: calc(100% + 6px); left: 0; right: 0; z-index: 20; padding: 4px; background: #181100; border: 1px solid var(--line); border-radius: 8px; }
 .files-found > div { padding: 6px 12px; border-radius: 6px; } .files-found .at { background: var(--hover); } .files-found span { display: block; }
+.commands { max-height: min(420px, 50vh); overflow-y: auto; } .commands > div { display: flex; align-items: baseline; gap: 12px; } .commands span { flex: none; min-width: 96px; font-weight: 500; } .commands small { color: var(--dim); }
 .choice { display: block; line-height: 1.35; } .choice small { display: block; margin-top: 2px; }
 [role="option"]:has(.choice small) { height: auto !important; padding-block: 8px !important; } [role="option"]:has(.choice small) + [role="option"] { margin-top: 2px; }
 

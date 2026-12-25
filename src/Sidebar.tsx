@@ -222,7 +222,7 @@ export function Sidebar() {
   );
 }
 
-const KEYS = [["Ctrl+D", "Dictate"], ["Ctrl+H", "Hands-free"], ["Ctrl+U", "Use this PC"]];
+const KEYS = [["Ctrl+D", "Dictate"], ["Ctrl+H", "Hands-free"], ["Ctrl+U", "Use this PC"], ["/", "Commands"]];
 
 export function Start() {
   return (

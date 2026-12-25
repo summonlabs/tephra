@@ -162,6 +162,7 @@ function onEvent(method: string, p: any, id?: number | string) {
       // What was added to the work but not read before it ended never reached the model.
       if (p.turn.status !== "completed") set("sessions", t, "items", (i) => !!i.local && !!i.steers, { local: false, failed: true });
       if (compacting.delete(t)) return drain(t);
+      if (p.turn.status !== "completed" && compactLater.delete(t)) compactNowHere(t);
       if (p.turn.status === "completed") check(t).then((settled) => {
         if (!settled || !state.sessions[t]) return;
         if (!state.sessions[t].queue.length) finished(t);
@@ -311,9 +312,13 @@ export async function followModel() {
 export const restartSoon = far("restartSoon", () => set("restart", true));
 
 const compacting = new Set<string>();
-async function compactNowHere() {
-  const s = current();
-  if (!s || s.turn || s.checking) return;
+/** Sessions to compact as soon as their work is finished. */
+const compactLater = new Set<string>();
+async function compactNowHere(id = state.active) {
+  const s = id ? state.sessions[id] : undefined;
+  if (!s) return;
+  if (s.turn || s.checking) return void compactLater.add(s.id);
+  await loading.get(s.id);
   compacting.add(s.id);
   await engine.request("thread/compact/start", { threadId: s.id }).catch((e) => {
     compacting.delete(s.id);
@@ -613,6 +618,7 @@ function unqueueHere(id: string, item: number) {
 /** Start the next queued message, if nothing is running. A stop leaves the queue waiting. */
 function drain(id: string) {
   const s = state.sessions[id];
+  if (s && !s.turn && !s.checking && compactLater.delete(id)) return void compactNowHere(id);
   if (!s || s.turn || s.checking || !s.queue.length || state.phase !== "ready") return;
   const next = s.queue[0];
   unqueueHere(id, next.id);
@@ -783,7 +789,7 @@ export async function pollSpeed() {
 
 // ---- What a browser asks the window to do. In the window these are the functions themselves.
 
-export const newSession = far("newSession", newSessionHere), choose = far("choose", chooseHere), compactNow = far("compactNow", compactNowHere);
+export const newSession = far("newSession", newSessionHere), choose = far("choose", chooseHere), compactNow = far("compactNow", () => compactNowHere());
 export const fork = far("fork", forkHere), rename = far("rename", renameHere), pin = far("pin", pinHere), archive = far("archive", archiveHere);
 export const findFiles = far("findFiles", findFilesHere), enqueue = far("enqueue", enqueueHere), unqueue = far("unqueue", unqueueHere);
 export const submit = far("submit", submitHere), stop = far("stop", stopHere);

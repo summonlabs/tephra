@@ -1,6 +1,6 @@
 // The message box: text, images, @ files, and Send, Steer, Queue or Stop depending on what is running.
 import { open as pickFolder } from "@tauri-apps/plugin-dialog";
-import { createEffect, createSignal, For, Index, onCleanup, onMount, Show } from "solid-js";
+import { createEffect, createMemo, createSignal, For, Index, on, onCleanup, onMount, Show } from "solid-js";
 import { fileName } from "./Changes";
 import { Button } from "@opencode/ui/button";
 import { DockShell, DockTray } from "@opencode/ui/dock-surface";
@@ -10,14 +10,10 @@ import { Pick, Tool } from "./parts";
 import { computer, getComputer, switchComputer } from "./computer";
 import { MIC as HEARS, WEB } from "./bridge";
 import { settings } from "./settings";
+import { carryOut, MODES, type Offer, offers } from "./slash";
 import { finish, getVoice, quiet, sendSpoken, speaking, talk, voice } from "./voice";
 import { away, canSee, choose, current, currentModel, enqueue, findFiles, canUndoEdit, clearDraft, isChat, isFix, newSession, type Queued, sentence, state, stop, submit, textOf, undoEdit, unqueue } from "./store";
 
-const MODES = [
-  { value: "ask", label: "Ask first", hint: "Works in the folder, asks before going further" },
-  { value: "auto", label: "Auto", hint: "Works in the folder without asking" },
-  { value: "full", label: "Full", hint: "Any file, any command, internet, never asks" },
-];
 const LONGEST = 2048;
 const TOUCH = matchMedia("(hover: none)").matches;
 
@@ -61,7 +57,23 @@ export function Composer() {
   const reach = () => { if (!TOUCH) box.focus(); };
   const clear = () => { back = 0; setImages([]); setNote(""); setFiles(null); fill(""); };
   const fail = (e: any) => setNote(sentence(e));
+  // Commands that start with a slash. Their list closes with Esc until something else is typed.
+  const [shut, setShut] = createSignal(false);
+  const slash = createMemo<Offer[]>(() => (shut() ? [] : offers(text())));
+  createEffect(on(slash, () => setAt(0), { defer: true }));
+  const command = (words: string) => {
+    if (!carryOut(words, setNote)) return false;
+    // Pictures that wait for a message stay.
+    back = 0; setNote(""); setFiles(null); fill("");
+    return true;
+  };
+  const take = (o: Offer) => {
+    if (o.done) return void command(o.text);
+    fill(o.text);
+    box.selectionStart = box.selectionEnd = box.value.length;
+  };
   const post = () => {
+    if (command(text())) return;
     if (state.phase !== "ready" || !filled()) return;
     const words = text(), pictures = images();
     submit(words.trim(), pictures).catch((e) => {
@@ -85,6 +97,7 @@ export function Composer() {
     return true;
   };
   const queue = () => {
+    if (command(text())) return;
     if (!ready() || !busy()) return;
     enqueue(text().trim(), images());
     clear();
@@ -160,7 +173,13 @@ export function Composer() {
     if (e.isComposing) return;
     // While you speak, Enter ends the recording and Esc throws it away. Hands-free, Enter sends at once and the mic stays on.
     if (listening() && (e.key === "Enter" || e.key === "Escape")) { e.preventDefault(); return e.key === "Enter" && voice.free ? sendSpoken() : finish(e.key === "Enter"); }
-    const list = files();
+    const list = files(), found = slash();
+    if (found.length) {
+      const step = e.key === "ArrowDown" ? 1 : e.key === "ArrowUp" ? -1 : 0;
+      if (step) { e.preventDefault(); return void setAt((at() + step + found.length) % found.length); }
+      if (e.key === "Escape") { e.preventDefault(); return void setShut(true); }
+      if ((e.key === "Enter" && !e.shiftKey) || e.key === "Tab") { e.preventDefault(); return take(found[at()] ?? found[0]); }
+    }
     if (list?.length) {
       const step = e.key === "ArrowDown" ? 1 : e.key === "ArrowUp" ? -1 : 0;
       if (step) { e.preventDefault(); return void setAt((at() + step + list.length) % list.length); }
@@ -206,6 +225,15 @@ export function Composer() {
 
   return (
     <div class="composer">
+      <Show when={slash().length}>
+        <div class="files-found commands" role="listbox" aria-label="Commands">
+          <For each={slash()}>{(o, i) => (
+            <div role="option" aria-selected={i() === at()} classList={{ at: i() === at() }} onPointerEnter={() => setAt(i())} onPointerDown={(e) => { e.preventDefault(); take(o); }}>
+              <span>{o.title}</span><small>{o.hint}</small>
+            </div>
+          )}</For>
+        </div>
+      </Show>
       <Show when={files()}>
         <div class="files-found" role="listbox" aria-label="Files">
           <For each={files()} fallback={<div class="dim">{mention()?.[1] ? "No matching files" : "Type part of a file name"}</div>}>{(path, i) => (
@@ -241,9 +269,10 @@ export function Composer() {
       <textarea
         ref={box} rows={1} aria-label="Message" readOnly={speaking()}
         placeholder={busy() ? TOUCH ? "Add to the work" : "Enter steers the work, Tab queues for after" : "What should Tephra do?"}
-        onInput={(e) => { setText(e.currentTarget.value); back = 0; setNote(""); quiet(); fit(); look(); }}
+        onInput={(e) => { setShut(false); setText(e.currentTarget.value); back = 0; setNote(""); quiet(); fit(); look(); }}
         onPaste={(e) => { if (e.clipboardData?.files.length) { e.preventDefault(); add(e.clipboardData.files); } }}
-        onBlur={() => { search++; setFiles(null); }}
+        onBlur={() => { search++; setFiles(null); setShut(true); }}
+        onFocus={() => setShut(false)}
         onKeyDown={keys}
       />
       <Show when={note() || voice.problem || computer.problem}><div class="note">{note() || voice.problem || computer.problem}</div></Show>

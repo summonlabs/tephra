@@ -113,6 +113,7 @@ on an RTX 5090.
 | | |
 | --- | --- |
 | Shortcuts | Ctrl+D dictate, Ctrl+H hands-free, Ctrl+U use this PC, Ctrl+E File Explorer, Ctrl+F find, Alt+Up and Alt+Down jump between messages, Up earlier messages, Ctrl+N new session, Ctrl+, settings |
+| Commands | Type `/` in an empty message box: `/compact`, `/new`, `/pc`, `/numbers`, `/effort`, `/mode`, `/fork`, `/rename`, `/context`, `/export`. Tephra does them itself, so they never reach the model |
 | Permissions | Ask first, Auto (works in the folder without asking) or Full |
 | While it works | Enter steers it, Tab queues a message for after, Esc stops it |
 | Chat view | From answers only to every step, in Settings |
