@@ -1,11 +1,12 @@
 import { Button } from "@opencode/ui/button";
+import { Icon } from "@opencode/ui/icon";
 import { Switch } from "@opencode/ui/switch";
 import { TextInput } from "@opencode/ui/text-input";
 import { invoke, WEB } from "./bridge";
 import { createEffect, createMemo, createResource, createSignal, For, Show, type JSX } from "solid-js";
 import { Pick, SidePanel } from "./parts";
 import { PanelTabs } from "./PanelTabs";
-import { BAR, change, clampTokens, compactLimit, most, settings, VIEWS } from "./settings";
+import { CORNERS, BAR, change, clampTokens, compactLimit, most, settings, VIEWS } from "./settings";
 import { compactNow, current, currentModel, idle, restartSoon, sentence, state, useAddress } from "./store";
 import { restore } from "./restore";
 import { forget, remote, switchPhone, switchRemote } from "./remote";
@@ -18,6 +19,21 @@ const Row = (p: { name: string; hint?: string; children: JSX.Element }) => (
 const Toggle = (p: { name: string; hint?: string; on: boolean; set: (on: boolean) => void }) => (
   <Row name={p.name} hint={p.hint}><Switch checked={p.on} onChange={p.set} hideLabel>{p.name}</Switch></Row>
 );
+
+/** Which rows are open. They stay so while Tephra runs. */
+const [opened, setOpened] = createSignal<string[]>([]);
+/** One heading as a row that opens. Closed, it says in a few words how things stand. */
+function Group(p: { name: string; now?: string; children: JSX.Element }) {
+  const open = () => opened().includes(p.name);
+  return (
+    <section class="group-row" classList={{ open: open() }}>
+      <h3><button aria-expanded={open()} onClick={() => setOpened((o) => (open() ? o.filter((x) => x !== p.name) : [...o, p.name]))}>
+        <b>{p.name}</b><Show when={p.now}><small>{p.now}</small></Show><Icon name="chevron-down" />
+      </button></h3>
+      <Show when={open()}><div class="inside">{p.children}</div></Show>
+    </section>
+  );
+}
 
 /** A number to type. It is taken on Enter or when the box is left, never halfway through typing. */
 function NumberBox(p: { label: string; value: number; unit: string; set: (n: number) => void | Promise<void>; typing?: () => void }) {
@@ -48,8 +64,7 @@ function Compaction() {
     restartSoon();
   };
   return (
-    <section>
-      <h3>Compaction</h3>
+    <Group name="Compaction" now={context() ? `At ${tokens().toLocaleString("en-US")} tokens` : undefined}>
       <Show when={context()} fallback={<p class="note">Load a model in Basalt to set this.</p>}>
         <p class="note">When a session reaches this size, Codex sums it up to make room.</p>
         <div class="pair">
@@ -63,7 +78,7 @@ function Compaction() {
         </div>
         <Show when={state.restart && !idle()}><p class="note">This applies when the current work finishes.</p></Show>
       </Show>
-    </section>
+    </Group>
   );
 }
 
@@ -96,8 +111,7 @@ function ContextLength() {
 }
 
 /** Apps that run as administrator take clicks and keys only from a Tephra that does too. */
-function Admin() {
-  const [on] = createResource(() => invoke<boolean>("admin"));
+function Admin(p: { on: boolean }) {
   const [wrong, setWrong] = createSignal("");
   const set = (on: boolean) => {
     if (!idle()) return void setWrong("Tephra has to start again for this. Wait until the current work is finished, or stop it.");
@@ -106,7 +120,7 @@ function Admin() {
   };
   return (
     <>
-      <Toggle name="Run as administrator" hint="Lets the model use apps that run as administrator. Its commands get those rights too. Tephra will restart after turning this on." on={!!on()} set={set} />
+      <Toggle name="Run as administrator" hint="Lets the model use apps that run as administrator. Its commands get those rights too. Tephra will restart after turning this on." on={p.on} set={set} />
       <Show when={wrong()}><p class="error">{wrong()}</p></Show>
     </>
   );
@@ -114,8 +128,7 @@ function Admin() {
 
 function Remote() {
   return (
-    <section>
-      <h3>In the browser and on your phone</h3>
+    <Group name="In the browser and on your phone" now={!settings.remote ? "Off" : !settings.phone ? "This PC" : settings.devices.length ? `${settings.devices.length} linked` : "Phone on"}>
       <div class="card">
         <Toggle name="Local address" hint="Use Tephra from a web page or a script on this PC." on={settings.remote} set={switchRemote} />
         <Show when={remote.error}><p class="error">{remote.error}</p></Show>
@@ -129,7 +142,7 @@ function Remote() {
           <For each={settings.devices}>{(d) => <Row name={d.name} hint={`Linked ${new Date(d.since).toLocaleDateString()}`}><Button onClick={() => forget(d.id)}>Remove</Button></Row>}</For>
         </Show>
       </div>
-    </section>
+    </Group>
   );
 }
 
@@ -137,8 +150,7 @@ function Restore() {
   const [sure, setSure] = createSignal(false), [wrong, setWrong] = createSignal("");
   const go = () => { setSure(false); setWrong(""); restore().catch((e) => setWrong(sentence(e))); };
   return (
-    <section>
-      <h3>Start over</h3>
+    <Group name="Start over">
       <div class="card">
         <Row name="Original settings" hint={WEB ? "Puts the look of Tephra on this device back to how it was at first. The PC's settings stay as they are."
           : "Puts everything here back to how it was when you first opened Tephra. Your chats stay. Linked devices are removed, and Tephra restarts if it runs as administrator."}>
@@ -148,11 +160,33 @@ function Restore() {
         </Row>
         <Show when={wrong()}><p class="error">{wrong()}</p></Show>
       </div>
-    </section>
+    </Group>
+  );
+}
+
+/** The numbers in a corner of the screen. */
+function OnScreen() {
+  const [screens] = createResource(() => invoke<number[][]>("readout_screens").catch(() => []));
+  const choices = () => [
+    { value: "used", label: "The one in use" }, { value: "all", label: "All" },
+    ...((screens() ?? []).length > 1 ? screens()! : []).map(([, , w, h], n) => ({ value: String(n + 1), label: `Screen ${n + 1}, ${w} x ${h}` })),
+  ];
+  return (
+    <Group name="On-screen numbers" now={settings.readout.on ? CORNERS.find((c) => c.value === settings.readout.corner)?.label : "Off"}>
+      <div class="card">
+        <Toggle name="Show over other programs" hint="What Basalt is doing, its speed, cache, context and prefill in a corner, like a frame counter. The model does not see it, and screenshots leave it out." on={settings.readout.on} set={(v) => change("readout", "on", v)} />
+        <Show when={settings.readout.on}>
+          <Row name="Corner"><Pick label="Corner" value={settings.readout.corner} choices={CORNERS} onPick={(v) => change("readout", "corner", v)} /></Row>
+          <Row name="Screen"><Pick label="Screen" value={settings.readout.screen} choices={choices()} onPick={(v) => change("readout", "screen", v)} /></Row>
+          <Toggle name="Hide while Tephra is in front" hint="Tephra shows these numbers at the bottom left itself." on={settings.readout.aside} set={(v) => change("readout", "aside", v)} />
+        </Show>
+      </div>
+    </Group>
   );
 }
 
 export function SettingsPanel() {
+  const [admin] = createResource(() => !WEB, () => invoke<boolean>("admin").catch(() => false));
   const [wrong, setWrong] = createSignal("");
   const address = async (url: string) => {
     try { await useAddress(url); setWrong(""); } catch (e) { setWrong(sentence(e)); }
@@ -160,54 +194,48 @@ export function SettingsPanel() {
   return (
     <SidePanel label="Settings" head={<PanelTabs />}>
       <div class="files settings">
-        <section>
-          <h3>Chat</h3>
+        <Group name="Chat" now={VIEWS.find((v) => v.value === settings.view)?.label}>
           <div class="card">
           <Row name="View" hint={VIEWS.find((v) => v.value === settings.view)?.hint}><Pick label="Chat view" value={settings.view} choices={VIEWS} onPick={(v) => change("view", v)} /></Row>
           <Toggle name="Open the last chat" hint="At launch, instead of the start screen." on={settings.reopen} set={(v) => change("reopen", v)} />
           <Toggle name="Checker" hint="A second session checks finished work." on={settings.checker} set={(v) => change("checker", v)} />
           </div>
-        </section>
+        </Group>
         <Compaction />
-        <Show when={!WEB}><section>
-          <h3>Use this PC</h3>
-          <div class="card"><Admin /></div>
-        </section></Show>
-        <Show when={!WEB}><section>
-          <h3>Window</h3>
+        <Show when={!WEB}><Group name="Use this PC" now={admin() ? "As administrator" : "Not as administrator"}>
+          <div class="card"><Admin on={!!admin()} /></div>
+        </Group></Show>
+        <Show when={!WEB}><Group name="Window" now={settings.tray ? "Closes to tray" : undefined}>
           <div class="card"><Toggle name="Close to tray" hint="Closing the window leaves Tephra running beside the clock, so work goes on and your phone stays connected. Right-click its icon there to quit." on={settings.tray} set={(v) => change("tray", v)} /></div>
-        </section></Show>
+        </Group></Show>
+        <Show when={!WEB}><OnScreen /></Show>
         <Show when={!WEB}><Remote /></Show>
-        <section>
-          <h3>Bottom bar</h3>
+        <Group name="Bottom bar" now={`${BAR.filter((b) => settings.bar[b.value]).length} of ${BAR.length}`}>
           <div class="card">
           <For each={BAR}>{(b) => <Toggle name={b.label} on={settings.bar[b.value]} set={(v) => change("bar", b.value, v)} />}</For>
           </div>
-        </section>
-        <section>
-          <h3>Look</h3>
+        </Group>
+        <Group name="Look">
           <div class="card">
           <Row name="Start screen brightness"><input type="range" aria-label="Background brightness" min="0" max="100" value={settings.brightness} onInput={(e) => change("brightness", +e.currentTarget.value)} /><NumberBox label="Background brightness percent" value={settings.brightness} unit="%" set={(n) => change("brightness", Math.round(Math.min(100, n)))} /></Row>
           <Row name="Text size"><NumberBox label="Text size" value={settings.zoom} unit="%" set={(n) => change("zoom", Math.round(Math.min(200, Math.max(70, n))))} /></Row>
           </div>
-        </section>
-        <section>
-          <h3>Basalt</h3>
+        </Group>
+        <Group name="Basalt" now={wrong() ? "Address not taken" : settings.address || "This PC"}>
           <div class="card">
           <Row name="Address"><TextInput class="address" aria-label="Basalt address" placeholder="http://127.0.0.1:8080" value={settings.address} onChange={(e) => address(e.currentTarget.value)} /></Row>
           <Show when={wrong()}><p class="error">{wrong()}</p></Show>
           <ContextLength />
           </div>
-        </section>
-        <section>
-          <h3>Codex</h3>
+        </Group>
+        <Group name="Codex" now={update.step === "offer" ? `${update.latest} is out` : update.version ?? undefined}>
           <div class="card">
           <Row name={update.version ? `Version ${update.version}` : "Not installed"} hint={update.step === "offer" ? `${update.latest} is out.` : undefined}>
             <Show when={update.step === "offer"}><Button variant="contrast" onClick={runUpdate}>{update.version ? "Update" : "Get it"}</Button></Show>
             <Show when={update.canGoBack}><Button onClick={goBack}>Go back</Button></Show>
           </Row>
           </div>
-        </section>
+        </Group>
         <Restore />
       </div>
     </SidePanel>

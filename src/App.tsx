@@ -131,6 +131,25 @@ export function App() {
     if (WEB) document.documentElement.style.setProperty("zoom", `${settings.zoom / 100}`);
     else getCurrentWebview().setZoom(settings.zoom / 100).catch(() => {});
   });
+  if (!WEB) {
+    createEffect(() => { const choice = { ...settings.readout }; invoke("readout", { choice }).catch((e) => console.error(e)); });
+    // Basalt knows when it reads and writes. What the writing is, and that a tool is at work, only the chat knows.
+    const word = createMemo(() => {
+      if (!settings.readout.on) return "";
+      const s = current()?.turn ? current() : Object.values(state.sessions).find((x) => x.turn);
+      if (!s) return "";
+      const last = s.items.at(-1);
+      switch (last?.type) {
+        case "reasoning": return "Thinking";
+        case "agentMessage": return "Writing";
+        case "mcpToolCall": return last.status !== "inProgress" ? "Thinking" : last.server !== "computer" ? "Using a tool" : /^wait/.test(last.tool) ? "Waiting" : "Using the screen";
+        case "commandExecution": return last.status === "inProgress" ? "Running a command" : "Thinking";
+        case "contextCompaction": return "Compacting";
+        default: return "Thinking";
+      }
+    });
+    createEffect(() => { invoke("readout_doing", { word: word() }).catch(() => {}); });
+  }
   createEffect(() => { const on = settings.tray; if (!WEB) invoke("tray", { on }).catch((e) => console.error(e)); });
   // On a phone the list and the panels cover the chat, so choosing something uncovers it again.
   createEffect(on(() => [state.active, state.fresh, panel()], () => setMenu(false), { defer: true }));

@@ -434,7 +434,7 @@ impl Line {
 }
 
 /// Every screen as left, top, width and height on the desktop, the main one first.
-fn screens() -> Vec<[i32; 4]> {
+pub fn screens() -> Vec<[i32; 4]> {
     unsafe extern "system" fn add(monitor: HMONITOR, _: HDC, _: *mut RECT, list: LPARAM) -> i32 {
         let mut about: MONITORINFO = std::mem::zeroed();
         about.cbSize = std::mem::size_of::<MONITORINFO>() as u32;

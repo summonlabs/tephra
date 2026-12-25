@@ -11,6 +11,7 @@ mod engines;
 mod guard;
 mod links;
 mod logs;
+mod readout;
 mod relay;
 mod remote;
 mod rounds;
@@ -92,6 +93,9 @@ fn main() {
             links::explore,
             notify::notify,
             tray::tray,
+            readout::readout,
+            readout::readout_doing,
+            readout::readout_screens,
             remote::remote_start,
             remote::remote_stop,
             remote::remote_let_in,

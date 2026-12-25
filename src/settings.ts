@@ -15,12 +15,19 @@ export const BAR = [
   { value: "prefill", label: "Prefill speed" }, { value: "gpu", label: "GPU memory" },
 ] as const;
 
+export const CORNERS = [
+  { value: "top-left", label: "Top left" }, { value: "top-right", label: "Top right" },
+  { value: "bottom-left", label: "Bottom left" }, { value: "bottom-right", label: "Bottom right" },
+];
+
 export const DEFAULTS = {
   view: "folded",
   /** Which number was typed decides what stays fixed when a model with another context length is loaded. */
   compactBy: "" as "" | "percent" | "tokens",
   compactAt: 0,
   bar: { speed: true, cache: true, context: true, prefill: true, gpu: false },
+  /** The numbers in a corner of the screen, over other programs. `screen` is "used", "all" or a number. */
+  readout: { on: false, corner: "top-right", screen: "used", aside: false },
   checker: false,
   /** Opens the session used last instead of the start screen. */
   reopen: false,
@@ -47,12 +54,12 @@ export const DEFAULTS = {
   order: [] as string[],
 };
 const saved = JSON.parse(localStorage.settings ?? "{}");
-export const [settings, put] = createStore({ ...DEFAULTS, ...saved, bar: { ...DEFAULTS.bar, ...saved.bar } });
+export const [settings, put] = createStore({ ...DEFAULTS, ...saved, bar: { ...DEFAULTS.bar, ...saved.bar }, readout: { ...DEFAULTS.readout, ...saved.readout } });
 
 /** What each device keeps for itself: how the chat looks there. */
 export const OWN = ["view", "zoom", "brightness", "sidebar", "panel"] as const;
 /** What another device may not change. */
-const LOCKED = ["tray", "remote", "phone", "devices"];
+const LOCKED = ["readout", "tray", "remote", "phone", "devices"];
 const keep = (...args: any[]) => {
   (put as any)(...args);
   localStorage.settings = JSON.stringify(unwrap(settings));
