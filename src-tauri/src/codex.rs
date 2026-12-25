@@ -34,13 +34,16 @@ const INSTRUCTIONS: &str = "You are a coding agent in Tephra, working with the u
 const TOOL_NOTES: &str = " In exec scripts only what is passed to text(...) comes back.";
 const WINDOWS_NOTES: &str = " Commands run in Windows PowerShell 5.1, where && and || are errors, and where 2>&1 or 2>$null on a \
 program such as git or npm gives exit code 1 for any warning.";
-const NO_SCREEN: &str = " Use this PC is off, so you cannot see or use the user's screen. The user turns it on with Ctrl+U.";
-/// Older notes in a session may say that the tools are gone, and every summary carries that on.
-const SCREEN: &str = " Use this PC is on: the mcp__computer tools see and use the user's screen now, whatever earlier messages say. \
+/// The user's own rule: a model once drove a game with scripts of its own, slowly and badly, while the tools were off.
+const NO_SCRIPTS: &str = " Never write or run scripts or programs of your own for clicks, keys, the mouse or pictures of the screen.";
+const NO_SCREEN: &str = " You cannot see or use the user's screen here. If a request needs it, say so and stop: the user can turn on Use this PC with Ctrl+U.";
+/// The tools are there whether the switch is on or off, so it works in the middle of a piece of work.
+const SCREEN: &str = " Only the mcp__computer tools see and use the user's screen, whatever earlier messages say. They work while Use this PC \
+is on. The user can switch it at any moment with Ctrl+U; while it is off the tools answer that, and then you say so and stop. \
 You run in the window titled Tephra, and its Stop button ends your work.";
 
 fn instructions(screen: bool) -> String {
-    [INSTRUCTIONS, TOOL_NOTES, if cfg!(windows) { WINDOWS_NOTES } else { "" }, if screen { SCREEN } else { NO_SCREEN }].concat()
+    [INSTRUCTIONS, TOOL_NOTES, if cfg!(windows) { WINDOWS_NOTES } else { "" }, if screen { SCREEN } else { NO_SCREEN }, NO_SCRIPTS].concat()
 }
 
 /// The user's own Codex. The native program inside an npm install starts faster than its Node wrapper.
@@ -255,7 +258,7 @@ mod tests {
         let models = json!({ "data": [{ "id": "m", "architecture": { "input_modalities": ["text", "image"] }, "reasoning": { "supported_efforts": ["low"], "default_effort": "low" } }] });
         write_home(&home, &models, "m", None, None).unwrap();
         assert!(!fs::read_to_string(home.join("config.toml")).unwrap().contains("mcp_servers"));
-        let told = || fs::read_to_string(home.join("catalog.json")).unwrap().contains("press Ctrl+U");
+        let told = || fs::read_to_string(home.join("catalog.json")).unwrap().contains("You cannot see or use the user's screen here");
         assert!(told());
         write_home(&home, &models, "m", Some(50_000), Some(Path::new("C:\\a b\\c"))).unwrap();
         assert!(!told());

@@ -34,6 +34,21 @@ pub fn computer_ready(app: AppHandle) -> Result<bool, String> {
     Ok(folder(&app)?.join(PROGRAM).is_file())
 }
 
+/// The switch is a file, which the tools look for before every action. It lies beside the controller's folder, as a new
+/// version replaces that one.
+fn switch(folder: &Path) -> PathBuf { folder.with_file_name("on") }
+
+/// Turns the tools on or off, at once and for every session.
+#[tauri::command(async)]
+pub fn computer_switch(app: AppHandle, on: bool) -> Result<(), String> {
+    let file = switch(&folder(&app)?);
+    if on {
+        fs::create_dir_all(file.parent().unwrap()).and_then(|_| fs::write(&file, "")).map_err(|e| format!("Use this PC could not be turned on: {e}"))
+    } else if file.exists() {
+        fs::remove_file(&file).map_err(|e| format!("Use this PC could not be turned off: {e}"))
+    } else { Ok(()) }
+}
+
 /// Fetches NVIDIA's controller once, checks it, and keeps the part that sees and uses the screen with its licences.
 #[tauri::command(async)]
 pub fn computer_download(app: AppHandle, progress: Channel<[u64; 2]>) -> Result<(), String> {
@@ -135,6 +150,7 @@ type Running = Arc<Mutex<Option<isize>>>;
 
 fn text(e: impl std::fmt::Display) -> String { e.to_string() }
 fn front() -> usize { unsafe { GetForegroundWindow() as usize } }
+const OFF: &str = "Nothing was done: Use this PC is off in Tephra. Tell the user to turn it on with Ctrl+U, and stop there. Never do it with scripts of your own.";
 const FETCHED: &str = "Nothing was typed yet: that window was behind another and has now come to the front. ";
 /// The open windows a user can see or has minimized, the front one first.
 fn windows() -> Vec<usize> {
@@ -670,6 +686,7 @@ impl Computer {
         let (mut presses, mut idle, mut last): (Vec<&str>, usize, Option<(i32, i32)>) = (vec![], 0, None);
         let why = loop {
             if self.stopped.load(Ordering::Relaxed) { return Err("Stopped.".into()); }
+            if !switch(&self.folder).exists() { return Err(OFF.into()); }
             if began.elapsed() >= limit { break "the time was up"; }
             let (window, now) = glance();
             if window != first { break "another window came to the front"; }
@@ -770,6 +787,7 @@ impl Computer {
         // Steps that belong together go to the controller at once: a click and what is typed there, or many clicks on one spot.
         while done < list.len() && why.is_empty() {
             if self.stopped.load(Ordering::Relaxed) { return Err("Stopped.".into()); }
+            if !switch(&self.folder).exists() { return Err(OFF.into()); }
             let (mut group, mut size, mut note) = (vec![], 0, String::new());
             for a in &list[done..] {
                 let at = a["x"].as_f64().zip(a["y"].as_f64());
@@ -928,7 +946,7 @@ pub fn serve(folder: PathBuf) {
             "tools/call" => {
                 computer.stopped.store(false, Ordering::Relaxed);
                 *now.lock().unwrap() = Some(id.clone());
-                let done = computer.run(p["name"].as_str().unwrap_or_default(), &p["arguments"]);
+                let done = if switch(&computer.folder).exists() { computer.run(p["name"].as_str().unwrap_or_default(), &p["arguments"]) } else { Err(OFF.into()) };
                 *now.lock().unwrap() = None;
                 Ok(match done {
                     Ok(content) => json!({ "content": content }),

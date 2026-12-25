@@ -202,7 +202,9 @@ const answer = (yes: boolean) => ({ action: yes ? "accept" : "decline", content:
 function onRequest(method: string, p: any, id: number | string) {
   if (method === "mcpServer/elicitation/request" && p.serverName === "computer" && p._meta?.codex_approval_kind === "mcp_tool_call") {
     const { tool_name: tool, tool_params: args } = p._meta, title = state.sessions[p.threadId]?.title;
-    if (!settings.computer || title === undefined) return engine.reply(id, answer(false));
+    if (title === undefined) return engine.reply(id, answer(false));
+    // With the switch off the tool itself does nothing, and tells the model why.
+    if (!settings.computer) return engine.reply(id, answer(true));
     if (state.mode !== "ask" || trusted.has(p.threadId)) return engine.reply(id, answer(true));
     set("approvals", (a) => [...a, { id, kind: "computer" as const, threadId: p.threadId, itemId: "", tool, args }]);
     return notify(p.threadId, `Needs you: ${title}`, `${onScreen(tool, args)}?`);
@@ -229,7 +231,9 @@ function decideHere(a: Approval, decision: "accept" | "acceptForSession" | "decl
 
 const seesImages = (m: any) => !!m?.architecture?.input_modalities?.includes("image");
 export const canSee = () => seesImages(currentModel());
-const usesComputer = () => settings.computer && canSee();
+/** Whether Codex was started with the screen tools. The user's switch is in the tools themselves. */
+let tools = false;
+export const hasTools = () => tools && canSee();
 
 export const loadedModel = (list: any) => (list.data ?? []).find((m: any) => m.status?.value === "loaded");
 
@@ -255,7 +259,9 @@ export async function connect() {
     if (!model) throw "Waiting for Basalt to finish loading a model.";
     set("restart", false);
     hands.clear();
-    await engine.start(list, model.id, onEvent, null, compactLimit(model.context_length ?? 0), settings.computer && seesImages(model));
+    tools = seesImages(model) && (await invoke<boolean>("computer_ready").catch(() => false));
+    await invoke("computer_switch", { on: settings.computer && tools });
+    await engine.start(list, model.id, onEvent, null, compactLimit(model.context_length ?? 0), tools);
     for (const s of Object.values(state.sessions)) set("sessions", s.id, { turn: null, loaded: false, checking: false });
     set({ phase: "ready", message: "", models: list.data, model: model.id, approvals: [] });
     const efforts: string[] = model.reasoning?.supported_efforts ?? [];
@@ -330,7 +336,7 @@ async function loadSessions() {
 
 /** "never" also refuses every click. This asks for nothing but those, and onRequest then says yes. */
 const ONLY_SCREEN = { granular: { sandbox_approval: false, rules: false, skill_approval: false, request_permissions: false, mcp_elicitations: true } };
-const approvals = () => ({ approvalPolicy: state.mode === "ask" ? "on-request" : usesComputer() ? ONLY_SCREEN : "never" });
+const approvals = () => ({ approvalPolicy: state.mode === "ask" ? "on-request" : hasTools() ? ONLY_SCREEN : "never" });
 const sandbox = () => (state.mode === "full" ? "danger-full-access" : "workspace-write");
 const turnPolicy = () => ({
   ...approvals(),
@@ -373,7 +379,7 @@ async function check(id: string): Promise<boolean> {
   let thread = "";
   try {
     const r = await engine.request("thread/start", {
-      cwd: s.cwd, model: state.model, sandbox: sandbox(), approvalPolicy: "never", ephemeral: true, ...(usesComputer() ? { config: { "mcp_servers.computer.enabled": false } } : {}), developerInstructions: CHECKER,
+      cwd: s.cwd, model: state.model, sandbox: sandbox(), approvalPolicy: "never", ephemeral: true, ...(hasTools() ? { config: { "mcp_servers.computer.enabled": false } } : {}), developerInstructions: CHECKER,
     });
     thread = r.thread.id;
     const text = await new Promise<string>((done, fail) => {
@@ -608,7 +614,7 @@ const stamp = () => {
 const hands = new Map<string, boolean>();
 const waitingForHands: (() => void)[] = [];
 async function haveHands(id: string) {
-  if (!usesComputer()) return;
+  if (!settings.computer || !hasTools()) return;
   for (const end = Date.now() + 20_000; !hands.has(id) && Date.now() < end;)
     await new Promise<void>((r) => { waitingForHands.push(r); setTimeout(r, 500); });
   if (hands.get(id)) return;

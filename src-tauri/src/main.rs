@@ -56,6 +56,7 @@ fn main() {
             admin::admin,
             admin::set_admin,
             computer::computer_ready,
+            computer::computer_switch,
             computer::computer_download,
             computer::computer_step_back,
             context::basalt_context,

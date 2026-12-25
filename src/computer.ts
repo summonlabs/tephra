@@ -2,23 +2,25 @@
 import { Channel, far, invoke } from "./bridge";
 import { createStore } from "solid-js/store";
 import { change, settings } from "./settings";
-import { connect, idle, restartSoon, sentence } from "./store";
+import { connect, hasTools, idle, restartSoon, sentence } from "./store";
 
 export const [computer, set] = createStore({ stage: "" as "" | "offer" | "download", done: 0, total: 0, problem: "" });
 
-/** Codex learns about its tools only when it starts. */
-function use(on: boolean) {
+/** The tools look at the switch before every action, so it works at once, also in the middle of a piece of work. */
+async function use(on: boolean) {
+  await invoke("computer_switch", { on });
   change("computer", on);
-  if (idle()) connect(); else restartSoon();
+  // Only after the first download does Codex still have to learn about the tools, which it does when it starts.
+  if (on && !hasTools()) { if (idle()) connect(); else restartSoon(); }
 }
 
 export const switchComputer = far("switchComputer", async () => {
   set("problem", "");
-  if (settings.computer) return use(false);
+  if (settings.computer) return use(false).catch((e) => set("problem", sentence(e)));
   if (computer.stage === "offer") return set("stage", "");
   if (computer.stage) return;
   try {
-    if (await invoke<boolean>("computer_ready")) use(true); else set("stage", "offer");
+    if (await invoke<boolean>("computer_ready")) await use(true); else set("stage", "offer");
   } catch (e) {
     set("problem", sentence(e));
   }
@@ -30,7 +32,7 @@ export const getComputer = far("getComputer", async () => {
   progress.onmessage = ([done, total]) => set({ done, total });
   try {
     await invoke("computer_download", { progress });
-    use(true);
+    await use(true);
   } catch (e) {
     set("problem", sentence(e));
   }
