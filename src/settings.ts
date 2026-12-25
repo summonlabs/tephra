@@ -43,6 +43,8 @@ export const DEFAULTS = {
   /** Sessions kept at the top of the list, and those folded away at its end. */
   pinned: [] as string[],
   archived: [] as string[],
+  /** Sessions in the order they were dragged into. One that is not here is new, and comes before them. */
+  order: [] as string[],
 };
 const saved = JSON.parse(localStorage.settings ?? "{}");
 export const [settings, put] = createStore({ ...DEFAULTS, ...saved, bar: { ...DEFAULTS.bar, ...saved.bar } });

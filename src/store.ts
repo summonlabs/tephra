@@ -556,7 +556,7 @@ async function renameHere(id: string, title: string) {
   });
 }
 
-const mark = (list: "pinned" | "archived", id: string, on: boolean) => {
+const mark = (list: "pinned" | "archived" | "order", id: string, on: boolean) => {
   if (on !== settings[list].includes(id)) change(list, on ? [...settings[list], id] : settings[list].filter((x: string) => x !== id));
 };
 function pinHere(id: string, on: boolean) {
@@ -583,6 +583,7 @@ async function removeHere(id: string, shared = Object.values(state.sessions).som
   localStorage.removeItem(`checks/${id}`);
   mark("pinned", id, false);
   mark("archived", id, false);
+  mark("order", id, false);
   diffs.delete(id);
   batch(() => {
     if (state.active === id) set("active", null);
@@ -680,6 +681,7 @@ async function submitHere(text: string, images: string[] = []) {
   if (back?.now !== s.id || state.sessions[s.id].error) return;
   // The new message is in, so the session it replaces leaves the list. Codex keeps it among its archived ones.
   setRewound(null);
+  if (settings.order.includes(back.before)) change("order", settings.order.map((x: string) => (x === back.before ? back.now : x)));
   if (settings.pinned.includes(back.before)) { mark("pinned", back.before, false); mark("pinned", back.now, true); }
   await engine.request("thread/archive", { threadId: back.before }).then(() => set("sessions", back.before, undefined!), () => set("sessions", back.before, "hidden", false));
 }

@@ -13,13 +13,30 @@ import { Edge, Tool } from "./parts";
 import { UpdateNotice } from "./UpdateNotice";
 import { short } from "./ContextPanel";
 import { toggle, toggleContext } from "./panel";
-import { settings } from "./settings";
+import { drag } from "./drag";
+import { change, settings } from "./settings";
 import { archive, compactNow, exportSession, fork, isChat, keyOf, current, currentModel, newSession, open, pin, remove, removeAll, rename, state } from "./store";
 
 const CHATS = "chats", PINNED = "pinned", ARCHIVED = "archived";
 const groupOf = (s: { id: string; cwd: string }) =>
   settings.archived.includes(s.id) ? ARCHIVED : settings.pinned.includes(s.id) ? PINNED : isChat(s.cwd) ? CHATS : keyOf(s.cwd);
 const recent = createMemo(() => Object.values(state.sessions).filter((s) => !s.hidden).sort((a, b) => b.updated - a.updated));
+
+/** The newest first, but those that were dragged keep the order they were given. */
+const inOrder = (list: typeof state.sessions[string][]) => {
+  const at = new Map((settings.order as string[]).map((id, n) => [id, n]));
+  return [...list].sort((a, b) => (at.get(a.id) ?? -1) - (at.get(b.id) ?? -1) || b.updated - a.updated);
+};
+/** Puts one chat of a group elsewhere. The list may have changed while it was held. */
+function reorder(ids: string[], from: number, to: number, now: string[]) {
+  const list = ids.filter((id) => now.includes(id) || id === ids[from]);
+  const [moved] = ids.slice(from, from + 1), next = ids[to];
+  list.splice(list.indexOf(moved), 1);
+  const place = list.indexOf(next);
+  list.splice(place < 0 ? list.length : place + (to > from ? 1 : 0), 0, moved);
+  const group = [...now.filter((id) => !ids.includes(id)), ...list];
+  change("order", [...settings.order.filter((id: string) => !group.includes(id)), ...group]);
+}
 
 /** The ticked chats, or nothing while the list is an ordinary one. */
 const [ticked, setTicked] = createSignal<Set<string> | null>(null);
@@ -109,7 +126,7 @@ export function Sidebar() {
   const place = (key: string) => (key === PINNED ? 0 : key === ARCHIVED ? 2 : 1);
   const folders = createMemo(() => [...new Set(shown().map(groupOf))].sort((a, b) => place(a) - place(b)));
   /** The chats on show, in their order. A closed archive is left out, so nothing goes that cannot be seen. */
-  const seen = createMemo(() => folders().flatMap((key) => (key === ARCHIVED && !old() && !find() ? [] : shown().filter((s) => groupOf(s) === key).map((s) => s.id))));
+  const seen = createMemo(() => folders().flatMap((key) => (key === ARCHIVED && !old() && !find() ? [] : inOrder(shown().filter((s) => groupOf(s) === key)).map((s) => s.id))));
   const chosen = createMemo(() => seen().filter((id) => ticked()?.has(id)));
   const range = (to: string) => {
     const [a, b] = [seen().indexOf(from), seen().indexOf(to)].sort((x, y) => x - y);
@@ -160,9 +177,15 @@ export function Sidebar() {
       </Show>
       <nav>
         <For each={folders()} fallback={<Show when={find()}><div class="dim none">No sessions match.</div></Show>}>{(key) => {
-          const mine = createMemo(() => shown().filter((s) => groupOf(s) === key));
+          const mine = createMemo(() => inOrder(shown().filter((s) => groupOf(s) === key)));
+          const hold = (e: PointerEvent & { currentTarget: HTMLElement }) => {
+            const row = (e.target as Element).closest<HTMLElement>(".session");
+            if (!row || find() || ticked()) return;
+            const ids = mine().map((s) => s.id);
+            drag(e, row, [...e.currentTarget.querySelectorAll<HTMLElement>(".session")], (a, b) => reorder(ids, a, b, mine().map((s) => s.id)));
+          };
           return (
-            <section>
+            <section onPointerDown={hold}>
               <Show when={place(key) === 1} fallback={
                 <h2><Show when={key === ARCHIVED} fallback={<span>Pinned</span>}>
                   <button aria-expanded={old() || !!find()} onClick={() => setOld(!old())}>Archived ({mine().length})</button>

@@ -36,6 +36,10 @@ nav h2 { display: flex; align-items: center; justify-content: space-between; min
 nav h2 button[aria-expanded]::after { content: "▸"; margin-left: 6px; font-size: 11px; } nav h2 button[aria-expanded="true"]::after { content: "▾"; }
 .session { display: flex; align-items: center; min-height: 32px; border-radius: 6px; padding-right: 4px; }
 .session:hover, .session:focus-within { background: var(--card); } .session.on { background: var(--hover); }
+/* A chat that is dragged follows the mouse, and the others slide out of its way. */
+.session { user-select: none; -webkit-user-select: none; -webkit-touch-callout: none; } .session input { user-select: text; -webkit-user-select: text; }
+.session.aside { transition: translate .12s ease-out; } .session.held { position: relative; z-index: 2; background: linear-gradient(var(--hover), var(--hover)), #000; box-shadow: 0 4px 14px #000; }
+.dragging, .dragging * { cursor: grabbing !important; } .dragging .session:not(.held, .on) { background: none; }
 .session input { flex: 1; min-width: 0; padding: 4px 8px; background: none; } .pick { flex: 1; padding: 6px 8px; text-align: left; }
 .session .tools { opacity: 0; } .session:hover .tools, .session:focus-within .tools, .tools[data-expanded] { opacity: 1; }
 .sure { display: flex; gap: 4px; } .none { padding: 8px; } .wait { color: var(--hot); margin-right: 6px; } .working { display: inline-block; width: 14px; height: 14px; margin-right: 6px; vertical-align: -2px; }
