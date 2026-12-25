@@ -7,6 +7,7 @@ mod codex;
 mod computer;
 mod context;
 mod engines;
+mod guard;
 mod links;
 mod logs;
 mod relay;
@@ -23,6 +24,8 @@ fn main() {
     if let (Some("--computer"), Some(folder)) = (std::env::args().nth(1).as_deref(), std::env::args_os().nth(2)) {
         return computer::serve(folder.into());
     }
+    // It also does so before every command, to ask whether the command may run.
+    if std::env::args().nth(1).as_deref() == Some("--guard") { return guard::serve(); }
     let context = tauri::generate_context!();
     if tray::wake(&context.config().identifier) || admin::hand_over() {
         return;

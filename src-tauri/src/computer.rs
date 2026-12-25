@@ -150,7 +150,7 @@ type Running = Arc<Mutex<Option<isize>>>;
 
 fn text(e: impl std::fmt::Display) -> String { e.to_string() }
 fn front() -> usize { unsafe { GetForegroundWindow() as usize } }
-const OFF: &str = "Nothing was done: Use this PC is off in Tephra. Tell the user to turn it on with Ctrl+U, and stop there. Never do it with scripts of your own.";
+const OFF: &str = "Nothing was done: Use this PC is off in Tephra. The user can turn it on with Ctrl+U.";
 const FETCHED: &str = "Nothing was typed yet: that window was behind another and has now come to the front. ";
 /// The open windows a user can see or has minimized, the front one first.
 fn windows() -> Vec<usize> {

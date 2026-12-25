@@ -95,9 +95,10 @@ works through the Windows controller of [NVIDIA NOCA](https://github.com/NVIDIA/
 and needs a model that can see images. It can do several actions in one go, stops to look when something gets in the way, and
 knows a remembered button again when the window has another size. It brings the window it means to the front by itself.
 
-**Homemade screen scripts are banned.** Every model is told to use the NOCA tools and nothing else for the screen, never
-scripts of its own. Such scripts meander: the model writes one, it breaks, it writes another, and minutes go by without the
-job getting done. That is wasted work, and NVIDIA's controller already does the job.
+**Homemade screen scripts are banned, and Tephra enforces it.** Before every command, Tephra checks the command and the
+script it starts. If it clicks, types, takes a picture of the screen or reads text from pictures (OCR) by itself, Tephra
+refuses it and ends the model's turn. Such scripts meander: the model writes one, it breaks, it writes another, and minutes
+go by without the job getting done. NVIDIA's controller already does the job.
 
 It is off until you turn it on. The switch works at once, also while the model is working. In Ask first, Tephra asks before each click and key press; in Auto and Full it does not, and
 the model can then use any app. For apps that run as administrator, turn on Run as administrator in Settings; the commands

@@ -134,6 +134,12 @@ function onEvent(method: string, p: any, id?: number | string) {
     return;
   }
   const t = p?.threadId;
+  // A homemade way to the screen ends the turn, in every kind of session. The model gets no second try.
+  if (method === "hook/completed" && p.run.status === "blocked" && p.run.entries.some((e: any) => e.text.startsWith("Refused by Tephra"))) {
+    if (p.turnId) engine.request("turn/interrupt", { threadId: t, turnId: p.turnId }).catch(() => {});
+    if (state.sessions[t]) set("sessions", t, "error", "Stopped: the model tried to use the screen without NOCA.");
+    return;
+  }
   const c = checks.get(t);
   if (c) {
     if (method === "turn/started") c.turn = p.turn.id;
@@ -249,6 +255,15 @@ export function sentence(e: any) {
 export const idle = () => Object.values(state.sessions).every((s) => !s.turn && !s.checking);
 
 let connecting = false, launched = false;
+/** Codex skips a check that nobody approved, so Tephra approves its own, and does not work without it. */
+async function standGuard() {
+  const find = async () => (await engine.request("hooks/list", { cwds: [] })).data.flatMap((d: any) => d.hooks).find((h: any) => h.command?.endsWith(" --guard"));
+  const ours = await find().catch(() => null);
+  if (!ours) throw "This Codex cannot ask Tephra before a command, so Tephra does not use it. Update Codex in Settings.";
+  await engine.request("config/batchWrite", { edits: [{ keyPath: "hooks.state", value: { [ours.key]: { trusted_hash: ours.currentHash } }, mergeStrategy: "upsert" }], reloadUserConfig: true });
+  if ((await find())?.trustStatus !== "trusted") throw "Tephra's check on commands did not start.";
+}
+
 export async function connect() {
   if (connecting) return;
   connecting = true;
@@ -262,6 +277,7 @@ export async function connect() {
     tools = seesImages(model) && (await invoke<boolean>("computer_ready").catch(() => false));
     await invoke("computer_switch", { on: settings.computer && tools });
     await engine.start(list, model.id, onEvent, null, compactLimit(model.context_length ?? 0), tools);
+    await standGuard();
     for (const s of Object.values(state.sessions)) set("sessions", s.id, { turn: null, loaded: false, checking: false });
     set({ phase: "ready", message: "", models: list.data, model: model.id, approvals: [] });
     const efforts: string[] = model.reasoning?.supported_efforts ?? [];

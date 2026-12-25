@@ -31,19 +31,17 @@ impl Engine {
 
 // Only what a model cannot know by itself. How to work is left to the model.
 const INSTRUCTIONS: &str = "You are a coding agent in Tephra, working with the user on their PC.";
-const TOOL_NOTES: &str = " In exec scripts only what is passed to text(...) comes back.";
+const TOOL_NOTES: &str = " In exec scripts only what is passed to text(...) or image(...) comes back, pictures through image(...).";
 const WINDOWS_NOTES: &str = " Commands run in Windows PowerShell 5.1, where && and || are errors, and where 2>&1 or 2>$null on a \
 program such as git or npm gives exit code 1 for any warning.";
-/// The user's own rule: a model once drove a game with scripts of its own, slowly and badly, while the tools were off.
-const NO_SCRIPTS: &str = " Never write or run scripts or programs of your own for clicks, keys, the mouse or pictures of the screen.";
-const NO_SCREEN: &str = " You cannot see or use the user's screen here. If a request needs it, say so and stop: the user can turn on Use this PC with Ctrl+U.";
+const NO_SCREEN: &str = " You cannot see or use the user's screen here. The user can turn on Use this PC with Ctrl+U.";
 /// The tools are there whether the switch is on or off, so it works in the middle of a piece of work.
 const SCREEN: &str = " Only the mcp__computer tools see and use the user's screen, whatever earlier messages say. They work while Use this PC \
-is on. The user can switch it at any moment with Ctrl+U; while it is off the tools answer that, and then you say so and stop. \
+is on. The user can switch it at any moment with Ctrl+U; while it is off the tools answer that. \
 You run in the window titled Tephra, and its Stop button ends your work.";
 
 fn instructions(screen: bool) -> String {
-    [INSTRUCTIONS, TOOL_NOTES, if cfg!(windows) { WINDOWS_NOTES } else { "" }, if screen { SCREEN } else { NO_SCREEN }, NO_SCRIPTS].concat()
+    [INSTRUCTIONS, TOOL_NOTES, if cfg!(windows) { WINDOWS_NOTES } else { "" }, if screen { SCREEN } else { NO_SCREEN }].concat()
 }
 
 /// The user's own Codex. The native program inside an npm install starts faster than its Node wrapper.
@@ -184,13 +182,14 @@ memories = false
 
 [windows]
 sandbox = "unelevated"
-{computer}"#,
+{computer}{guard}"#,
         base = crate::relay::address(),
         compact = compact.map(|n| format!("model_auto_compact_token_limit = {n}\n")).unwrap_or_default(),
         // Looking needs no answer from the user; everything else asks in the way the window decides.
         computer = computer.zip(std::env::current_exe().ok()).map(|(folder, exe)| format!(
             "\n[mcp_servers.computer]\ncommand = {}\nargs = [\"--computer\", {}]\nstartup_timeout_sec = 20\ntool_timeout_sec = 150\ndefault_tools_approval_mode = \"writes\"\n",
             json!(exe.to_string_lossy()), json!(folder.to_string_lossy()))).unwrap_or_default(),
+        guard = std::env::current_exe().map(|exe| crate::guard::settings(&exe)).unwrap_or_default(),
         model = first["slug"],
         effort = first["default_reasoning_level"],
         catalog = json!(catalog.to_string_lossy()),
