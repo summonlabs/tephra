@@ -137,13 +137,17 @@ Press Ctrl+H, or the button beside the mic, to talk hands-free: the mic stays on
 ## Two mice, one PC
 
 The model can work in one window with a mouse of its own, while you do something else with yours. Tell it to play a game or use an
-app, and it takes that window and leaves the rest of your PC to you. There is no virtual machine.
+app, and it takes that window and leaves the rest of your PC to you. In a game, or in a program it has worked in this way before, Tephra
+gives it its own mouse by itself. There is no virtual machine.
 
 - **Its window can be anywhere:** on another monitor, behind your windows, or minimized. Minimize it, and it keeps running. Click it
   in the taskbar, and it is back.
 - **It has its own cursor,** in your color, with an outline and a name. It shows only where the model's window can be seen, and not in
   games unless you want it. All of it can be turned off, and the model works just the same.
+- **You can move and resize its window** while it works. The model always gets it in a picture of the same size.
 - **Tephra learns how each program takes clicks** and remembers it. Games built on SDL, for example, need them sent in another way.
+- **It notices when the model gets nowhere.** After the same useless action a few times, Tephra says so and shows a close-up of where
+  the click went. After more, it refuses that action until the model does something else.
 
 Tried with Firefox, Balatro and STONKS-9800. Programs differ, so this is what to expect:
 

@@ -4,7 +4,7 @@
 use base64::{prelude::BASE64_STANDARD, Engine};
 use image::codecs::jpeg::JpegEncoder;
 use serde_json::{json, Value};
-use crate::{closeup::{self, Tries}, quiet::{self, Way}, rounds::{self, Act, Rounds}, settle::{self, Settle}, spots};
+use crate::{closeup::{self, Tries}, quiet::{self, Way}, rounds::{Act, Rounds}, settle::{self, Settle}, spots};
 use std::{collections::{BTreeMap, HashSet}, fs, hash::{DefaultHasher, Hash, Hasher}, io::{BufRead, Write}, net::TcpListener, path::{Path, PathBuf}, process::{Child, Command, Stdio}, sync::{atomic::{AtomicBool, Ordering}, mpsc, Arc, Mutex}, thread::{sleep, JoinHandle}, time::{Duration, Instant, SystemTime}};
 use crate::patch::{change, shrink, Patch};
 use crate::{pointer, veil};
@@ -17,7 +17,7 @@ use windows_sys::Win32::{
     UI::{
         HiDpi::{SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2},
         Input::KeyboardAndMouse::{GetAsyncKeyState, SendInput, INPUT, INPUT_KEYBOARD, INPUT_MOUSE, KEYEVENTF_KEYUP, MOUSEEVENTF_LEFTUP, VK_CONTROL, VK_LBUTTON, VK_LWIN, VK_MBUTTON, VK_MENU, VK_RBUTTON, VK_SHIFT},
-        WindowsAndMessaging::{AllowSetForegroundWindow, EnumWindows, IsIconic, IsWindowVisible, ShowWindowAsync, SW_RESTORE, GetAncestor, GetClientRect, GA_ROOT, DrawIconEx, GetCursorInfo, GetCursorPos, SetCursorPos, GetForegroundWindow, GetIconInfo, CURSORINFO, CURSOR_SHOWING, DI_NORMAL, ICONINFO, MONITORINFOF_PRIMARY, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, IsWindow, SetForegroundWindow, WindowFromPoint, ASFW_ANY},
+        WindowsAndMessaging::{AllowSetForegroundWindow, GetGUIThreadInfo, GUITHREADINFO, GUI_INMOVESIZE, EnumWindows, IsIconic, IsWindowVisible, ShowWindowAsync, SW_RESTORE, GetAncestor, GetClientRect, GA_ROOT, DrawIconEx, GetCursorInfo, GetCursorPos, SetCursorPos, GetForegroundWindow, GetIconInfo, CURSORINFO, CURSOR_SHOWING, DI_NORMAL, ICONINFO, MONITORINFOF_PRIMARY, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, IsWindow, SetForegroundWindow, WindowFromPoint, ASFW_ANY},
     },
 };
 
@@ -162,7 +162,7 @@ impl From<Fault> for String { fn from(f: Fault) -> String { match f { Fault::Ref
 struct Controller { child: Child, line: Line, secrets: PathBuf, hold: Option<fs::File>, job: isize }
 
 /// What the model saw last: which screen, where it lies on the desktop, how much it was shrunk and which window was in front.
-struct Seen { screen: usize, x: f64, y: f64, width: f64, height: f64, scale: f64, front: usize, lies: [f64; 4], look: Vec<u8> }
+struct Seen { screen: usize, x: f64, y: f64, width: f64, height: f64, scale: f64, front: usize, lies: [f64; 4], place: [i32; 4], look: Vec<u8> }
 
 type Answer = Result<Value, Fault>;
 /// The window the model works in by itself, while the user goes on with their own mouse and keyboard. `last` is where its
@@ -298,6 +298,43 @@ fn not_done(steps: &[Value]) -> String {
 fn front() -> usize { unsafe { GetForegroundWindow() as usize } }
 const OFF: &str = "Nothing was done: Use this PC is off in Tephra. The user can turn it on with Ctrl+U.";
 const FETCHED: &str = "Nothing was typed yet: that window was behind another and has now come to the front. ";
+/// Where a window lies in its picture, which is always 1600 x 900, or 900 x 1600 for one that stands upright. The window is in
+/// the middle and as large as fits. A model keeps using points it remembers, and so most of them stay right when the user
+/// makes the window larger or smaller. `x` and `y` are where the picture begins on the desktop.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Frame { wide: u32, high: u32, x: f64, y: f64, scale: f64 }
+impl Frame {
+    fn around([left, top, wide, high]: [i32; 4]) -> Self {
+        let (w, h) = if high > wide { (900, 1600) } else { (1600, 900) };
+        let scale = (wide as f64 / w as f64).max(high as f64 / h as f64).max(0.01);
+        Frame { wide: w, high: h, scale, x: left as f64 - (w as f64 * scale - wide as f64) / 2.0, y: top as f64 - (h as f64 * scale - high as f64) / 2.0 }
+    }
+}
+const RESIZED: &str = "Nothing was done yet: the window was moved or has another size since your last picture, so its points no longer fit. Use the points of this picture. ";
+/// Whether the user holds a window by its title bar or its edge.
+fn dragged(window: usize) -> bool {
+    unsafe {
+        let mut about: GUITHREADINFO = std::mem::zeroed();
+        about.cbSize = std::mem::size_of::<GUITHREADINFO>() as u32;
+        let thread = GetWindowThreadProcessId(window as _, std::ptr::null_mut());
+        thread != 0 && GetGUIThreadInfo(thread, &mut about) != 0 && about.flags & GUI_INMOVESIZE != 0
+    }
+}
+const TAKEN: &str = "Nothing was done yet. Do it again with the points of this picture. ";
+/// What an action is aimed at: a point in the last picture, a window by its title, or the window in front.
+#[derive(Debug, PartialEq)]
+enum Aim<'a> { At(&'a Value), Named(String), Front }
+fn aim<'a>(name: &str, a: &'a Value) -> Option<Aim<'a>> {
+    match name {
+        "click" | "move" | "drag" | "scroll" => Some(Aim::At(a)),
+        "type" | "press" => Some(match a["window"].as_str().unwrap_or_default().trim() { "" => Aim::Front, words => Aim::Named(words.to_lowercase()) }),
+        "wait_and_press" => Some(Aim::Front),
+        "steps" => { let first = a["steps"].get(0)?; aim(first["do"].as_str().filter(|d| *d != "steps")?, first) }
+        _ => None,
+    }
+}
+/// The whole window at a point of the desktop.
+fn root(x: i32, y: i32) -> usize { unsafe { GetAncestor(WindowFromPoint(POINT { x, y }), GA_ROOT) as usize } }
 /// The open windows a user can see or has minimized, the front one first.
 fn windows() -> Vec<usize> {
     unsafe extern "system" fn note(window: HWND, list: LPARAM) -> i32 {
@@ -662,11 +699,30 @@ impl Computer {
             format!("No open window has \"{words}\" in its title. Open are: {}.", open.join("; "))
         })?;
         if ours(window) { return Err("That is Tephra itself, which belongs to the user.".into()); }
+        self.take(window, "")
+    }
+    fn take(&mut self, window: usize, note: &str) -> Result<Value, String> {
         let program = program(window);
         let way = self.ways.get(&program).copied().unwrap_or_else(|| quiet::guess(window));
         self.work = Some(Work { window, program, way, last: None, game: pointer::game(window, &path_of(window)) });
         (self.seen, self.dull, self.settle, self.restless) = (None, (0.0, 0.0, 0), Settle::new(960), 0);
-        self.show(&format!("You work in {} by yourself now, with your own mouse. {}", title(window), if way == Way::Real { BORROWS } else { "" }))
+        self.show(&format!("{note}You work in {} by yourself now, with your own mouse. {}", title(window), if way == Way::Real { BORROWS } else { "" }))
+    }
+
+    /// The window an action is meant for that the model should have for itself but has not asked for: a game, or a program it
+    /// has worked in that way before. Without this, its first clicks there would take the user's mouse.
+    fn unasked(&self, name: &str, a: &Value) -> Option<usize> {
+        if self.work.is_some() || !pointer::choice(&self.folder).own { return None; }
+        let window = match aim(name, a)? {
+            Aim::At(a) => {
+                let p = self.point(a, "x", "y").ok()?;
+                root(p["point"]["x"].as_f64()? as i32, p["point"]["y"].as_f64()? as i32)
+            }
+            Aim::Named(words) => named(&words)?,
+            Aim::Front => front(),
+        };
+        let known = self.ways.contains_key(&program(window)) || pointer::game(window, &path_of(window));
+        (window != 0 && known && !ours(window)).then_some(window)
     }
 
     /// Carries actions out in the model's window with messages, so that the user's mouse and front window stay as they are.
@@ -806,33 +862,72 @@ impl Computer {
             let (by_x, by_y) = (lies[2] / s.lies[2], lies[3] / s.lies[3]);
             lay += &format!(" It moved or changed size since your last picture. If everything in it grew or shrank with it, what was at x, y is now near x * {by_x:.3} + {:.0}, y * {by_y:.3} + {:.0}.", lies[0] - s.lies[0] * by_x, lies[1] - s.lies[1] * by_y);
         }
-        self.seen = Some(Seen { lies, screen: at, x: place[0] as f64, y: place[1] as f64, width: width as f64, height: height as f64, scale, front, look: copy(place, width as i32, height as i32) });
+        self.seen = Some(Seen { lies, place: r, screen: at, x: place[0] as f64, y: place[1] as f64, width: width as f64, height: height as f64, scale, front, look: copy(place, width as i32, height as i32) });
         Ok(json!([
             { "type": "image", "mimeType": "image/jpeg", "data": BASE64_STANDARD.encode(jpeg) },
             { "type": "text", "text": format!("Screen {} of {}, {width} x {height} pixels.{mouse}{lay} {IN_FRONT} {}", at + 1, screens.len(), title(front)) }
         ]))
     }
 
+    /// The window as the model sees it, in a picture that has the same size whatever size the window has.
+    fn framed(&self, area: [i32; 4], f: Frame) -> Result<image::RgbImage, String> {
+        let shown = self.photo(area, f.scale)?;
+        let mut whole = image::RgbImage::new(f.wide, f.high);
+        let (left, top) = ((area[0] as f64 - f.x) / f.scale, (area[1] as f64 - f.y) / f.scale);
+        image::imageops::replace(&mut whole, &shown, left.round() as i64, top.round() as i64);
+        Ok(whole)
+    }
     fn see_own(&mut self, window: usize, last: Option<(i32, i32)>) -> Result<Value, String> {
-        let area = place(window);
-        let scale = (area[2].max(area[3]) as f64 / LONGEST as f64).max(1.0);
+        if !minimized(window) { self.rest(window)?; }
         if minimized(window) {
             if !pointer::choice(&self.folder).unseen { return Err("The user has minimized the window you work in, so it shows nothing. Wait for them, or work in another window.".into()); }
             veil::hide(window, &self.folder)?;
             sleep(Duration::from_millis(400));
         }
-        let small = self.photo(area, scale)?;
+        let area = place(window);
+        let f = Frame::around(area);
+        let small = self.framed(area, f)?;
         let (width, height) = small.dimensions();
         let mut jpeg = Vec::new();
         JpegEncoder::new_with_quality(&mut jpeg, 85).encode_image(&small).map_err(text)?;
-        let mouse = last.map(|(x, y)| format!(" Your mouse is at {:.0}, {:.0}.", (x - area[0]) as f64 / scale, (y - area[1]) as f64 / scale)).unwrap_or_default();
+        let mouse = last.map(|(x, y)| format!(" Your mouse is at {:.0}, {:.0}.", (x as f64 - f.x) / f.scale, (y as f64 - f.y) / f.scale)).unwrap_or_default();
         let look = small.pixels().flat_map(|p| [p[2], p[1], p[0], 0]).collect();
         let (wide, high) = (width as f64, height as f64);
-        self.seen = Some(Seen { lies: [0.0, 0.0, wide, high], screen: 0, x: area[0] as f64, y: area[1] as f64, width: wide, height: high, scale, front: window, look });
+        self.seen = Some(Seen { lies: [0.0, 0.0, wide, high], place: area, screen: 0, x: f.x, y: f.y, width: wide, height: high, scale: f.scale, front: window, look });
         Ok(json!([
             { "type": "image", "mimeType": "image/jpeg", "data": BASE64_STANDARD.encode(jpeg) },
             { "type": "text", "text": format!("Your window by itself, {width} x {height} pixels.{mouse} {IN_FRONT} {}", title(window)) }
         ]))
+    }
+
+    /// Waits while the user drags a window or pulls at its edge. A click in the middle of that would end it, and a picture
+    /// would show a size that is gone a moment later.
+    fn rest(&self, window: usize) -> Result<(), String> {
+        if !dragged(window) { return Ok(()); }
+        let began = Instant::now();
+        while dragged(window) {
+            if self.stopped.load(Ordering::Relaxed) { return Err("Stopped.".into()); }
+            if began.elapsed() > Duration::from_secs(60) { return Err("Nothing was done: the user is moving that window. Look again in a while.".into()); }
+            sleep(Duration::from_millis(50));
+        }
+        // The program draws itself in its new size first.
+        sleep(Duration::from_millis(500));
+        Ok(())
+    }
+    /// Keeps the points of the last picture right when the window has moved since. True if they cannot be, because it has
+    /// another size now, or because they belong to a picture of the whole screen.
+    fn strayed(&mut self, aims: bool) -> Result<bool, String> {
+        let Some((window, old)) = self.seen.as_ref().map(|s| (s.front, s.place)) else { return Ok(false) };
+        if self.work.as_ref().is_some_and(|w| w.window != window) || unsafe { IsWindow(window as _) } == 0 || minimized(window) { return Ok(false); }
+        self.rest(window)?;
+        let now = place(window);
+        if (0..4).all(|n| (now[n] - old[n]).abs() <= 3) { return Ok(false); }
+        let (by_x, by_y) = (now[0] - old[0], now[1] - old[1]);
+        let Some(w) = self.work.as_mut() else { return Ok(aims && front() == window) };
+        if (now[2] - old[2]).abs() > 3 || (now[3] - old[3]).abs() > 3 { self.rounds = Rounds::default(); return Ok(true); }
+        w.last = w.last.map(|(x, y)| (x + by_x, y + by_y));
+        if let Some(s) = self.seen.as_mut() { (s.x, s.y, s.place) = (s.x + by_x as f64, s.y + by_y as f64, now); }
+        Ok(false)
     }
 
     /// Turns a point in the last picture into one on the desktop.
@@ -840,7 +935,10 @@ impl Computer {
         let s = self.seen.as_ref().ok_or("Look at the screen with see first.")?;
         let (Some(x), Some(y)) = (a[x].as_f64(), a[y].as_f64()) else { return Err(format!("{x} and {y} must be numbers.")) };
         if x < 0.0 || y < 0.0 || x >= s.width || y >= s.height { return Err(format!("That point is outside the picture, which is {} x {}.", s.width, s.height)); }
-        Ok(json!({ "point": { "space": "desktop_px", "x": (s.x + x * s.scale).round(), "y": (s.y + y * s.scale).round() } }))
+        let (to_x, to_y) = ((s.x + x * s.scale).round(), (s.y + y * s.scale).round());
+        let p = s.place;
+        if self.work.is_some() && (to_x < p[0] as f64 || to_y < p[1] as f64 || to_x >= (p[0] + p[2]) as f64 || to_y >= (p[1] + p[3]) as f64) { return Err("That point is in the black edge of the picture, beside your window.".into()); }
+        Ok(json!({ "point": { "space": "desktop_px", "x": to_x, "y": to_y } }))
     }
 
     /// The model names the window it means to type into. Keys that open or switch windows go anywhere.
@@ -1131,7 +1229,8 @@ impl Computer {
         let (wide, high) = (s.width as usize, s.height as usize);
         let now = if self.work.is_some() {
             let at = place(self.mine());
-            thin(&self.cut(at), at[2] as usize, at[3] as usize, wide, high)
+            let Ok(p) = self.framed(at, Frame::around(at)) else { return false };
+            p.pixels().flat_map(|p| [p[2], p[1], p[0], 0]).collect()
         } else {
             let Some(at) = screens().get(s.screen).copied() else { return true };
             copy(at, wide as i32, high as i32)
@@ -1153,6 +1252,7 @@ impl Computer {
         while done < list.len() && why.is_empty() {
             if self.stopped.load(Ordering::Relaxed) { return Err("Stopped.".into()); }
             if !switch(&self.folder).exists() { return Err(OFF.into()); }
+            if self.strayed(true)? { why = "the window was moved or has another size now. ".into(); break; }
             let (mut group, mut size, mut note) = (vec![], 0, String::new());
             for a in &list[done..] {
                 let at = a["x"].as_f64().zip(a["y"].as_f64());
@@ -1209,11 +1309,12 @@ impl Computer {
         let real = |n: f64| (n * s.scale).round() as i32;
         let mut near = self.photo([s.x as i32 + real(left), s.y as i32 + real(top), real(wide), real(high)], s.scale / closeup::LARGER)?;
         closeup::rule(&mut near, left, top);
+        closeup::cross(&mut near, x - left, y - top);
         let mut jpeg = Vec::new();
         JpegEncoder::new_with_quality(&mut jpeg, 88).encode_image(&near).map_err(text)?;
         let list = done.as_array_mut().ok_or("the picture is missing")?;
         list.push(json!({ "type": "image", "mimeType": "image/jpeg", "data": BASE64_STANDARD.encode(jpeg) }));
-        list.push(json!({ "type": "text", "text": format!("The second picture is a close-up of the same screen around your last click, {} times as large. The numbers on its edges are the ones of the first picture.", closeup::LARGER) }));
+        list.push(json!({ "type": "text", "text": format!("The second picture is a close-up of the same screen around your last click, {} times as large. The cross marks the point that was clicked. The numbers on its edges are the ones of the first picture.", closeup::LARGER) }));
         Ok(done)
     }
 
@@ -1226,20 +1327,28 @@ impl Computer {
     fn keep_watch(&self) { *self.watched.lock().unwrap_or_else(|e| e.into_inner()) = (self.work.as_ref().map_or(0, |w| w.window), Some(Instant::now())); }
     fn run_it(&mut self, name: &str, a: &Value) -> Result<Value, String> {
         if ["see", "work_in", "wait", "wait_and_press"].contains(&name) { return self.carry_out(name, a); }
-        let act = act(name, a);
-        if self.rounds.enough(&act) {
-            return self.show(&format!("Nothing was done: this action and the one before it brought back the same two pictures {} times each. Tephra carries them out again once something else was done. ", self.rounds.times()));
+        if self.strayed(aim(name, a).is_some_and(|m| matches!(m, Aim::At(_))))? { return self.show(RESIZED); }
+        let mut act = act(name, a);
+        if let Some(s) = &self.seen { for p in &mut act.at { *p = (p.0 / s.width, p.1 / s.height); } }
+        let (window, shows) = self.glance();
+        let seen = self.rounds.before(&act, window, &shows);
+        if seen.enough() {
+            let now = self.show(&format!("Nothing was done. {}Do something else first. ", seen.words(name == "click")))?;
+            return self.closer(now, name == "click", a);
         }
         let mut done = self.carry_out(name, a)?;
-        self.rounds.done(act, self.glance().1);
-        if self.rounds.times() >= rounds::TOLD {
-            done[1]["text"] = json!(format!("The last two actions keep bringing back the same two pictures, {} times each by now. {}", self.rounds.times(), done[1]["text"].as_str().unwrap_or_default()));
-        }
+        let (window, shows) = self.glance();
+        self.rounds.after(window, &shows);
+        let words = seen.words(name == "click");
+        // One close-up may be there already.
+        if name == "click" && !words.is_empty() && done.as_array().is_some_and(|d| d.len() < 3) { done = self.closer(done, true, a)?; }
+        if !words.is_empty() { done[1]["text"] = json!(words + done[1]["text"].as_str().unwrap_or_default()); }
         Ok(done)
     }
 
     fn carry_out(&mut self, name: &str, a: &Value) -> Result<Value, String> {
         if name != "see" && name != "wait" { self.step_back(); }
+        if let Some(window) = self.unasked(name, a) { return self.take(window, TAKEN); }
         match name {
             "see" => self.see(a["screen"].as_u64()),
             "work_in" => self.work_in(a["window"].as_str().unwrap_or_default()),
@@ -1405,6 +1514,36 @@ pub fn serve(folder: PathBuf) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_window_of_any_size_fills_the_same_picture() {
+        use super::Frame;
+        // The middle of a window is the middle of its picture, on any screen and in any size.
+        for area in [[0, 0, 3096, 1787], [3900, -200, 1192, 841], [3900, 100, 1206, 965], [10, 10, 356, 200], [-1440, 0, 1440, 2560]] {
+            let f = Frame::around(area);
+            assert_eq!((f.wide, f.high), if area[3] > area[2] { (900, 1600) } else { (1600, 900) });
+            let real = |x: f64, y: f64| ((f.x + x * f.scale).round() as i32, (f.y + y * f.scale).round() as i32);
+            let middle = real(f.wide as f64 / 2.0, f.high as f64 / 2.0);
+            assert!((middle.0 - area[0] - area[2] / 2).abs() <= 1 && (middle.1 - area[1] - area[3] / 2).abs() <= 1);
+            assert!(real(0.0, 0.0).0 <= area[0] + 1 && real(0.0, 0.0).1 <= area[1] + 1 && real(f.wide as f64, f.high as f64).0 >= area[0] + area[2] - 1);
+        }
+        // The same shape in another size: every point stays where it was.
+        let at = |a: [i32; 4], x: f64, y: f64| { let f = Frame::around(a); ((a[2] as f64 * x + a[0] as f64 - f.x) / f.scale, (a[3] as f64 * y + a[1] as f64 - f.y) / f.scale) };
+        let (one, two) = (at([0, 0, 2000, 1200], 0.3, 0.7), at([500, 90, 1000, 600], 0.3, 0.7));
+        assert!((one.0 - two.0).abs() < 0.01 && (one.1 - two.1).abs() < 0.01);
+    }
+    #[test]
+    fn an_action_says_where_it_goes() {
+        use super::{aim, json, Aim};
+        let click = json!({ "x": 5, "y": 6 });
+        assert_eq!(aim("click", &click), Some(Aim::At(&click)));
+        assert_eq!(aim("press", &json!({ "keys": "enter", "window": " Balatro " })), Some(Aim::Named("balatro".into())));
+        assert_eq!(aim("press", &json!({ "keys": "enter" })), Some(Aim::Front));
+        let list = json!({ "steps": [{ "do": "click", "x": 1, "y": 2 }, { "do": "type", "text": "a", "window": "b" }] });
+        assert_eq!(aim("steps", &list), Some(Aim::At(&list["steps"][0])));
+        for name in ["see", "wait", "work_in"] { assert_eq!(aim(name, &click), None); }
+        assert_eq!(aim("steps", &json!({ "steps": [] })), None);
+    }
+
     use super::*;
     use windows_sys::Win32::UI::WindowsAndMessaging::{SetWindowPos, HWND_TOPMOST, SWP_NOACTIVATE, SWP_SHOWWINDOW};
     /// Needs the controller in a folder of its own, named by CONTROLLER. It only starts it and uses nothing.

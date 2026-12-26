@@ -43,6 +43,13 @@ fn number(p: &mut RgbImage, x: i32, y: i32, n: i64) {
         }
     }
 }
+/// Marks the point that was clicked. The middle stays free, so that what is there can be seen.
+pub fn cross(p: &mut RgbImage, x: f64, y: f64) {
+    let (x, y) = ((x * LARGER) as i32, (y * LARGER) as i32);
+    for (grow, colour) in [(2, Rgb([0, 0, 0])), (0, Rgb([0, 255, 0]))] {
+        for n in 8..34 { for (i, j) in [(n, 0), (-n, 0), (0, n), (0, -n)] { dot(p, x + i - 1 - grow, y + j - 1 - grow, 3 + 2 * grow, colour); } }
+    }
+}
 /// Marks every 20 points across and every 10 down. `left` and `top` are where the close-up begins in the big picture.
 pub fn rule(p: &mut RgbImage, left: f64, top: f64) {
     let marks = |from: f64, shows: f64, step: i64| { let first = (from / step as f64).ceil() as i64 * step; (first..(from + shows) as i64 + 1).step_by(step as usize) };

@@ -1,49 +1,165 @@
-//! Notices when a model goes in circles: two actions in turn that keep bringing back the same two pictures. The model
-//! looks at one picture at a time and cannot see that.
+//! Notices when a model gets nowhere, whatever it does and in whatever program: the same action from the same state again
+//! and again, several actions that change nothing, or steps that undo each other. The model looks at one picture at a time
+//! and cannot see that.
+//!
+//! Measured on 273 recorded actions in Balatro: apart from the few patches that move by themselves, a window in which
+//! nothing happened is exactly the same, 53 clicks in a row.
 use std::{collections::VecDeque, time::{Duration, Instant}};
 
-/// So many times each picture has to come back before the model is told, and before the actions are no longer carried out.
-pub const TOLD: usize = 3;
-pub const ENOUGH: usize = 6;
-/// After such a pause it may well be meant.
+/// So many times an action was tried in a state before the model is told, and before it is no longer carried out.
+const TOLD: usize = 2;
+const ENOUGH: usize = 5;
+/// So many actions in a row changed nothing, and so many times the window came back to a state.
+const NOTHING: usize = 4;
+const BACK: usize = 3;
+/// After such a pause it may well be worth another try.
 const LONG_AGO: Duration = Duration::from_secs(60);
+/// So many actions are kept.
+const KEPT: usize = 40;
 
-/// What an action was, without the words that go with it.
+const WIDE: usize = 960;
+const HIGH: usize = 540;
+/// A window is compared in square patches of this size.
+const SIDE: usize = 30;
+const ACROSS: usize = WIDE / SIDE;
+const DOWN: usize = HIGH / SIDE;
+
+/// What an action was, without the words that go with it. Points are parts of the picture, from 0 to 1.
 #[derive(Clone, PartialEq, Debug)]
 pub struct Act { pub name: String, pub at: Vec<(f64, f64)> }
 impl Act {
+    /// A single point may lie higher or lower on the same thing, as a model that gets no answer tries that first.
     fn like(&self, other: &Act) -> bool {
-        self.name == other.name && self.at.len() == other.at.len() && self.at.iter().zip(&other.at).all(|(a, b)| (a.0 - b.0).abs() <= 6.0 && (a.1 - b.1).abs() <= 6.0)
+        let high = if self.at.len() == 1 { 0.12 } else { 0.035 };
+        self.name == other.name && self.at.len() == other.at.len() && self.at.iter().zip(&other.at).all(|(a, b)| (a.0 - b.0).abs() < 0.035 && (a.1 - b.1).abs() < high)
     }
 }
 
-/// How much of two pictures differs, looked at in every fourth pixel.
-fn apart(a: &[u8], b: &[u8]) -> f64 {
-    if a.len() != b.len() || a.is_empty() { return 1.0; }
-    let (mut all, mut other) = (0usize, 0usize);
-    for (a, b) in a.chunks_exact(4).zip(b.chunks_exact(4)).step_by(4) { all += 1; other += (0..3).any(|c| a[c].abs_diff(b[c]) > 24) as usize; }
-    other as f64 / all as f64
+/// The brightness of every point is enough to compare, and takes a quarter of the room.
+fn grey(picture: &[u8]) -> Vec<u8> { picture.chunks_exact(4).map(|p| ((p[0] as u16 + 2 * p[1] as u16 + p[2] as u16) / 4) as u8).collect() }
+/// Which patches differ between two pictures.
+fn differ(a: &[u8], b: &[u8]) -> Vec<bool> {
+    if a.len() != WIDE * HIGH || b.len() != a.len() { return vec![true; ACROSS * DOWN]; }
+    let mut other = vec![0usize; ACROSS * DOWN];
+    for (n, (a, b)) in a.iter().zip(b).enumerate() { if a.abs_diff(*b) > 16 { other[n / WIDE / SIDE * ACROSS + n % WIDE / SIDE] += 1; } }
+    other.into_iter().map(|n| n * 100 > SIDE * SIDE).collect()
+}
+
+struct Step { window: usize, act: Act, state: Vec<u8>, at: Instant }
+/// How often the action about to be done was done in this state, how many actions in a row left it as it is, and how often
+/// the window left it and came back.
+#[derive(Default, Debug, PartialEq, Clone, Copy)]
+pub struct Seen { again: usize, nothing: usize, back: usize }
+impl Seen {
+    pub fn enough(&self) -> bool { self.again >= ENOUGH }
+    /// What the model is told, if anything.
+    pub fn words(&self, click: bool) -> String {
+        const AIM: &str = "The second picture shows with a cross where the click went. If what you mean is not under the cross, your point is wrong: read it again from the first picture. If it is, ";
+        const WHY: &str = "something you take for granted is wrong, or a limit is reached, such as how many things can be chosen at once. ";
+        let why = if click { format!("{AIM}{WHY}") } else { format!("Perhaps {WHY}") };
+        if self.again >= TOLD { format!("You have tried this {} times before in exactly this state, and the window always came back to it. {why}", self.again) }
+        else if self.nothing >= NOTHING { format!("Your last {} actions changed nothing in this window. {why}", self.nothing) }
+        else if self.back >= BACK { format!("Your steps keep undoing each other: the window came back to exactly this state {} times. {why}", self.back) }
+        else { String::new() }
+    }
 }
 
 #[derive(Default)]
-pub struct Rounds { past: VecDeque<(Act, Vec<u8>)>, again: usize, at: Option<Instant> }
+pub struct Rounds {
+    past: VecDeque<Step>,
+    /// The window and what it showed after the last action.
+    after: Option<(usize, Vec<u8>)>,
+    /// What moved in the last pauses, in which nothing was done.
+    pauses: VecDeque<Vec<bool>>,
+}
 impl Rounds {
-    /// How often each of the two pictures has come back in a row.
-    pub fn times(&self) -> usize { if self.again == 0 { 0 } else { (self.again + 2) / 2 } }
-    /// Whether an action would only go on with it.
-    pub fn enough(&self, next: &Act) -> bool { self.at.is_some_and(|at| at.elapsed() < LONG_AGO) && self.times() >= ENOUGH && self.past.iter().rev().take(2).any(|(a, _)| a.like(next)) }
-    /// Takes note of an action that was carried out, and of what the window showed then.
-    pub fn done(&mut self, act: Act, picture: Vec<u8>) {
-        let n = self.past.len();
-        let back = n >= 2 && {
-            let ((_, one), (then, two)) = (&self.past[n - 1], &self.past[n - 2]);
-            let (last, before) = (apart(&picture, one), apart(&picture, two));
-            // Something has to change in between, and then change back.
-            then.like(&act) && last > 0.004 && before < last * 0.4
-        };
-        self.again = if back { self.again + 1 } else { 0 };
-        self.at = Some(Instant::now());
-        self.past.push_back((act, picture));
-        if self.past.len() > 2 { self.past.pop_front(); }
+    /// Looks at what a window shows right before an action, and tells what is known of doing it there.
+    pub fn before(&mut self, act: &Act, window: usize, picture: &[u8]) -> Seen {
+        let now = grey(picture);
+        match &self.after {
+            Some((w, after)) if *w == window => {
+                self.pauses.push_back(differ(after, &now));
+                if self.pauses.len() > 8 { self.pauses.pop_front(); }
+            }
+            _ => self.pauses.clear(),
+        }
+        // Once may be the end of what the last action did. What moves again and again moves by itself.
+        let alone: Vec<bool> = (0..ACROSS * DOWN).map(|n| self.pauses.iter().filter(|p| p[n]).count() >= 2).collect();
+        let same: Vec<bool> = self.past.iter().map(|s| s.window == window && !differ(&s.state, &now).iter().zip(&alone).any(|(d, a)| *d && !a)).collect();
+        let tried = |n: usize| same[n] && self.past[n].act.like(act);
+        let fresh = (0..same.len()).rev().find(|n| tried(*n)).is_some_and(|n| self.past[n].at.elapsed() < LONG_AGO);
+        let nothing = same.iter().rev().take_while(|s| **s).count();
+        // Each stretch of this state before the present one is a time it was left.
+        let old = &same[..same.len() - nothing];
+        let back = (0..old.len()).filter(|n| old[*n] && !old.get(n + 1).copied().unwrap_or(false)).count();
+        let seen = Seen { again: if fresh { (0..same.len()).filter(|n| tried(*n)).count() } else { 0 }, nothing, back };
+        if !seen.enough() {
+            self.past.push_back(Step { window, act: act.clone(), state: now, at: Instant::now() });
+            if self.past.len() > KEPT { self.past.pop_front(); }
+        }
+        seen
+    }
+    /// What the window shows once the action is done.
+    pub fn after(&mut self, window: usize, picture: &[u8]) { self.after = Some((window, grey(picture))); }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    /// A picture with bright squares of 20 points at the given patches. The first patches flicker.
+    fn shows(marks: &[usize], flicker: usize) -> Vec<u8> {
+        let mut p = vec![40u8; WIDE * HIGH * 4];
+        let mut square = |n: usize, light: u8| for y in 0..20 { for x in 0..20 { let i = ((n / ACROSS * SIDE + y) * WIDE + n % ACROSS * SIDE + x) * 4; p[i..i + 4].fill(light); } };
+        for m in marks { square(*m, 250); }
+        for n in 0..4 { square(n, 60 + (flicker * 60 % 180) as u8); }
+        p
+    }
+    fn act(name: &str, x: f64, y: f64) -> Act { Act { name: name.into(), at: vec![(x, y)] } }
+    /// Does actions one after another. `then` says what the window shows after each.
+    fn play(acts: &[Act], mut then: impl FnMut(usize) -> Vec<usize>) -> Vec<Seen> {
+        let (mut r, mut now, mut tick) = (Rounds::default(), vec![], 0);
+        acts.iter().enumerate().map(|(n, a)| {
+            tick += 1;
+            let seen = r.before(a, 1, &shows(&now, tick));
+            if !seen.enough() { now = then(n); }
+            tick += 1;
+            r.after(1, &shows(&now, tick));
+            seen
+        }).collect()
+    }
+
+    #[test]
+    fn an_action_that_does_nothing_is_stopped_whatever_it_is() {
+        for name in ["click", "press enter", "type abc", "scroll down", "drag", "steps click press a"] {
+            let acts: Vec<Act> = (0..14).map(|n| act(name, 0.5, 0.5 + (n % 3) as f64 * 0.03)).collect();
+            let seen = play(&acts, |_| vec![]);
+            // The flicker has to be known first, which takes two pauses.
+            assert!(seen[13].enough() && !seen[4].enough() && !seen[5].words(false).is_empty(), "{name}: {seen:?}");
+        }
+    }
+    #[test]
+    fn a_circle_of_any_length_is_seen() {
+        let acts: Vec<Act> = (0..40).map(|n| act("click", 0.1 + (n % 5) as f64 * 0.15, 0.5)).collect();
+        let seen = play(&acts, |n| vec![100 + (n + 1) % 5]);
+        let stopped = seen.iter().position(Seen::enough);
+        assert!(stopped.is_some_and(|n| (20..35).contains(&n)) && seen.iter().any(|s| s.words(false).contains("exactly this state") && !s.enough()), "{seen:?}");
+    }
+    #[test]
+    fn steps_that_undo_each_other_are_told() {
+        // Always another action, and the same two states.
+        let acts: Vec<Act> = (0..12).map(|n| act(&format!("press {n}"), 0.5, 0.5)).collect();
+        let seen = play(&acts, |n| if n % 2 == 0 { vec![200] } else { vec![] });
+        assert!(seen.last().unwrap().words(false).contains("undoing") && !seen.iter().any(Seen::enough));
+    }
+    #[test]
+    fn work_that_gets_on_is_left_alone() {
+        // The same button thirty times, and a number that changes each time.
+        let seen = play(&vec![act("click", 0.5, 0.5); 30], |n| vec![100 + n]);
+        assert!(seen.iter().all(|s| s.words(false).is_empty()), "{seen:?}");
+    }
+    #[test]
+    fn another_window_is_another_matter() {
+        let (mut r, a) = (Rounds::default(), act("click", 0.5, 0.5));
+        for n in 0..20 { let w = n % 7 + 1; assert!(!r.before(&a, w, &shows(&[], 0)).enough()); r.after(w, &shows(&[], 0)); }
     }
 }
