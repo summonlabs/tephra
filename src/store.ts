@@ -128,6 +128,7 @@ function putItem(thread: string, raw: Item) {
 function onEvent(method: string, p: any, id?: number | string) {
   if (id !== undefined) return onRequest(method, p, id);
   if (method === "tephra/engineStopped") {
+    reading = false;
     set({ phase: "stopped", message: "Codex stopped. Reconnecting…", approvals: [] });
     for (const s of Object.values(state.sessions)) set("sessions", s.id, { turn: null, loaded: false });
     for (const c of checks.values()) c.done("");
@@ -261,6 +262,33 @@ export function sentence(e: any) {
 export const idle = () => Object.values(state.sessions).every((s) => !s.turn && !s.checking);
 
 let connecting = false, launched = false;
+/** Codex runs without Basalt, only so that the chats can be read. */
+let reading = false;
+/** The models Basalt had last. Codex does not start without one. */
+const lastModels = () => {
+  try { const m = JSON.parse(localStorage.models ?? ""); if (m.list.data.some((x: any) => x.id === m.id)) return m as { list: { data: any[] }; id: string }; } catch {}
+  return { list: { data: [{ id: "basalt" }] }, id: "basalt" };
+};
+
+/** Shows the chats while Basalt is not up. Nothing can be sent until it is. */
+async function readChats() {
+  const { list, id } = lastModels();
+  await engine.start(list, id, onEvent);
+  reading = true;
+  for (const s of Object.values(state.sessions)) set("sessions", s.id, { turn: null, loaded: false, checking: false });
+  set("chats", await invoke<string>("chats_root"));
+  await loadSessions();
+  await land();
+}
+
+/** Opens the chat that was open or, once at launch and only while the start screen is untouched, the last one. */
+async function land() {
+  const last = !launched && settings.reopen && !state.active && !state.folder && !state.fresh
+    && Object.values(state.sessions).filter((s) => !s.hidden && !settings.archived.includes(s.id)).sort((a, b) => b.updated - a.updated)[0]?.id;
+  launched = true;
+  if (state.active || last) await openHere(state.active || (last as string));
+}
+
 /** Codex skips a check that nobody approved, so Tephra approves its own, and does not work without it. */
 async function standGuard() {
   const find = async () => (await engine.request("hooks/list", { cwds: [] })).data.flatMap((d: any) => d.hooks).find((h: any) => h.command?.endsWith(" --guard"));
@@ -282,22 +310,25 @@ export async function connect() {
     hands.clear();
     tools = seesImages(model) && (await invoke<boolean>("computer_ready").catch(() => false));
     await invoke("computer_switch", { on: settings.computer && tools });
+    // A chat that was being read is read again below, so what the restart cuts off is no error.
+    const cut = reading;
+    reading = false;
     await engine.start(list, model.id, onEvent, null, compactLimit(model.context_length ?? 0), tools);
+    localStorage.models = JSON.stringify({ list, id: model.id });
     await standGuard();
-    for (const s of Object.values(state.sessions)) set("sessions", s.id, { turn: null, loaded: false, checking: false });
+    for (const s of Object.values(state.sessions)) set("sessions", s.id, { turn: null, loaded: false, checking: false, ...(cut ? { error: "" } : {}) });
     set({ phase: "ready", message: "", models: list.data, model: model.id, approvals: [] });
     const efforts: string[] = model.reasoning?.supported_efforts ?? [];
     if (!efforts.includes(state.effort)) chooseHere("effort", model.reasoning?.default_effort ?? "");
     set("chats", await invoke<string>("chats_root"));
     await loadSessions();
     remember();
-    // Once, and only while the start screen is still untouched.
-    const last = !launched && settings.reopen && !state.active && !state.folder && !state.fresh
-      && Object.values(state.sessions).filter((s) => !s.hidden && !settings.archived.includes(s.id)).sort((a, b) => b.updated - a.updated)[0]?.id;
-    launched = true;
-    if (state.active || last) await openHere(state.active || (last as string));
+    await land();
   } catch (e) {
-    set({ phase: "waiting", message: sentence(e) });
+    if (!reading) await readChats().catch((why) => console.warn("chats cannot be read yet", why));
+    // What Windows says about a program that is not running helps nobody.
+    const off = /os error 10061|actively refused/.test(String(e));
+    set({ phase: "waiting", message: off ? `Basalt is not running.${reading ? " You can read your chats. Start Basalt to go on with them." : ""}` : sentence(e) });
     setTimeout(connect, 2000);
   } finally {
     connecting = false;
@@ -498,7 +529,7 @@ const itemsOf = (thread: any): Item[] =>
 /** A copy of a session: all of it, up to and with one turn, or only what came before one. */
 async function copyOf(id: string, part: { lastTurnId?: string; beforeTurnId?: string }, title: string) {
   const old = state.sessions[id];
-  const r = await engine.request("thread/fork", { threadId: id, model: state.model, modelProvider: "basalt", cwd: old.cwd, sandbox: sandbox(), ...approvals(), ...part });
+  const r = await engine.request("thread/fork", { threadId: id, model: state.model || lastModels().id, modelProvider: "basalt", cwd: old.cwd, sandbox: sandbox(), ...approvals(), ...part });
   const items = itemsOf(r.thread), prompts = items.filter(isPrompt).length;
   const kept = JSON.parse(localStorage[`checks/${id}`] ?? "[]").filter((k: any) => k.prompt <= prompts);
   if (kept.length) localStorage[`checks/${r.thread.id}`] = JSON.stringify(kept);
@@ -574,7 +605,8 @@ async function openHere(id: string) {
   let done!: () => void;
   loading.set(id, new Promise((r) => (done = r)));
   try {
-    const r = await engine.request("thread/resume", { threadId: id, model: state.model, modelProvider: "basalt", ...approvals(), ...where(id) });
+    const r = reading ? await engine.request("thread/read", { threadId: id, includeTurns: true })
+      : await engine.request("thread/resume", { threadId: id, model: state.model, modelProvider: "basalt", ...approvals(), ...where(id) });
     set("sessions", id, { items: [...withChecks(id, itemsOf(r.thread)), ...state.sessions[id].items.filter((i) => i.local)], loaded: true });
     // Codex counts again only with the next answer; until then the log knows how full the session was.
     const size = await invoke<number>("session_size", { id }).catch(() => 0);

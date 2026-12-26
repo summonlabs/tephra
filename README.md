@@ -48,7 +48,7 @@ Windows names an unknown publisher.
 2. Open Tephra. It uses the Codex you already have, or fetches one if you have none.
 3. Pick a folder, or none, and say what you want.
 
-There is no model picker. Tephra uses whatever Basalt has loaded.
+There is no model picker. Tephra uses whatever Basalt has loaded. Without Basalt you can still open and read your chats.
 
 ## Use it from your phone
 
