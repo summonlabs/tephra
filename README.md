@@ -1,6 +1,6 @@
 # <img src="docs/icon.png" width="36" alt=""> Tephra
 
-**The coding harness for [Basalt](https://github.com/jesdga95/basalt).** Bare bones, plus the parts Basalt users actually need.
+**The coding harness for [Basalt](https://github.com/jesdga95/basalt).**
 
 Code with a model on your own GPU, talk to it, let it use your PC, and run all of it from your phone. Tephra is a small, fast window for 64-bit Windows 10 and 11.
 
@@ -30,11 +30,11 @@ Tephra brings the best parts of three coding harnesses to Basalt. They were pick
 [FrontierHarness Eval v1.1](https://runta.com/blog/introducing-frontierharness-eval-v1-1/), which ran 22 harness setups with
 five open-weight models.
 
-| Harness | Its result over all five models | What Tephra took |
+| Harness | Its result over all five models | What it brought to Tephra |
 | --- | --- | --- |
-| [Codex CLI](https://github.com/openai/codex) | Lowest cost per solved task, $0.937 | The engine itself, unchanged |
-| ZCode | Highest pass rate, 61.9% | The idea of a separate checker that looks over finished work |
-| [OpenCode](https://github.com/anomalyco/opencode) | Lowest cost per task, $0.561 (v2) | The interface kit and the look of its window |
+| [Codex CLI](https://github.com/openai/codex) | Lowest cost per solved task, $0.937 | **Its engine:** the whole of it, unchanged |
+| [ZCode](https://github.com/zai-org/ZCode) | Highest pass rate, 61.9% | **Its accuracy:** a separate check of finished work, every request held against the real files, and what is missing sent back to be fixed |
+| [OpenCode](https://github.com/anomalyco/opencode) | [Fastest](https://frontierharness.org/), 43m 43s per solved task (v2) | **Its speed:** streamed text drawn in batches, long chats loaded in pieces, and its light interface kit |
 
 The eval tested those three, not Tephra. Tephra's own part is what sits between them and Basalt: keeping its cache, live
 numbers, computer use, voice and the phone.
@@ -235,8 +235,8 @@ tens of gigabytes. Git ignores them, and you can delete them at any time. The vo
 ## Built on
 
 - The open-source [Codex](https://github.com/openai/codex) engine, which runs as a separate program
-- [OpenCode](https://github.com/anomalyco/opencode)'s interface kit and the look of its window
-- The idea of a separate checker from ZCode
+- [OpenCode](https://github.com/anomalyco/opencode)'s ways to stay fast, its interface kit and the look of its window
+- [ZCode](https://github.com/zai-org/ZCode)'s separate check of finished work
 - The design of [dsh-context](https://github.com/bowenliang123/dsh-context) for the Context panel; the code is Tephra's own
 - The Windows controller of [NVIDIA NOCA](https://github.com/NVIDIA/NOCA) for using the PC, which runs as a separate program
 - [transcribe.cpp](https://github.com/handy-computer/transcribe.cpp) for speech
