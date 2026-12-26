@@ -59,11 +59,21 @@ There is no model picker. Tephra uses whatever Basalt has loaded. Without Basalt
 2. Open the address it shows on your phone, on the same Wi-Fi.
 3. Type the six digits from the phone into Tephra on the PC. They are random, work once and last two minutes.
 
+> [!WARNING]
+> **Use this only on Wi-Fi you trust, such as your own at home.** Anyone on the same Wi-Fi can open the address, but they only
+> see a number to link with. They get in only if you type that number into Tephra on the PC, so never type one you did not ask for.
+>
+> The connection is plain http, which is not encrypted. Someone on the same Wi-Fi with the right tools could read what is sent,
+> your chats included, and could copy a linked device's key to get in as that device.
+>
+> **A linked device can do what you can do in Tephra.** It can send messages, switch to Full and turn on Use this PC, which lets the
+> model use your mouse, keyboard and any app. Link only your own devices, remove the ones you no longer use, and turn off
+> **Phone too** when you do not need it.
+
 It is the same interface as on the PC and stays in step with it: chats, live answers, Stop, permissions, Use this PC, settings.
 Basalt's numbers stand under the message box: writing speed, cache, context and prefill, which counts up while a prompt is read.
-Only devices you have linked get in, and you can remove one at any time. Both switches are off until you turn them on. The
-connection is plain http, meant for your own Wi-Fi at home. Phones give their microphone only to https pages, so on the phone
-use the mic of its keyboard.
+Both switches are off until you turn them on. Phones give their microphone only to https pages, so on the phone use the mic of
+its keyboard.
 
 Turn on **Close to tray** in Settings, and closing the window leaves Tephra running beside the clock. Work goes on and the phone
 stays connected. Click its icon, or start Tephra again, to bring the window back; right-click the icon to quit.
