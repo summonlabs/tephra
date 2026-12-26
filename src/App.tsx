@@ -22,7 +22,7 @@ import { Button } from "@opencode/ui/button";
 import { Icon } from "@opencode/ui/icon";
 import { IconButton } from "@opencode/ui/icon-button";
 import { Composer } from "./Composer";
-import { Sidebar, Start } from "./Sidebar";
+import { Sidebar, Start, Stats } from "./Sidebar";
 import { TitleBar } from "./TitleBar";
 import { admit, openRemote, remote } from "./remote";
 import { type Approval, connect, current, decide, followModel, newSession, open, pollReading, pollSpeed, sentCount, state } from "./store";
@@ -180,6 +180,7 @@ export function App() {
         <Show when={finding()}><Find in={() => content} close={() => { setFinding(false); document.querySelector<HTMLElement>(".composer textarea")?.focus(); }} /></Show>
         <div class="latest"><Show when={far() && state.active}><IconButton size="large" variant="neutral" icon={<Icon name="arrow-up" />} onClick={latest} aria-label="Jump to latest" title="Jump to latest" /></Show></div>
         <Composer />
+        <Show when={WEB}><Stats class="below" /></Show>
       </main>
       <Show when={state.active && panel() === "changes"}><Changes /></Show>
       <Show when={panel() === "preview"}><Preview /></Show>

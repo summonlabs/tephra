@@ -24,6 +24,21 @@ read everything after that again, and a long session can take minutes. Tephra is
 - **It has full computer use**, thanks to [NVIDIA NOCA](https://github.com/NVIDIA/NOCA). Press Ctrl+U, and the model sees your
   screen and uses the mouse and keyboard.
 
+## Where the design comes from
+
+Tephra brings the best parts of three coding harnesses to Basalt. They were picked with
+[FrontierHarness Eval v1.1](https://runta.com/blog/introducing-frontierharness-eval-v1-1/), which ran 22 harness setups with
+five open-weight models.
+
+| Harness | Its result over all five models | What Tephra took |
+| --- | --- | --- |
+| [Codex CLI](https://github.com/openai/codex) | Lowest cost per solved task, $0.937 | The engine itself, unchanged |
+| ZCode | Highest pass rate, 61.9% | The idea of a separate checker that looks over finished work |
+| [OpenCode](https://github.com/anomalyco/opencode) | Lowest cost per task, $0.561 (v2) | The interface kit and the look of its window |
+
+The eval tested those three, not Tephra. Tephra's own part is what sits between them and Basalt: keeping its cache, live
+numbers, computer use, voice and the phone.
+
 ## Download
 
 Get the installer from the [latest release](https://github.com/summonlabs/tephra/releases/latest). It is not signed, so
@@ -45,6 +60,7 @@ There is no model picker. Tephra uses whatever Basalt has loaded.
 3. Type the six digits from the phone into Tephra on the PC. They are random, work once and last two minutes.
 
 It is the same interface as on the PC and stays in step with it: chats, live answers, Stop, permissions, Use this PC, settings.
+Basalt's numbers stand under the message box: writing speed, cache, context and prefill, which counts up while a prompt is read.
 Only devices you have linked get in, and you can remove one at any time. Both switches are off until you turn them on. The
 connection is plain http, meant for your own Wi-Fi at home. Phones give their microphone only to https pages, so on the phone
 use the mic of its keyboard.
@@ -74,7 +90,7 @@ Each request lists the files it changed. Pages that you are building open in a p
 ## Go back, copy, fork
 
 Every message, answer and command output has a copy button. Edit an earlier message to go on from there; the files on disk
-stay as they are. Fork any answer into a session of its own. Ctrl+F finds text in the session, and Up in an empty message box
+stay as they are. Delete a message, and it goes with everything after it. Fork any answer into a session of its own. Ctrl+F finds text in the session, and Up in an empty message box
 brings back what you asked before.
 
 Pin the chats you come back to, and archive the ones you are done with. They fold away at the end of the list.
@@ -94,6 +110,10 @@ Press Ctrl+U, or **Use this PC** under the message box, and the model can see yo
 works through the Windows controller of [NVIDIA NOCA](https://github.com/NVIDIA/NOCA), which Tephra downloads once (79 MB),
 and needs a model that can see images. It can do several actions in one go, stops to look when something gets in the way, and
 knows a remembered button again when the window has another size. It brings the window it means to the front by itself.
+
+After every action the model gets one new picture of the screen, even if its script forgets to ask for it. Old pictures are
+left out of what the model reads, so they do not fill the session. Keys sent without naming a window go to the one the model
+last used, only while that window is still in front. Otherwise nothing is typed.
 
 **Homemade screen scripts are banned, and Tephra enforces it.** Before every command, Tephra checks the command and the
 script it starts. If it clicks, types, takes a picture of the screen or reads text from pictures (OCR) by itself, Tephra
@@ -126,6 +146,63 @@ on an RTX 5090.
 
 Your own Codex and its settings are never changed.
 
+## Where Tephra keeps things
+
+This is every folder Tephra makes, whether you installed it or built it yourself. Paste a path into File Explorer to open it.
+
+**Chats and the Codex engine's data:** `%APPDATA%\com.summonlabs.tephra`
+
+```text
+com.summonlabs.tephra\
+├─ codex\                    Codex's home folder, apart from your own ~\.codex
+│  ├─ sessions\YYYY\MM\DD\   one .jsonl log per chat, with its screenshots inside
+│  ├─ archived_sessions\     chats you went back in, as they were before
+│  ├─ *.sqlite               Codex's databases: chat list, history, queue, logs
+│  ├─ config.toml            written by Tephra at each start, so changes you make there are lost
+│  ├─ catalog.json           the model Basalt has loaded, also written at each start
+│  ├─ skills\                skills that come with Codex
+│  └─ .sandbox\, .sandbox-bin\, .tmp\, tmp\, thread-writer-locks\    Codex's working files
+├─ codex-trial\              only while a new Codex is being tried
+├─ engine.log, trial.log     messages from Codex's last start
+├─ tephra.png                the icon on notifications
+└─ admin                     there only if Run as administrator is on
+```
+
+**Settings and downloads:** `%LOCALAPPDATA%\com.summonlabs.tephra`
+
+```text
+com.summonlabs.tephra\
+├─ EBWebView\                the window's browser data, with your Tephra settings
+├─ engines\<version>\        Codex versions that Tephra downloaded
+├─ voice\                    the voice model, after you first turn on the mic
+└─ computer\                 after you first turn on Use this PC
+   ├─ on, spoke              whether it is on, and a note that you sent a message
+   ├─ buttons.json           buttons the model was told to remember
+   └─ v0.0.2\                NVIDIA's controller and its logs
+      ├─ run-<number>\       keys for one run
+      └─ answer-<number>.json    the last picture of the screen, replaced at each action
+```
+
+**Elsewhere**
+
+| | |
+| --- | --- |
+| `Documents\Tephra\<date-time>` | Files from chats that have no project folder |
+| `%TEMP%\tephra-trial` | A small test project, only while a new Codex is being tried |
+| `%LOCALAPPDATA%\Tephra` | The program, if you used the installer. You can pick another folder there |
+| Windows registry, `HKEY_CURRENT_USER` | The name and icon for notifications, and the installer's entry in Windows' list of apps |
+| Windows Firewall | One rule, `Tephra phone page`, if you turn on Phone too |
+| Basalt's config | Changed only if you set Context length in Tephra |
+
+The `codex` folder follows Codex's own layout, so a new Codex may add files or rename them. Screenshots are stored inside the
+chat logs, so a long chat that uses the PC can reach hundreds of megabytes.
+
+Updating keeps all of this. The uninstaller has a box to delete the app data, which removes both `com.summonlabs.tephra`
+folders with your chats. `Documents\Tephra` always stays.
+
+A copy you build yourself uses the same folders as an installed one, so both show the same chats. To keep yours apart, change
+`identifier` in `src-tauri/tauri.conf.json` and the same name in `src-tauri/src/admin.rs` and `src-tauri/installer/hooks.nsh`.
+
 ## Building
 
 You need [Rust](https://rustup.rs) 1.93 or later, Node.js 22 or later, CMake, and the C++ build tools and Windows SDK from
@@ -138,8 +215,11 @@ npm install
 
 The installer ends up in `src-tauri/target/release/bundle/nsis`. `npm run tauri dev` starts a copy that changes as you edit.
 
-`npm test` drives the window off the screen, with its own data, against a stand-in for Basalt. It needs no model and takes
-about four minutes. `node tests/run.mjs chat settings` runs only the parts named.
+Building also makes `node_modules`, `dist` and `src-tauri/gen` in the source folder, and `src-tauri/target`, which can grow to
+tens of gigabytes. Git ignores them, and you can delete them at any time. The voice library also makes short links to its build folder in
+`%LOCALAPPDATA%\tcs`.
+
+`cargo test` in `src-tauri` runs the tests. They need no model.
 
 ## Built on
 

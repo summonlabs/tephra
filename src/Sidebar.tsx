@@ -240,22 +240,29 @@ export function Sidebar() {
       </nav>
       <UpdateNotice />
       <footer>
-        <button class="stats" onClick={() => toggleContext(false)} title="Context">
-          <Show when={state.phase === "ready"} fallback={<span>Connecting</span>}>
-            <Show when={settings.bar.speed}><span><b>{state.speed.tokS ? state.speed.tokS.toFixed(0) : "–"}</b> tok/s</span></Show>
-            <Show when={settings.bar.prefill && state.reading?.done != null} fallback={<Show when={settings.bar.cache}><span><b>{!state.speed.tokS ? "–" : state.speed.cache > 0.995 && state.speed.cache < 1 ? (Math.floor(state.speed.cache * 1000) / 10).toFixed(1) + "%" : (state.speed.cache * 100).toFixed(0) + "%"}</b> cached</span></Show>}>
-              <span><b>{Math.floor((state.reading!.done! / state.reading!.total) * 100)}%</b> read</span>
-            </Show>
-            <Show when={settings.bar.context && (currentModel()?.context_length || current()?.window)}><span><b>{!current()?.tokens && current()?.items.length && !current()!.turn ? "–" : short(current()?.tokens ?? 0)}</b> of {short(currentModel()?.context_length || current()!.window)}</span></Show>
-            <Show when={settings.bar.prefill && (state.reading?.speed || state.prefilled)}><span class="right"><b>{short(state.reading?.speed || state.prefilled)}</b> prefill</span></Show>
-            <Show when={settings.bar.gpu && state.basalt.gpu}><span><b>{(state.basalt.gpu.mem_used / 2 ** 30).toFixed(1)}</b> GB</span></Show>
-          </Show>
-        </button>
+        <Stats />
         <Show when={!WEB}><span class="version">{version}</span></Show>
         <Tool icon="window-analytics" label="All sessions" onClick={() => toggleContext(true)} />
         <Tool icon="settings-gear" label="Settings" title="Settings (Ctrl+,)" onClick={() => toggle("settings")} />
       </footer>
     </aside>
+  );
+}
+
+/** Basalt's numbers. On a phone, where the list is out of sight, they also stand under the message box. */
+export function Stats(p: { class?: string }) {
+  return (
+    <button class={`stats ${p.class ?? ""}`} onClick={() => toggleContext(false)} title="Context">
+      <Show when={state.phase === "ready"} fallback={<span>Connecting</span>}>
+        <Show when={settings.bar.speed}><span><b>{state.speed.tokS ? state.speed.tokS.toFixed(0) : "–"}</b> tok/s</span></Show>
+        <Show when={settings.bar.prefill && state.reading?.done != null} fallback={<Show when={settings.bar.cache}><span><b>{!state.speed.tokS ? "–" : state.speed.cache > 0.995 && state.speed.cache < 1 ? (Math.floor(state.speed.cache * 1000) / 10).toFixed(1) + "%" : (state.speed.cache * 100).toFixed(0) + "%"}</b> cached</span></Show>}>
+          <span><b>{Math.floor((state.reading!.done! / state.reading!.total) * 100)}%</b> read</span>
+        </Show>
+        <Show when={settings.bar.context && (currentModel()?.context_length || current()?.window)}><span><b>{!current()?.tokens && current()?.items.length && !current()!.turn ? "–" : short(current()?.tokens ?? 0)}</b> of {short(currentModel()?.context_length || current()!.window)}</span></Show>
+        <Show when={settings.bar.prefill && (state.reading?.speed || state.prefilled)}><span class="right"><b>{short(state.reading?.speed || state.prefilled)}</b> prefill</span></Show>
+        <Show when={settings.bar.gpu && state.basalt.gpu}><span><b>{(state.basalt.gpu.mem_used / 2 ** 30).toFixed(1)}</b> GB</span></Show>
+      </Show>
+    </button>
   );
 }
 

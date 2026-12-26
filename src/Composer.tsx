@@ -13,7 +13,7 @@ import { MIC as HEARS, WEB } from "./bridge";
 import { settings } from "./settings";
 import { carryOut, MODES, type Offer, offers } from "./slash";
 import { finish, getVoice, quiet, sendSpoken, speaking, talk, voice } from "./voice";
-import { away, canSee, choose, current, currentModel, enqueue, findFiles, canUndoEdit, clearDraft, isChat, isFix, newSession, type Queued, sentence, state, stop, submit, textOf, undoEdit, unqueue } from "./store";
+import { away, canSee, choose, current, currentModel, enqueue, findFiles, canUndoEdit, clearDraft, dropEdit, isChat, isFix, newSession, type Queued, sentence, state, stop, submit, textOf, undoEdit, unqueue } from "./store";
 
 const LONGEST = 2048;
 const TOUCH = matchMedia("(hover: none)").matches;
@@ -252,7 +252,8 @@ export function Composer() {
         </div>
       )}</Show>
       <Show when={canUndoEdit()}>
-        <div class="went-back"><span>Editing an earlier message. What came after it leaves this chat when you send.</span><Button size="small" onClick={undoEdit}>Undo</Button></div>
+        <div class="went-back"><span>Editing an earlier message. Sending replaces it and everything after it.</span>
+          <span class="sure"><Button size="small" variant="danger" title="Deletes this message and everything after it" onClick={dropEdit}>Delete</Button><Button size="small" title="Leaves the chat as it was" onClick={undoEdit}>Cancel</Button></span></div>
       </Show>
       <Show when={current()?.queue.length}>
         <ul class="queue" aria-label="Queued messages">

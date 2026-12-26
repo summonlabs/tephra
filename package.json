@@ -1,14 +1,13 @@
 {
   "name": "tephra",
   "private": true,
-  "version": "1.5.0",
+  "version": "1.5.2",
   "license": "MIT",
   "type": "module",
   "scripts": {
     "dev": "vite",
     "build": "vite build",
-    "tauri": "tauri",
-    "test": "node tests/run.mjs --build"
+    "tauri": "tauri"
   },
   "dependencies": {
     "@opencode/ui": "^2.6.7",

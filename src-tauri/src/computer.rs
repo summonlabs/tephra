@@ -100,6 +100,20 @@ pub fn computer_step_back() {
     unsafe { AllowSetForegroundWindow(ASFW_ANY); }
 }
 
+/// Each running copy of the screen tools leaves its last answer in a file of this name, for the relay. Codex cuts the
+/// pictures short in what it reports.
+const ANSWER: &str = "answer-";
+fn answers(folder: &Path) -> Vec<PathBuf> {
+    let named = |p: &PathBuf| p.file_name().is_some_and(|n| n.to_string_lossy().starts_with(ANSWER));
+    fs::read_dir(folder).into_iter().flatten().flatten().map(|f| f.path()).filter(named).collect()
+}
+/// The whole answer whose first picture starts like this.
+pub fn whole_answer(folder: &Path, start: &str) -> Option<Value> {
+    answers(folder).iter().filter_map(|p| serde_json::from_slice::<Value>(&fs::read(p).ok()?).ok()).find(|a| a[0]["data"].as_str().is_some_and(|d| d.starts_with(start)))
+}
+/// Clears what copies that were ended by force left behind.
+pub fn forget_answers(folder: &Path) { for p in answers(folder) { let _ = fs::remove_file(p); } }
+
 /// Stands after every picture; the relay knows them by it.
 pub const IN_FRONT: &str = "Window in front, which gets the keys:";
 /// The longest side of a picture for the model. Points come back in its pixels.
@@ -143,6 +157,8 @@ struct Computer {
     /// The controller while it starts. It takes some seconds, in which the model already looks at the screen.
     starting: Option<JoinHandle<Result<Controller, String>>>,
     seen: Option<Seen>,
+    /// The window the model last clicked or typed in. Keys without a window's name go there, if it is still in front.
+    used: Option<usize>,
     /// The controller's picture from after the last action.
     state: Option<(Value, Instant)>,
     /// An action that was carried out, while the controller still takes that picture.
@@ -638,6 +654,7 @@ impl Computer {
         // With an arrow, the Windows key changes the window in front, which must not be another one.
         if (any(&["win", "super", "meta", "cmd", "command"]) && !any(&["up", "down", "left", "right"])) || (any(&["alt"]) && any(&["tab"])) { return Ok(()); }
         let (meant, now) = (a["window"].as_str().unwrap_or_default().trim().to_lowercase(), title(front()));
+        if meant.is_empty() && self.used == Some(front()) && !minimized(front()) { return Ok(()); }
         if meant.is_empty() { return Err(format!("Nothing was typed. Give part of the window's title as window. The one in front is: {now}.")); }
         // Windows may still call a window the front one after it is minimized.
         if now.to_lowercase().contains(&meant) && !minimized(front()) { return Ok(()); }
@@ -750,6 +767,9 @@ impl Computer {
             }
             break;
         }
+        // Only a window of the program that was used counts, such as a message it opened, and never Tephra itself.
+        let now = front();
+        if note.is_empty() && self.used != Some(now) && owner != 0 && self::owner(now) == owner { self.used = (!ours(now)).then_some(now); }
         Ok(note)
     }
 
@@ -1105,8 +1125,9 @@ pub fn serve(folder: PathBuf) {
     // Points are real pixels, whatever size Windows shows things at.
     unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2); }
     let buttons = load_buttons(&folder);
-    let mut computer = Computer { folder, controller: None, starting: None, seen: None, state: None, pending: None, running: running.clone(), stopped: Arc::default(), dull: (0.0, 0.0, 0), tries: Tries::default(), rounds: Rounds::default(), settle: Settle::new(960), restless: 0, moving: false, buttons };
+    let mut computer = Computer { folder, controller: None, starting: None, seen: None, used: None, state: None, pending: None, running: running.clone(), stopped: Arc::default(), dull: (0.0, 0.0, 0), tries: Tries::default(), rounds: Rounds::default(), settle: Settle::new(960), restless: 0, moving: false, buttons };
     let stop = computer.stopped.clone();
+    let answer_file = computer.folder.join(format!("{ANSWER}{}.json", std::process::id()));
     // Requests are read here while one is carried out, so that Stop reaches it at once.
     let now: Arc<Mutex<Option<Value>>> = Arc::default();
     let (send, asked) = mpsc::channel::<Value>();
@@ -1136,7 +1157,10 @@ pub fn serve(folder: PathBuf) {
                 let done = if switch(&computer.folder).exists() { computer.run(p["name"].as_str().unwrap_or_default(), &p["arguments"]) } else { Err(OFF.into()) };
                 *now.lock().unwrap() = None;
                 Ok(match done {
-                    Ok(content) => json!({ "content": content }),
+                    Ok(content) => {
+                        let _ = fs::write(&answer_file, content.to_string());
+                        json!({ "content": content })
+                    }
                     Err(e) => json!({ "content": [{ "type": "text", "text": e }], "isError": true }),
                 })
             }
@@ -1146,6 +1170,7 @@ pub fn serve(folder: PathBuf) {
         match answer { Ok(r) => reply["result"] = r, Err(e) => reply["error"] = e }
         if writeln!(out, "{reply}").and_then(|_| out.flush()).is_err() { break; }
     }
+    let _ = fs::remove_file(&answer_file);
     *computer.running.lock().unwrap() = None;
     if let Some(Ok(mut c)) = computer.starting.and_then(|s| s.join().ok()) { c.stop(); }
     if let Some(mut c) = computer.controller { c.stop(); }

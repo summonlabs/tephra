@@ -40,7 +40,7 @@ type Call = { do: "call"; id: number; name: string; args: any[]; chat: string | 
 type Order = { do: "send"; chat?: string | null; text: string } | { do: "open"; chat: string } | { do: "new" } | { do: "stop"; chat?: string };
 
 /** What works on the chat that is open here, which has to be the one the other device shows. */
-const ON_CHAT = new Set(["submit", "stop", "enqueue", "compactNow", "findFiles", "undoEdit"]);
+const ON_CHAT = new Set(["submit", "stop", "enqueue", "compactNow", "findFiles", "undoEdit", "dropEdit"]);
 async function goTo(chat: string | null, folder = "") {
   if (chat === state.active && (chat || folder === state.folder)) return;
   if (!chat) return newSession(folder);
@@ -51,7 +51,7 @@ async function goTo(chat: string | null, folder = "") {
 async function carry(c: Call) {
   let answer: { value?: unknown; error?: string };
   try {
-    if (state.phase !== "ready" && ["submit", "open", "fork", "edit"].includes(c.name)) throw "Tephra is not connected to Basalt yet.";
+    if (state.phase !== "ready" && ["submit", "open", "fork", "edit", "removeFrom"].includes(c.name)) throw "Tephra is not connected to Basalt yet.";
     if (ON_CHAT.has(c.name)) await goTo(c.chat, c.folder);
     const deed = Object.hasOwn(deeds, c.name) ? deeds[c.name] : undefined;
     if (!deed || !Array.isArray(c.args)) throw "Tephra on the PC does not know how to do that.";

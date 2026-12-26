@@ -549,6 +549,20 @@ function undoEditHere() {
   removeHere(r.now, true);
 }
 
+/** Deletes the message being edited and all that came after it. */
+async function dropEditHere() {
+  if (!canUndoEdit()) return;
+  set("draft", { text: "", images: [] });
+  await leaveOut();
+}
+/** Deletes a message and all that came after it. Files stay as they are. */
+async function removeFromHere(id: string, item: Item) {
+  if (state.sessions[id].turn) return;
+  await editHere(id, item);
+  // If the step back failed, the session says why and stays as it is.
+  if (state.active !== id) await dropEditHere();
+}
+
 /** Sessions being read. A message sent meanwhile waits for that, or it would be sent to a session Codex does not have yet. */
 const loading = new Map<string, Promise<void>>();
 async function openHere(id: string) {
@@ -715,9 +729,13 @@ async function submitHere(text: string, images: string[] = []) {
   stopCheck(s.id);
   rounds.delete(s.id);
   await send(s.id, text, images, true);
+  if (rewound()?.now === s.id && !state.sessions[s.id].error) await leaveOut();
+}
+
+/** Makes a step back final: the session as it was before leaves the list. Codex keeps it among its archived ones. */
+async function leaveOut() {
   const back = rewound();
-  if (back?.now !== s.id || state.sessions[s.id].error) return;
-  // The new message is in, so the session it replaces leaves the list. Codex keeps it among its archived ones.
+  if (!back) return;
   setRewound(null);
   if (settings.order.includes(back.before)) change("order", settings.order.map((x: string) => (x === back.before ? back.now : x)));
   if (settings.pinned.includes(back.before)) { mark("pinned", back.before, false); mark("pinned", back.now, true); }
@@ -844,6 +862,10 @@ const elsewhere = async (go: () => unknown) => {
 };
 const editFar = far("edit", (id: string, item: Pick<Item, "id">) => elsewhere(() => { const mine = state.sessions[id].items.find((i) => i.id === item.id); return mine && editHere(id, mine); }));
 export const edit = async (id: string, item: Item) => (WEB ? set("draft", await editFar(id, { id: item.id } as any)) : editHere(id, item));
+const dropFar = far("dropEdit", () => elsewhere(dropEditHere));
+export const dropEdit = async () => (WEB ? set("draft", await dropFar()) : dropEditHere());
+const removeFromFar = far("removeFrom", (id: string, item: Pick<Item, "id">) => elsewhere(() => { const mine = state.sessions[id].items.find((i) => i.id === item.id); return mine && removeFromHere(id, mine); }));
+export const removeFrom = async (id: string, item: Item) => (WEB ? void (await removeFromFar(id, { id: item.id } as any)) : removeFromHere(id, item));
 const undoFar = far("undoEdit", () => elsewhere(undoEditHere));
 export const undoEdit = async () => (WEB ? set("draft", await undoFar()) : undoEditHere());
 

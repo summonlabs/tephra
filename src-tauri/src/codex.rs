@@ -237,6 +237,7 @@ pub fn engine_start(app: AppHandle, engine: State<Engine>, name: String, version
         let context = models["data"].as_array().into_iter().flatten().find(|m| m["id"] == model.as_str()).and_then(|m| m["context_length"].as_u64()).unwrap_or(131_072);
         crate::relay::set_room(compact.unwrap_or(context * 9 / 10) as usize);
     }
+    if let Some(folder) = &computer { crate::computer::forget_answers(folder); }
     let log = fs::File::create(data.join(log)).map_err(|e| e.to_string())?;
     let mut cmd = command(&codex);
     cmd.arg("app-server")
@@ -249,6 +250,7 @@ pub fn engine_start(app: AppHandle, engine: State<Engine>, name: String, version
     let stdout = child.stdout.take().unwrap();
     std::thread::spawn(move || {
         for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+            if let Some(folder) = &computer { crate::relay::note(&line, folder); }
             if events.send(slim(line)).is_err() {
                 return;
             }

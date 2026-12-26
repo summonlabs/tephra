@@ -4,12 +4,14 @@
 //! it, the model copies its own habit, and soon it writes nothing else. What happens to an item depends only on the item
 //! and the one after it, so the start of the prompt stays the same from request to request and Basalt's cache still holds.
 //!
-//! It also leaves out old pictures of the screen, many at a time, for the same reason.
+//! It also leaves out old pictures of the screen, many at a time, for the same reason, and adds the picture after an
+//! action when the model's script did not pass it on.
 use base64::{engine::general_purpose::STANDARD, Engine};
-use serde_json::Value;
+use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
+use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::thread;
@@ -90,7 +92,7 @@ fn pass(client: &TcpStream) -> io::Result<()> {
     // Codex gives only its compaction requests no tools.
     let compacting = request.as_ref().is_some_and(|r| r["tools"].as_array().is_none_or(|t| t.is_empty()));
     if let Some(r) = request.as_mut() {
-        if tidy(r) | forget_pictures(r, ROOM.load(Ordering::Relaxed)) | same_start(r, compacting) {
+        if tidy(r) | pass_on(r, compacting) | forget_pictures(r, ROOM.load(Ordering::Relaxed)) | same_start(r, compacting) {
             body = serde_json::to_vec(r)?;
         }
     }
@@ -132,6 +134,77 @@ pub fn set_room(tokens: usize) {
     ROOM.store(tokens, Ordering::Relaxed);
 }
 
+/// What the screen tools last answered in each session, until the next request.
+static ANSWERS: Mutex<BTreeMap<String, Vec<Value>>> = Mutex::new(BTreeMap::new());
+/// The answers that were added to the output of a call, oldest first. Codex does not know of them, so they have to be
+/// added again to every later request, or the start of the prompt would change.
+static ADDED: Mutex<Vec<(String, Vec<Value>)>> = Mutex::new(vec![]);
+/// Pictures held for that. More than a session ever keeps, and about 40 MB.
+const HELD: usize = 64;
+
+/// Takes note of an answer of the screen tools in what Codex reports.
+pub fn note(line: &str, folder: &Path) {
+    if !line.contains("\"mcpToolCall\"") || !line.contains("\"item/completed\"") { return; }
+    let Ok(told) = serde_json::from_str::<Value>(line) else { return };
+    let (p, item) = (&told["params"], &told["params"]["item"]);
+    if told["method"] != "item/completed" || item["type"] != "mcpToolCall" || item["server"] != "computer" { return; }
+    let Some(session) = p["threadId"].as_str() else { return };
+    // Codex may put the whole answer into a single text.
+    let mut content = item["result"]["content"].clone();
+    if let Some(inner) = content[0]["text"].as_str().and_then(|t| serde_json::from_str::<Value>(t).ok()).filter(|v| v["content"].is_array()) { content = inner["content"].clone(); }
+    // It cuts long ones in the middle and says so there.
+    let start = content[0]["data"].as_str().map(|d| d.split('…').next().unwrap_or_default().to_string());
+    let content = match start {
+        Some(s) if s.len() >= 1000 => crate::computer::whole_answer(folder, &s).unwrap_or(Value::Null),
+        Some(_) => Value::Null,
+        None => content,
+    };
+    let parts: Vec<Value> = content.as_array().into_iter().flatten().filter_map(|c| match c["type"].as_str()? {
+        "image" => Some(json!({"type": "input_image", "image_url": format!("data:{};base64,{}", c["mimeType"].as_str()?, c["data"].as_str()?), "detail": "high"})),
+        "text" => Some(json!({"type": "input_text", "text": c["text"]})),
+        _ => None,
+    }).collect();
+    let mut answers = ANSWERS.lock().unwrap();
+    // Without it, an older picture would pass for the one after this action.
+    if parts.is_empty() { answers.remove(session); } else { answers.insert(session.into(), parts); }
+}
+
+/// Gives the model the last answer of the screen tools if its script did not. Models forget to, and then need a second
+/// step just to look. True if the request was changed.
+fn pass_on(request: &mut Value, compacting: bool) -> bool {
+    let Some(session) = request["prompt_cache_key"].as_str().map(String::from) else { return false };
+    let Some(items) = request["input"].as_array_mut() else { return false };
+    let is_output = |i: &Value| i["type"].as_str().is_some_and(|t| t.ends_with("_call_output"));
+    let answer = ANSWERS.lock().unwrap().remove(&session);
+    let mut added = ADDED.lock().unwrap();
+    let fresh = items.iter().rposition(|i| !is_output(i)).map_or(0, |n| n + 1);
+    if let (Some(answer), Some(id), false) = (answer, items.last().filter(|i| is_output(i)).and_then(|i| i["call_id"].as_str()), compacting) {
+        let text = |p: &Value| p["text"].as_str().map(String::from);
+        let said: Vec<String> = answer.iter().filter_map(text).collect();
+        let has_picture = answer.iter().any(|p| p["type"] == "input_image");
+        let shown = items[fresh..].iter().any(|i| match &i["output"] {
+            Value::String(s) => !has_picture && said.iter().any(|t| s.contains(t)),
+            Value::Array(parts) => parts.iter().any(|p| p["type"] == "input_image" || (!has_picture && text(p).is_some_and(|s| said.iter().any(|t| s.contains(t))))),
+            _ => false,
+        });
+        if !shown && !added.iter().any(|(k, _)| k == id) { added.push((id.into(), answer)); }
+    }
+    // The oldest pictures are let go. Their place stays, so that the count of pictures does not change.
+    let pictures = |parts: &[Value]| parts.iter().filter(|p| p["type"] == "input_image" && p["image_url"] != "").count();
+    let mut over = added.iter().map(|(_, p)| pictures(p)).sum::<usize>().saturating_sub(HELD);
+    for (_, parts) in added.iter_mut() {
+        if over == 0 { break; }
+        for p in parts.iter_mut().filter(|p| p["type"] == "input_image" && p["image_url"] != "") { p["image_url"] = json!(""); over = over.saturating_sub(1); }
+    }
+    let mut changed = false;
+    for item in items.iter_mut().filter(|i| is_output(i)) {
+        let Some((_, parts)) = added.iter().find(|(id, _)| item["call_id"] == id.as_str()) else { continue };
+        if let Value::String(s) = &item["output"] { item["output"] = json!([{"type": "input_text", "text": s}]); }
+        if let Some(output) = item["output"].as_array_mut() { output.extend(parts.iter().cloned()); changed = true; }
+    }
+    changed
+}
+
 /// Tokens a picture of the screen takes.
 const SCREEN: usize = 2000;
 
@@ -141,9 +214,6 @@ const SCREEN: usize = 2000;
 /// they fill six tenths of the room, all but the last quarter go at once. Which ones go depends only on how many there
 /// are, so between two clearings the start of the prompt stays the same. True if the request was changed.
 fn forget_pictures(request: &mut Value, room: usize) -> bool {
-    if room == 0 {
-        return false;
-    }
     let Some(items) = request["input"].as_array_mut() else { return false };
     let mut screens: Vec<&mut Value> = vec![];
     let mut passed = false;
@@ -162,9 +232,9 @@ fn forget_pictures(request: &mut Value, room: usize) -> bool {
     }
     let most = (room * 6 / 10 / SCREEN).clamp(8, 60);
     let step = most - most / 4;
-    let old = screens.len().saturating_sub(most).div_ceil(step) * step;
-    for p in screens.into_iter().take(old) {
-        *p = serde_json::json!({"type": "input_text", "text": "[an older picture of the screen, no longer kept]"});
+    let old = if room == 0 { 0 } else { screens.len().saturating_sub(most).div_ceil(step) * step };
+    for (n, p) in screens.into_iter().enumerate() {
+        if n < old || p["image_url"] == "" { *p = json!({"type": "input_text", "text": "[an older picture of the screen, no longer kept]"}); }
     }
     passed || old > 0
 }
@@ -322,7 +392,6 @@ fn tidy(request: &mut Value) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
 
     #[test]
     fn compaction_starts_like_its_session() {
@@ -375,6 +444,67 @@ mod tests {
         assert_eq!((&r["input"][0]["output"][1]["type"], &r["input"][0]["output"][3]["image_url"]), (&json!("input_text"), &json!(2)));
         assert!(!forget_pictures(&mut r, 80_000));
         assert!(!forget_pictures(&mut json!({"input": (0..99).map(look).collect::<Vec<_>>()}), 0));
+    }
+
+    #[test]
+    fn a_forgotten_picture_is_passed_on() {
+        let folder = std::env::temp_dir().join(format!("tephra-answers-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let line = |n: usize| format!("Screen 1 of 1, 9 x 9 pixels. {} {n}", crate::computer::IN_FRONT);
+        // What Codex reports, with the picture cut in the middle, and the whole answer in the file of the screen tools.
+        let act = |session: &str, n: usize| {
+            let data = format!("{}{n:04}{}", "A".repeat(1000), "B".repeat(3000));
+            std::fs::write(folder.join("answer-1.json"), json!([{"type": "image", "mimeType": "image/jpeg", "data": data}, {"type": "text", "text": line(n)}]).to_string()).unwrap();
+            let cut = json!({"content": [{"type": "image", "mimeType": "image/jpeg", "data": format!("{}…2000 chars truncated…{}", &data[..1500], &data[3500..])}, {"type": "text", "text": line(n)}]}).to_string();
+            note(&json!({"method": "item/completed", "params": {"threadId": session, "item": {"type": "mcpToolCall", "server": "computer", "result": {"content": [{"type": "text", "text": cut}]}}}}).to_string(), &folder);
+            format!("data:image/jpeg;base64,{data}")
+        };
+        let call = |id: &str| json!({"type": "custom_tool_call", "call_id": id, "name": "exec", "input": "x"});
+        let out = |id: &str, output: Value| json!({"type": "custom_tool_call_output", "call_id": id, "output": output});
+        let ask = |session: &str, items: Vec<Value>| json!({"prompt_cache_key": session, "input": items});
+
+        // It goes to its own session only, and is there again in the next request.
+        let (one, two) = (act("one", 1), act("two", 2));
+        let mut r = ask("one", vec![call("a"), out("a", json!("Script completed"))]);
+        assert!(pass_on(&mut r, false));
+        assert_eq!(r["input"][1]["output"], json!([{"type": "input_text", "text": "Script completed"}, {"type": "input_image", "image_url": one, "detail": "high"}, {"type": "input_text", "text": line(1)}]));
+        let mut later = ask("one", vec![call("a"), out("a", json!("Script completed")), call("b"), out("b", json!("files"))]);
+        assert!(pass_on(&mut later, false));
+        assert_eq!((&later["input"][1], &later["input"][3]), (&r["input"][1], &out("b", json!("files"))));
+
+        // One the script did pass on is not added again.
+        let shown = out("c", json!([{"type": "input_image", "image_url": two}, {"type": "input_text", "text": line(2)}]));
+        let mut r = ask("two", vec![call("c"), shown.clone()]);
+        assert!(!pass_on(&mut r, false));
+        assert_eq!(r["input"][1], shown);
+        // A compaction gets none, and none is left for later.
+        act("two", 3);
+        assert!(!pass_on(&mut ask("two", vec![call("d"), out("d", json!("x"))]), true));
+        assert!(!pass_on(&mut ask("two", vec![call("d"), out("d", json!("x"))]), false));
+        // An answer in words, such as a refusal, is passed on too.
+        note(&json!({"method": "item/completed", "params": {"threadId": "two", "item": {"type": "mcpToolCall", "server": "computer", "result": {"content": [{"type": "text", "text": "Nothing was typed."}]}}}}).to_string(), &folder);
+        let mut r = ask("two", vec![call("e"), out("e", json!("Script completed"))]);
+        assert!(pass_on(&mut r, false));
+        assert_eq!(r["input"][1]["output"][1]["text"], "Nothing was typed.");
+
+        // However long it goes on, no more than HELD are kept in memory, and what was sent once stays the same.
+        let mut items = vec![];
+        let mut before: Option<Value> = None;
+        for n in 10..120 {
+            act("long", n);
+            items.extend([call(&format!("l{n}")), out(&format!("l{n}"), json!("ok"))]);
+            let mut r = ask("long", items.clone());
+            pass_on(&mut r, false);
+            forget_pictures(&mut r, 200_000);
+            assert!(!r["input"].as_array().unwrap().iter().any(|i| i["output"].as_array().is_some_and(|o| o.iter().any(|p| p["image_url"] == ""))));
+            assert!(ADDED.lock().unwrap().iter().flat_map(|(_, p)| p).filter(|p| p["type"] == "input_image" && p["image_url"] != "").count() <= HELD);
+            if let Some(b) = before.replace(r["input"].clone()) {
+                let same = b.as_array().unwrap().iter().zip(r["input"].as_array().unwrap()).all(|(a, b)| a == b);
+                // Only a clearing of many at once may change it: with room for 60, at the 61st and the 106th.
+                assert_eq!(same, n != 70 && n != 115, "{n}");
+            }
+        }
+        std::fs::remove_dir_all(&folder).unwrap();
     }
 
     #[test]

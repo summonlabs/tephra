@@ -10,7 +10,7 @@ import { TextShimmer } from "@opencode/ui/text-shimmer";
 import { Fold, Tool } from "./parts";
 import { settings } from "./settings";
 import { ago, Copy, enlarge } from "./chat";
-import { current, edit, fork, isFix, type Item, textOf } from "./store";
+import { current, edit, fork, isFix, type Item, removeFrom, textOf } from "./store";
 
 const LOOKS = /^(Get-Content|gc|cat|type|head|tail|Get-ChildItem|gci|ls|dir|rg|grep|findstr|Select-String|git (status|diff|log|show))\b/i;
 const HARMLESS = /^(Write-Host|Write-Output|echo|Select-Object|Format-Table|Format-List|Out-String|Measure-Object|Sort-Object|Where-Object|ForEach-Object \{ \$_\.\w+ \}|Get-Location|pwd|cd|wc|sort)\b/i;
@@ -237,7 +237,7 @@ export const turns = createRoot(() => createMemo(() => {
 }));
 
 export function Turn(p: { id: string; last: boolean }) {
-  const [open, setOpen] = createSignal(false);
+  const [open, setOpen] = createSignal(false), [sure, setSure] = createSignal(false);
   const [now, setNow] = createSignal(Date.now());
   // A step that is added belongs to the last turn. The ones before it stay as they are.
   const items = createMemo(() => {
@@ -311,6 +311,12 @@ export function Turn(p: { id: string; last: boolean }) {
           <Copy text={() => textOf(prompt()!)} label="Copy message" />
           <Show when={first() && !current()?.turn}>
             <Tool icon="edit" label="Edit message" title="Edit: goes back to before this message. Files stay as they are" onClick={() => edit(current()!.id, prompt()!)} />
+            <Show when={sure()} fallback={<Tool icon="outline-trash" label="Delete message" title="Delete this message and everything after it. Files stay as they are" onClick={() => setSure(true)} />}>
+              <span class="sure">
+                <Button size="small" variant="danger" onClick={() => { setSure(false); removeFrom(current()!.id, prompt()!); }}>Delete from here</Button>
+                <Button size="small" onClick={() => setSure(false)}>Cancel</Button>
+              </span>
+            </Show>
           </Show>
         </div>
       </Show>
