@@ -249,11 +249,13 @@ export function Sidebar() {
   );
 }
 
+/** What Tephra waits for, in a few words. */
+const waiting = () => (/^Basalt is not running/.test(state.message) ? "Basalt is off" : /loading a model/.test(state.message) ? "Basalt is loading" : "Connecting");
 /** Basalt's numbers. On a phone, where the list is out of sight, they also stand under the message box. */
 export function Stats(p: { class?: string }) {
   return (
     <button class={`stats ${p.class ?? ""}`} onClick={() => toggleContext(false)} title="Context">
-      <Show when={state.phase === "ready"} fallback={<span>Connecting</span>}>
+      <Show when={state.phase === "ready"} fallback={<span>{waiting()}</span>}>
         <Show when={settings.bar.speed}><span><b>{state.speed.tokS ? state.speed.tokS.toFixed(0) : "–"}</b> tok/s</span></Show>
         <Show when={settings.bar.prefill && state.reading?.done != null} fallback={<Show when={settings.bar.cache}><span><b>{!state.speed.tokS ? "–" : state.speed.cache > 0.995 && state.speed.cache < 1 ? (Math.floor(state.speed.cache * 1000) / 10).toFixed(1) + "%" : (state.speed.cache * 100).toFixed(0) + "%"}</b> cached</span></Show>}>
           <span><b>{Math.floor((state.reading!.done! / state.reading!.total) * 100)}%</b> read</span>

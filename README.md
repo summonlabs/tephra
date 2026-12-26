@@ -14,7 +14,8 @@ read everything after that again, and a long session can take minutes. Tephra is
 - **It keeps Basalt's cache.** Compaction starts exactly like the session did, so Basalt reuses what it has already read.
 - **It shows what is happening.** Writing speed, cache, context and prefill are always at the bottom left, and prefill
   counts up while a prompt is read.
-- **It runs on your phone too.** The same Tephra, in your phone's browser, over your home Wi-Fi. Nothing to install.
+- **It runs on your phone too.** The same Tephra, in your phone's browser, over your home Wi-Fi. It is encrypted, and there
+  is nothing to install.
 - **It leaves the model alone.** Tephra tells it what it cannot know, about a hundred words, and not how to work.
 - **It can check its own work.** Turn on Checker in Settings, and a second session looks over finished work and sends it
   back if something is missing.
@@ -66,15 +67,17 @@ There is no model picker. Tephra uses whatever Basalt has loaded. Without Basalt
 > Anyone on the same network can open the address, but they only see a number to link with. They get in only if you type that number
 > into Tephra on the PC, so never type one you did not ask for.
 >
-> The connection is plain http on purpose. For https on a local network, you would have to install and trust a certificate on every phone,
-> and linking would no longer be just an address and six digits. On a network you trust, http works well. On any other, someone with
-> the right tools could read what is sent, your chats included, and could copy a linked device's key to get in as that device.
+> **What goes between the phone and the PC is encrypted:** your chats, your orders, the six digits and the device's key. Both sides
+> agree on new keys each time the page connects, and the keys are never sent. The address still starts with http, and a browser may
+> call it "not secure", as https on a local network would need a certificate installed on every phone. The encryption keeps out
+> anyone who listens in. It cannot help if someone who controls the network changes the page itself on its way to the phone.
 >
 > **A linked device can do what you can do in Tephra.** It can send messages, switch to Full and turn on Use this PC, which lets the
 > model use your mouse, keyboard and any app. Link only your own devices, remove the ones you no longer use, and turn off
 > **Phone too** when you do not need it.
 
-It is the same interface as on the PC and stays in step with it: chats, live answers, Stop, permissions, Use this PC, settings.
+Everything between the phone and the PC is encrypted, without a certificate to install. It is the same interface as on the PC and
+stays in step with it: chats, live answers, Stop, permissions, Use this PC, settings.
 Basalt's numbers stand under the message box: writing speed, cache, context and prefill, which counts up while a prompt is read.
 Both switches are off until you turn them on. Phones give their microphone only to https pages, so on the phone use the mic of
 its keyboard.
@@ -254,6 +257,7 @@ tens of gigabytes. Git ignores them, and you can delete them at any time. The vo
 - The design of [dsh-context](https://github.com/bowenliang123/dsh-context) for the Context panel; the code is Tephra's own
 - The Windows controller of [NVIDIA NOCA](https://github.com/NVIDIA/NOCA) for using the PC, which runs as a separate program
 - [transcribe.cpp](https://github.com/handy-computer/transcribe.cpp) for speech
+- The [noble](https://github.com/paulmillr/noble-ciphers), [dalek](https://github.com/dalek-cryptography/curve25519-dalek) and [RustCrypto](https://github.com/RustCrypto/AEADs) libraries for the encryption: X25519 and ChaCha20-Poly1305
 - Anthrosevka Mono by Nan Xiao, for code
 
 The volcano is the Fissure 8 cone at Kīlauea on 28 June 2018, photographed by the United States Geological Survey.

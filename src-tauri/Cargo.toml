@@ -1,6 +1,6 @@
 [package]
 name = "tephra"
-version = "1.6.2"
+version = "1.7.0"
 edition = "2021"
 license = "MIT"
 rust-version = "1.93"
@@ -10,6 +10,7 @@ tauri-build = { version = "2", features = [] }
 
 [dependencies]
 base64 = "0.23.1"
+chacha20poly1305 = "0.11"
 getrandom = "0.4"
 flate2 = "1.1.11"
 serde = { version = "1.0.230", features = ["derive"] }
@@ -21,6 +22,7 @@ tauri = { version = "2", features = ["tray-icon"] }
 tauri-plugin-dialog = "2"
 transcribe-cpp = { version = "0.6.0", default-features = false }
 ureq = { version = "3", default-features = false, features = ["native-tls"] }
+x25519-dalek = { version = "3", default-features = false, features = ["static_secrets"] }
 
 # Tephra itself is compiled in many parts at once, which is much faster. The libraries stay as they are.
 [profile.release]

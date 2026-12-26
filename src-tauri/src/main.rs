@@ -16,6 +16,7 @@ mod readout;
 mod relay;
 mod remote;
 mod rounds;
+mod sealed;
 mod spots;
 mod settle;
 mod tray;

@@ -3,14 +3,16 @@
 //! It is the same interface as in the window. The window gives its state here in parts, a page fetches those that changed,
 //! and what the user does there is passed to the window, which does it. Other web pages must not give orders, since Tephra
 //! can run commands: so a request must name this very address, and carry a header no other page may send. Another device
-//! makes itself a long random key, and gets in only once the user has linked that key on this PC.
+//! makes itself a long random key, and gets in only once the user has linked that key on this PC. What goes to and from
+//! another device is sealed, see sealed.rs; it gets nothing but the empty interface without that.
+use crate::sealed;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{Ipv4Addr, SocketAddrV4, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{mpsc, Condvar, Mutex, MutexGuard, OnceLock};
+use std::sync::{mpsc, Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tauri::{ipc::Channel, AppHandle};
@@ -18,6 +20,8 @@ use tauri::{ipc::Channel, AppHandle};
 const PORT: u16 = 7777;
 /// The longest request, with room for several pictures.
 const LARGEST: u64 = 48 << 20;
+/// The same for a device that is not linked.
+const LITTLE: u64 = 64 << 10;
 /// How long a page waits for news before it asks again.
 const PATIENCE: Duration = Duration::from_secs(20);
 
@@ -40,6 +44,17 @@ static LINES: Mutex<BTreeMap<u64, TcpStream>> = Mutex::new(BTreeMap::new());
 static NEWS: Condvar = Condvar::new();
 static BUSY: AtomicUsize = AtomicUsize::new(0);
 
+/// What Tephra itself has to do for a page.
+trait Host: Send + Sync + 'static {
+    /// A file of the interface and its kind.
+    fn file(&self, name: &str) -> Option<(String, Vec<u8>)>;
+    fn write_down(&self, sound: &[u8], language: String) -> Result<String, String>;
+}
+impl Host for AppHandle {
+    fn file(&self, name: &str) -> Option<(String, Vec<u8>)> { self.asset_resolver().get(name.to_string()).map(|f| (f.mime_type, f.bytes)) }
+    fn write_down(&self, sound: &[u8], language: String) -> Result<String, String> { crate::voice::write_down(self, sound, Some(language)) }
+}
+
 fn live() -> MutexGuard<'static, Live> {
     LIVE.lock().unwrap_or_else(|e| e.into_inner())
 }
@@ -60,23 +75,24 @@ pub fn remote_start(app: AppHandle, phone: bool, devices: Vec<String>, orders: C
         (l.orders, l.devices) = (Some(orders), devices);
         l.turn
     };
-    let here = open_door(&app, Ipv4Addr::LOCALHOST, turn)?;
+    let host: Arc<dyn Host> = Arc::new(app.clone());
+    let here = open_door(&host, Ipv4Addr::LOCALHOST, turn)?;
     if !phone {
         return Ok([here, String::new()]);
     }
     // The tests must not be reachable from outside, nor make Windows ask about it.
     let ip = if app.config().identifier.ends_with(".test") { Some(Ipv4Addr::new(127, 0, 0, 2)) } else { home_address() };
-    let phone = ip.ok_or("This PC is not on a home network now, so a phone cannot reach it.".to_string()).and_then(|ip| open_door(&app, ip, turn));
+    let phone = ip.ok_or("This PC is not on a home network now, so a phone cannot reach it.".to_string()).and_then(|ip| open_door(&host, ip, turn));
     phone.map(|phone| [here, phone]).inspect_err(|_| remote_stop())
 }
 
-fn open_door(app: &AppHandle, ip: Ipv4Addr, turn: u64) -> Result<String, String> {
+fn open_door(host: &Arc<dyn Host>, ip: Ipv4Addr, turn: u64) -> Result<String, String> {
     let (listener, port) = (PORT..PORT + 10)
         .find_map(|p| Some((TcpListener::bind((ip, p)).ok()?, p)))
         .ok_or("Other programs use every port Tephra could take.")?;
     let door = Door { turn, at: SocketAddrV4::new(ip, port) };
     live().doors.push(door.at);
-    let app = app.clone();
+    let host = host.clone();
     let taking = thread::spawn(move || {
         for client in listener.incoming().flatten() {
             if live().turn != door.turn {
@@ -86,12 +102,12 @@ fn open_door(app: &AppHandle, ip: Ipv4Addr, turn: u64) -> Result<String, String>
                 BUSY.fetch_sub(1, Ordering::Relaxed);
                 continue;
             }
-            let (app, id) = (app.clone(), NEXT.fetch_add(1, Ordering::Relaxed));
+            let (host, id) = (host.clone(), NEXT.fetch_add(1, Ordering::Relaxed));
             if let Ok(line) = client.try_clone() {
                 LINES.lock().unwrap_or_else(|e| e.into_inner()).insert(id, line);
             }
             thread::spawn(move || {
-                let _ = talk(&app, client, door);
+                let _ = talk(&*host, client, door);
                 LINES.lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
                 BUSY.fetch_sub(1, Ordering::Relaxed);
             });
@@ -102,11 +118,11 @@ fn open_door(app: &AppHandle, ip: Ipv4Addr, turn: u64) -> Result<String, String>
 }
 
 /// Answers one request after the other, so that a page does not have to connect again for each.
-fn talk(app: &AppHandle, mut client: TcpStream, door: Door) -> io::Result<()> {
+fn talk(host: &dyn Host, mut client: TcpStream, door: Door) -> io::Result<()> {
     client.set_nodelay(true)?;
     client.set_read_timeout(Some(Duration::from_secs(30)))?;
     client.set_write_timeout(Some(Duration::from_secs(10)))?;
-    while answer(app, &mut client, door)? {}
+    while answer(host, &mut client, door)? {}
     Ok(())
 }
 
@@ -120,6 +136,7 @@ pub fn remote_stop() {
         std::mem::take(&mut l.doors)
     };
     NEWS.notify_all();
+    sealed::hang_up();
     for line in std::mem::take(&mut *LINES.lock().unwrap_or_else(|e| e.into_inner())).values() {
         let _ = line.shutdown(std::net::Shutdown::Both);
     }
@@ -217,98 +234,146 @@ fn number(device: &str, page: u64) -> Option<(String, u64)> {
     Some((number, GOOD_FOR.as_secs()))
 }
 
+struct Reply { status: &'static str, kind: String, keep: bool, body: Vec<u8> }
+fn say(status: &'static str, kind: &str, body: &str) -> Reply { Reply { status, kind: kind.into(), keep: false, body: body.into() } }
+fn no(status: &'static str) -> Reply { say(status, "text/plain", "") }
+
+/// What a page asks for, whichever way it came.
+#[derive(Default)]
+struct Wish { method: String, path: String, query: String, key: String, agent: String, language: String }
+impl Wish {
+    fn target(&mut self, target: &str) {
+        let (path, query) = target.split_once('?').unwrap_or((target, ""));
+        (self.path, self.query) = (path.into(), query.into());
+    }
+}
+
 /// Answers one request. True if another may follow on the same connection.
-fn answer(app: &AppHandle, client: &mut TcpStream, door: Door) -> io::Result<bool> {
-    let (turn, at) = (door.turn, door.at);
+fn answer(host: &dyn Host, client: &mut TcpStream, door: Door) -> io::Result<bool> {
     let mut from = BufReader::new(Read::by_ref(client).take(LARGEST + 100_000));
-    let (mut first, mut length, mut host, mut marked, mut key, mut agent, mut language) = (String::new(), 0, String::new(), false, String::new(), String::new(), String::new());
+    let (mut first, mut length, mut named, mut marked, mut line, mut number, mut wish) = (String::new(), 0u64, String::new(), false, String::new(), 0u64, Wish::default());
     if from.read_line(&mut first)? == 0 {
         return Ok(false);
     }
     loop {
-        let mut line = String::new();
-        if from.read_line(&mut line)? == 0 || line == "\r\n" {
+        let mut head = String::new();
+        if from.read_line(&mut head)? == 0 || head == "\r\n" {
             break;
         }
-        let (name, value) = line.split_once(':').unwrap_or((&line, ""));
+        let (name, value) = head.split_once(':').unwrap_or((&head, ""));
         match name.to_ascii_lowercase().as_str() {
-            "content-length" => length = value.trim().parse().unwrap_or(usize::MAX),
-            "host" => host = value.trim().to_string(),
+            "content-length" => length = value.trim().parse().unwrap_or(u64::MAX),
+            "host" => named = value.trim().to_string(),
             "x-tephra" => marked = true,
-            "authorization" => key = value.trim().trim_start_matches("Bearer ").to_string(),
-            "language" => language = value.trim().to_string(),
-            "user-agent" => agent = value.to_string(),
+            "line" => line = value.trim().to_string(),
+            "number" => number = value.trim().parse().unwrap_or(u64::MAX),
+            "language" => wish.language = value.trim().to_string(),
+            "user-agent" => wish.agent = value.to_string(),
             _ => {}
         }
     }
     let mut words = first.split(' ');
-    let (method, target) = (words.next().unwrap_or(""), words.next().unwrap_or(""));
-    let (path, query) = target.split_once('?').unwrap_or((target, ""));
-    // Answers go out past the reader, which holds the connection.
-    macro_rules! client { () => { *from.get_mut().get_mut() } }
+    wish.method = words.next().unwrap_or("").into();
+    wish.target(words.next().unwrap_or(""));
     // A connection must not outlive the address it came in by.
-    if live().turn != turn {
+    if live().turn != door.turn {
         return Ok(false);
     }
-    if !ours(&host, at) {
-        return reply(client!(), "403 Forbidden", "text/plain", "");
-    }
-    if method == "GET" && path != "/state" {
+    // Every program on this PC could already do what Tephra can. Another device needs the user's word, and a seal.
+    let away = *door.at.ip() != Ipv4Addr::LOCALHOST;
+    let (get, path) = (wish.method == "GET", wish.path.as_str());
+    let most = if away && path != "/sealed" { 0 } else if away && !sealed::line(&line).unwrap_or(false) { LITTLE } else { LARGEST };
+    let reply = if !ours(&named, door.at) {
+        no("403 Forbidden")
+    } else if get && path != "/state" {
         // The interface itself holds nothing of the user's.
         let name = path.trim_start_matches('/');
-        return match app.asset_resolver().get(if name.is_empty() { "index.html" } else { name }.to_string()) {
-            Some(file) => send(client!(), "200 OK", &file.mime_type, name.starts_with("assets/"), &file.bytes),
-            None => reply(client!(), "404 Not Found", "text/plain", ""),
-        };
-    }
-    if !matches!((method, path), ("GET", "/state") | ("POST", "/do" | "/call" | "/voice")) {
-        return reply(client!(), "404 Not Found", "text/plain", "");
-    }
-    if !marked {
-        return reply(client!(), "403 Forbidden", "text/plain", "Send the header X-Tephra: 1");
-    }
-    // Every program on this PC could already do what Tephra can; another device needs the user's word.
-    let device = (*at.ip() != Ipv4Addr::LOCALHOST).then(|| hash(key.as_bytes()));
+        host.file(if name.is_empty() { "index.html" } else { name })
+            .map_or_else(|| no("404 Not Found"), |(kind, body)| Reply { status: "200 OK", kind, keep: name.starts_with("assets/"), body })
+    } else if !(get && path == "/state" || wish.method == "POST" && matches!(path, "/do" | "/call" | "/voice" | "/hello" | "/sealed")) {
+        no("404 Not Found")
+    } else if !marked {
+        say("403 Forbidden", "text/plain", "Send the header X-Tephra: 1")
+    } else if away && path == "/hello" {
+        let mut open = String::new();
+        from.by_ref().take(length.min(100)).read_to_string(&mut open)?;
+        length = 0;
+        sealed::hello(&open).map_or_else(|| no("400 Bad Request"), |(id, open)| say("200 OK", "application/json", &json!({ "id": id, "open": open }).to_string()))
+    } else if away && path != "/sealed" {
+        // A page from before 1.7.0 that is still open.
+        say("426 Upgrade Required", "text/plain", "Open this page again.")
+    } else if !away && matches!(path, "/hello" | "/sealed") {
+        no("404 Not Found")
+    } else if length > most {
+        no("413 Content Too Large")
+    } else {
+        let mut body = vec![0; length as usize];
+        from.read_exact(&mut body)?;
+        length = 0;
+        if away { unsealed(host, door, &line, number, &body, &wish.agent) } else { carry_out(host, door, &wish, &body, None) }
+    };
+    // Windows breaks off a connection that is closed with something unread, and the answer could be lost with it.
+    if length > 0 && !get { io::copy(&mut from.by_ref().take(length.min(LARGEST)), &mut io::sink())?; }
+    send(*from.get_mut().get_mut(), &reply)
+}
+
+/// Opens a request from another device, and seals what comes of it.
+fn unsealed(host: &dyn Host, door: Door, line: &str, number: u64, body: &[u8], agent: &str) -> Reply {
+    // The page then opens a new line and asks again, as nothing was done.
+    let Some(words) = sealed::open(line, number, body) else { return no("409 Conflict") };
+    let read = || {
+        let size = u32::from_be_bytes(words.get(..4)?.try_into().ok()?) as usize;
+        Some((serde_json::from_slice::<Value>(words.get(4..4usize.checked_add(size)?)?).ok()?, &words[4 + size..]))
+    };
+    let Some((head, body)) = read() else { return no("400 Bad Request") };
+    let word = |k: &str| head[k].as_str().unwrap_or_default().to_string();
+    let mut wish = Wish { method: word("method"), key: word("key"), language: word("language"), agent: agent.into(), ..Wish::default() };
+    wish.target(&word("path"));
+    let device = hash(wish.key.as_bytes());
+    sealed::know(line, live().devices.contains(&device));
+    let reply = match (wish.method.as_str(), wish.path.as_str()) {
+        ("GET", "/me") => no("204 No Content"),
+        ("GET", "/state") | ("POST", "/do" | "/call" | "/voice") => carry_out(host, door, &wish, body, Some(device)),
+        _ => no("404 Not Found"),
+    };
+    let head = json!({ "status": reply.status[..3].parse::<u16>().unwrap_or(500) }).to_string();
+    let words = [&(head.len() as u32).to_be_bytes()[..], head.as_bytes(), &reply.body].concat();
+    sealed::seal(line, number, &words).map_or_else(|| no("409 Conflict"), |body| Reply { status: "200 OK", kind: "application/octet-stream".into(), keep: false, body })
+}
+
+/// Does what a page asks for. `device` is the other device it runs on, if it is not this PC.
+fn carry_out(host: &dyn Host, door: Door, wish: &Wish, body: &[u8], device: Option<String>) -> Reply {
     let known = |l: &Live| device.as_ref().is_none_or(|d| l.devices.contains(d));
+    let asked = |name: &str| wish.query.split('&').find_map(|p| p.strip_prefix(name)?.strip_prefix('=')?.parse::<u64>().ok()).unwrap_or(0);
     if let Some(device) = device.as_ref().filter(|_| !known(&live())) {
         // Anything but a key made by the page would be the same on many devices.
-        if key.len() != 48 || !key.bytes().all(|b| b.is_ascii_hexdigit()) {
-            return reply(client!(), "400 Bad Request", "text/plain", "");
+        if wish.key.len() != 48 || !wish.key.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return no("400 Bad Request");
         }
-        let page = query.split('&').find_map(|p| p.strip_prefix("page=")?.parse().ok()).unwrap_or(0);
-        let Some((number, left)) = number(device, page) else {
-            return reply(client!(), "503 Service Unavailable", "text/plain", "");
-        };
+        let Some((number, left)) = number(device, asked("page")) else { return no("503 Service Unavailable") };
         if let Some(orders) = live().orders.as_ref() {
-            let _ = orders.send(json!({ "do": "knock", "id": device, "name": kind(&agent), "number": number, "left": left }));
+            let _ = orders.send(json!({ "do": "knock", "id": device, "name": kind(&wish.agent), "number": number, "left": left }));
         }
-        return reply(client!(), "401 Unauthorized", "application/json", &json!({ "number": number, "left": left }).to_string());
+        return say("401 Unauthorized", "application/json", &json!({ "number": number, "left": left }).to_string());
     }
-    if method == "POST" {
-        if length as u64 > LARGEST {
-            return reply(client!(), "413 Content Too Large", "text/plain", "");
-        }
-        let mut body = vec![0; length];
-        from.read_exact(&mut body)?;
-        if path == "/voice" {
-            let answer = match crate::voice::write_down(app, &body, Some(language)) {
-                Ok(text) => json!({ "value": text }),
-                Err(e) => json!({ "error": e }),
-            };
-            return reply(client!(), "200 OK", "application/json", &answer.to_string());
-        }
-        let Ok(mut order) = serde_json::from_slice::<Value>(&body) else {
-            return reply(client!(), "400 Bad Request", "text/plain", "");
+    if wish.path == "/voice" {
+        let answer = match host.write_down(body, wish.language.clone()) {
+            Ok(text) => json!({ "value": text }),
+            Err(e) => json!({ "error": e }),
         };
-        if path == "/do" {
+        return say("200 OK", "application/json", &answer.to_string());
+    }
+    if wish.method == "POST" {
+        let Ok(mut order) = serde_json::from_slice::<Value>(body) else { return no("400 Bad Request") };
+        if wish.path == "/do" {
             if !matches!(order["do"].as_str(), Some("send" | "open" | "new" | "stop")) {
-                return reply(client!(), "400 Bad Request", "text/plain", "");
+                return no("400 Bad Request");
             }
             let sent = live().orders.as_ref().is_some_and(|o| o.send(order).is_ok());
-            return reply(client!(), if sent { "204 No Content" } else { "503 Service Unavailable" }, "text/plain", "");
+            return no(if sent { "204 No Content" } else { "503 Service Unavailable" });
         }
         if !order["name"].is_string() {
-            return reply(client!(), "400 Bad Request", "text/plain", "");
+            return no("400 Bad Request");
         }
         let (id, (tell, told)) = (NEXT.fetch_add(1, Ordering::Relaxed), mpsc::channel());
         (order["do"], order["id"]) = (json!("call"), json!(id));
@@ -316,43 +381,31 @@ fn answer(app: &AppHandle, client: &mut TcpStream, door: Door) -> io::Result<boo
         let sent = live().orders.as_ref().is_some_and(|o| o.send(order).is_ok());
         let came = if sent { told.recv_timeout(Duration::from_secs(120)).ok() } else { None };
         CALLS.lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
-        return match came {
-            Some(body) => reply(client!(), "200 OK", "application/json", &body),
-            None => reply(client!(), "503 Service Unavailable", "text/plain", ""),
-        };
+        return came.map_or_else(|| no("503 Service Unavailable"), |body| say("200 OK", "application/json", &body));
     }
-    let asked = |name: &str| query.split('&').find_map(|p| p.strip_prefix(name)?.strip_prefix('=')?.parse::<u64>().ok()).unwrap_or(0);
     // What a page has from an earlier run is worth nothing now.
     let seen = if asked("run") == run() { asked("since") } else { 0 };
     let (l, _) = NEWS
-        .wait_timeout_while(live(), PATIENCE, |l| l.turn == turn && known(l) && (l.version <= seen || l.parts.is_empty()))
+        .wait_timeout_while(live(), PATIENCE, |l| l.turn == door.turn && known(l) && (l.version <= seen || l.parts.is_empty()))
         .unwrap_or_else(|e| e.into_inner());
-    if l.turn != turn || !known(&l) {
-        drop(l);
-        return reply(client!(), "503 Service Unavailable", "text/plain", "");
+    if l.turn != door.turn || !known(&l) {
+        return no("503 Service Unavailable");
     }
     let parts: Vec<String> = l.parts.iter().filter(|(_, (version, _))| *version > seen).map(|(name, (_, json))| format!("{}:{json}", Value::from(name.as_str()))).collect();
-    let body = format!("{{\"run\":\"{}\",\"version\":{},\"parts\":{{{}}}}}", run(), l.version, parts.join(","));
-    drop(l);
-    reply(client!(), "200 OK", "application/json", &body)
+    say("200 OK", "application/json", &format!("{{\"run\":\"{}\",\"version\":{},\"parts\":{{{}}}}}", run(), l.version, parts.join(",")))
 }
 
-fn reply(client: &mut impl Write, status: &str, kind: &str, body: &str) -> io::Result<bool> {
-    send(client, status, kind, false, body.as_bytes())
-}
-
-/// A file whose name changes with what is in it may be kept. After a refusal the rest of the request may be unread, so the
-/// connection ends there.
-fn send(to: &mut impl Write, status: &str, kind: &str, keep: bool, body: &[u8]) -> io::Result<bool> {
+/// A file whose name changes with what is in it may be kept. After a refusal the connection ends.
+fn send(to: &mut impl Write, Reply { status, kind, keep, body }: &Reply) -> io::Result<bool> {
     let on = status.starts_with('2');
     let length = if status.starts_with("204") { String::new() } else { format!("Content-Length: {}\r\n", body.len()) };
-    let (cache, connection) = (if keep { "public, max-age=31536000, immutable" } else { "no-store" }, if on { "keep-alive" } else { "close" });
+    let (cache, connection) = (if *keep { "public, max-age=31536000, immutable" } else { "no-store" }, if on { "keep-alive" } else { "close" });
     let head = format!(
         "HTTP/1.1 {status}\r\nContent-Type: {kind}\r\n{length}Connection: {connection}\r\nCache-Control: {cache}\r\n\
          X-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nReferrer-Policy: no-referrer\r\n\
          Content-Security-Policy: default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self'; base-uri 'none'; form-action 'none'\r\n\r\n"
     );
-    to.write_all(&[head.as_bytes(), body].concat())?;
+    to.write_all(&[head.as_bytes(), &body[..]].concat())?;
     to.flush()?;
     Ok(on)
 }
@@ -502,6 +555,41 @@ mod tests {
         assert!(!ours("localhost:7777", at([192, 168, 1, 5])));
         for host in ["", "127.0.0.1", "127.0.0.1:7778", "evil.example:7777", "127.0.0.1.evil.example:7777"] {
             assert!(!ours(host, at([127, 0, 0, 1])), "{host}");
+        }
+    }
+
+    /// The real address with made-up chats, for a browser: DIST holds the interface. It links whoever knocks after a moment.
+    #[test]
+    #[ignore]
+    fn serves_a_browser() {
+        struct Files(std::path::PathBuf);
+        impl Host for Files {
+            fn file(&self, name: &str) -> Option<(String, Vec<u8>)> {
+                let kind = match name.rsplit('.').next()? { "html" => "text/html", "js" => "text/javascript", "css" => "text/css", "svg" => "image/svg+xml", _ => "application/octet-stream" };
+                std::fs::read(self.0.join(name)).ok().map(|b| (kind.into(), b))
+            }
+            fn write_down(&self, sound: &[u8], language: String) -> Result<String, String> { Ok(format!("{} bytes in {language}", sound.len())) }
+        }
+        let orders = Channel::new(|said| {
+            let tauri::ipc::InvokeResponseBody::Json(said) = said else { return Ok(()) };
+            let o: Value = serde_json::from_str(&said).unwrap();
+            println!("ORDER {}", said.chars().take(230).collect::<String>());
+            thread::spawn(move || {
+                if o["do"] == "knock" { thread::sleep(Duration::from_secs(3)); remote_devices(vec![o["id"].as_str().unwrap().into()]); }
+                if o["do"] == "call" { remote_reply(o["id"].as_u64().unwrap(), json!({ "value": o["args"][0].as_str().map(str::len) }).to_string()); }
+            });
+            Ok(())
+        });
+        let turn = { let mut l = live(); l.orders = Some(orders); l.turn };
+        let host: Arc<dyn Host> = Arc::new(Files(std::env::var("DIST").unwrap().into()));
+        println!("OPEN {} {}", open_door(&host, Ipv4Addr::new(127, 0, 0, 2), turn).unwrap(), open_door(&host, Ipv4Addr::LOCALHOST, turn).unwrap());
+        let parts: HashMap<String, String> = serde_json::from_str::<HashMap<String, Value>>(&std::fs::read_to_string(std::env::var("PARTS").unwrap()).unwrap()).unwrap().into_iter().map(|(k, v)| (k, v.to_string())).collect();
+        remote_put(parts, vec![]);
+        for n in 0..std::env::var("SECONDS").unwrap().parse::<u64>().unwrap() {
+            thread::sleep(Duration::from_secs(1));
+            // As after a new start of Tephra: every line is gone.
+            if n == 12 { sealed::hang_up(); println!("HUNG UP"); }
+            remote_put(HashMap::from([("live".to_string(), json!({ "reading": null, "prefilled": 2000 + n, "speed": { "tokS": 40 + n, "cache": 0.99, "state": "" } }).to_string())]), vec![]);
         }
     }
 

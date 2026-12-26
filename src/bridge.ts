@@ -1,6 +1,7 @@
 // The same interface runs in Tephra's window and, through the local address, in a browser or on a phone. There, what the
 // user does is sent to the window and done by it, so both always have the same features.
 import { Channel as OwnChannel, invoke as own } from "@tauri-apps/api/core";
+import { type Answer, sealed } from "./sealed";
 
 /** True in a browser, where there is no Tauri. */
 export const WEB = !("__TAURI_INTERNALS__" in window);
@@ -15,10 +16,13 @@ if (WEB) {
     try { localStorage.setItem(NAME, key); } catch {} // a private window has to be linked again each time
   }
 }
-export const ask = (path: string, body?: unknown) => fetch(path, {
-  cache: "no-store", method: body === undefined ? "GET" : "POST", body: body === undefined ? undefined : JSON.stringify(body),
-  headers: { "X-Tephra": "1", Authorization: `Bearer ${key}` },
-});
+/** On the PC itself nothing leaves it, so nothing has to be sealed. */
+const HERE = ["127.0.0.1", "localhost"].includes(location.hostname);
+export const ask = (path: string, body?: unknown): Promise<Answer> => {
+  const method = body === undefined ? "GET" : "POST", words = body === undefined ? undefined : JSON.stringify(body);
+  return HERE ? fetch(path, { cache: "no-store", method, body: words, headers: { "X-Tephra": "1" } })
+    : sealed(key, method, path, words === undefined ? undefined : new TextEncoder().encode(words));
+};
 
 /** Which chat the user of this device sees. An order counts for that one, even if the window has moved on. */
 export const here = { chat: () => null as string | null, folder: () => "" };
@@ -42,7 +46,8 @@ export function far<F extends (...args: any[]) => any>(name: string, f: F): F {
 
 /** Sends sound to be written down. */
 async function voice(sound: ArrayBuffer, language: string): Promise<string> {
-  const r = await fetch("/voice", { method: "POST", body: sound, headers: { "X-Tephra": "1", Authorization: `Bearer ${key}`, Language: language } }).catch(() => null);
+  const r = await (HERE ? fetch("/voice", { method: "POST", body: sound, headers: { "X-Tephra": "1", Language: language } })
+    : sealed(key, "POST", "/voice", new Uint8Array(sound), language)).catch(() => null);
   if (!r?.ok) throw new Error("Tephra on the PC cannot be reached.");
   const { value, error } = await r.json();
   if (error) throw new Error(error);
