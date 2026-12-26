@@ -28,7 +28,7 @@ function look(i: Item): Look {
   return { reads: [], other: true };
 }
 
-function doing(i: Item | undefined): string {
+export function doing(i: Item | undefined): string {
   switch (i?.type) {
     case "commandExecution": {
       const l = look(i);
@@ -278,7 +278,7 @@ export function Turn(p: { id: string; last: boolean }) {
     return out;
   });
   const took = () => {
-    if (live()) { const turn = current()?.turn, from = (turn ? spans().get(turn) : [...spans().values()].at(-1))?.[0]; return from ? (now() - from) / 1000 : 0; }
+    if (live()) { const turn = current()?.turn, from = (turn ? spans().get(turn) : [...spans().values()].at(-1))?.[0] ?? (turn ? current()?.began : undefined); return from ? (now() - from) / 1000 : 0; }
     return [...spans().values()].reduce((n, [from, to]) => n + Math.max(0, to - from), 0) / 1000;
   };
   const summary = () => [took() ? `Worked for ${took() < 1 ? "under 1s" : clock(took())}` : "Worked", gist(work())].filter(Boolean).join(", ");

@@ -4,7 +4,7 @@
 export function drag(e: PointerEvent, row: HTMLElement, rows: HTMLElement[], done: (from: number, to: number) => void) {
   const from = rows.indexOf(row);
   if (e.button !== 0 || from < 0 || rows.length < 2 || (e.target as Element).closest("input, .tools, .sure")) return;
-  const finger = e.pointerType !== "mouse", list = row.closest<HTMLElement>("nav")!;
+  const finger = e.pointerType !== "mouse", list = row.closest<HTMLElement>("nav, .files")!;
   const startX = e.clientX, startY = e.clientY, startScroll = list.scrollTop;
   let on = false, over = false, y = startY, to = from, frame = 0;
   let tops: number[] = [], highs: number[] = [], room = 0;

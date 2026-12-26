@@ -21,6 +21,8 @@ export type Session = {
   tokens: number; window: number; error: string; checking: boolean; queue: Queued[]; checkTokens: number;
   /** Replaced by a session that went back a step, and kept only until that one gets a message. */
   hidden?: boolean;
+  /** When the work under way began, for the clock while no step has told its own time. */
+  began?: number;
   /** Its folder is gone, and where that is now, if it only got another name. */
   missing?: { now: string | null } | null;
 };
@@ -157,7 +159,7 @@ function onEvent(method: string, p: any, id?: number | string) {
   if (!t || !state.sessions[t]) return;
   switch (method) {
     case "turn/started":
-      return set("sessions", t, { turn: p.turn.id, error: "", plan: [] });
+      return set("sessions", t, { turn: p.turn.id, error: "", plan: [], began: Date.now() });
     case "turn/completed":
       flush();
       set("sessions", t, { turn: null, updated: Date.now() / 1000, error: p.turn.error ? sentence(p.turn.error) : "" });

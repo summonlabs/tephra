@@ -5,7 +5,9 @@ import { chatter, hearing, unfinished } from "./hearing";
 import { sentence } from "./store";
 
 export type Stage = "" | "offer" | "download" | "listening" | "writing";
-export const [voice, set] = createStore({ stage: "" as Stage, free: false, done: 0, total: 0, seconds: 0, level: 0, wave: [] as number[], problem: "" });
+export const [voice, set] = createStore({ stage: "" as Stage, free: false, done: 0, total: 0, seconds: 0, level: 0, wave: [] as number[], problem: "",
+  /** What was heard so far and is not sent yet. */
+  heard: "" });
 export const speaking = () => voice.stage === "listening" || voice.stage === "writing";
 
 /** The model wants 16,000 samples a second. */
@@ -99,7 +101,7 @@ async function listen(begin: () => Write, post: () => void, free: boolean) {
       parts.splice(0, count, sound);
     }
     const words = [settled, await text(sound)].filter(Boolean).join(" ");
-    if (words !== shown) write((shown = words));
+    if (words !== shown) { write((shown = words)); set("heard", words); }
   };
 
   hurry = false;
@@ -127,7 +129,7 @@ async function listen(begin: () => Write, post: () => void, free: boolean) {
         const stuck = !!shown && from - grew >= wait(shown) + RATE / PIECE;
         if (on && (stuck || (over() && (whole || asked || failed)))) {
           if (failed) set("problem", failed); else if (shown && !asked && chatter(shown)) (write as Write | null)?.(""); else if (shown) post();
-          parts = parts.slice(-8); settled = shown = ""; most = 0; grew = count; write = null; whole = voiced.spoken = hurry = false;
+          parts = parts.slice(-8); settled = shown = ""; set("heard", ""); most = 0; grew = count; write = null; whole = voiced.spoken = hurry = false;
         }
       } else if (hurry) { hurry = false; post(); }
       if (on) await Promise.race([new Promise<void>((r) => { more = r; }), ended]);
@@ -150,7 +152,7 @@ async function listen(begin: () => Write, post: () => void, free: boolean) {
   } catch (e) {
     set("problem", sentence(e));
   }
-  set("stage", "");
+  set({ stage: "", heard: "" });
 }
 
 /** Hands-free: sends what was said so far without waiting for the pause. */

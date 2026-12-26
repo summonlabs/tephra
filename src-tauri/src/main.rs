@@ -98,6 +98,7 @@ fn main() {
             tray::tray,
             readout::readout,
             readout::readout_doing,
+            readout::readout_feed,
             readout::readout_screens,
             remote::remote_start,
             remote::remote_stop,

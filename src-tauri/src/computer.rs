@@ -1175,3 +1175,29 @@ pub fn serve(folder: PathBuf) {
     if let Some(Ok(mut c)) = computer.starting.and_then(|s| s.join().ok()) { c.stop(); }
     if let Some(mut c) = computer.controller { c.stop(); }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{SetWindowPos, HWND_TOPMOST, SWP_NOACTIVATE, SWP_SHOWWINDOW};
+    /// Needs the controller in a folder of its own, named by CONTROLLER. It only starts it and uses nothing.
+    #[test]
+    #[ignore]
+    fn the_controller_starts_beside_the_overlay() {
+        let (over, shown) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
+        let (stop, up) = (over.clone(), shown.clone());
+        let windows = std::thread::spawn(move || {
+            for n in 0..2 { unsafe { let w = crate::readout::show::window(); SetWindowPos(w as _, HWND_TOPMOST, 300, 300 + n * 200, 400, 200, SWP_NOACTIVATE | SWP_SHOWWINDOW); } }
+            up.store(true, Ordering::Relaxed);
+            while !stop.load(Ordering::Relaxed) { crate::readout::show::rest(Duration::from_millis(100)); }
+        });
+        while !shown.load(Ordering::Relaxed) { sleep(Duration::from_millis(10)); }
+        let began = Instant::now();
+        let started = Controller::start(Path::new(&std::env::var("CONTROLLER").unwrap()));
+        println!("STARTED {:.1}s {:?}", began.elapsed().as_secs_f32(), started.as_ref().map(|_| ()).map_err(|e| e.clone()));
+        over.store(true, Ordering::Relaxed);
+        windows.join().unwrap();
+        started.unwrap().stop();
+        assert!(began.elapsed() < Duration::from_secs(15));
+    }
+}

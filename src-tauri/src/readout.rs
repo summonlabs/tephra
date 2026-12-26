@@ -1,4 +1,4 @@
-//! Basalt's numbers in a corner of the screen, over games too, like a frame counter. It asks Basalt itself, so it goes on
+//! Basalt's numbers in a corner of the screen, over games too, like a frame counter, and if wanted the chat beside them. It asks Basalt itself, so it goes on
 //! while Tephra's window is hidden. Clicks go through it, it never takes the focus, and it is left out of every picture of
 //! the screen, so the model does not see it.
 use crate::basalt;
@@ -8,11 +8,24 @@ use std::sync::{Mutex, atomic::{AtomicU64, Ordering}};
 use std::time::{Duration, Instant};
 
 #[derive(Deserialize, Clone, Default, PartialEq)]
-pub struct Choice { on: bool, corner: String, screen: String, aside: bool }
+#[serde(default)]
+pub struct Choice {
+    on: bool, corner: String, screen: String, aside: bool,
+    /// Which numbers, in their order, and how many stand side by side.
+    order: Vec<String>, off: Vec<String>, columns: usize,
+    /// The chat: whether it shows, beside the numbers or over and under them, and its size on a screen 1080 pixels high.
+    feed: bool, beside: bool, wide: u32, high: u32,
+    /// Its letters and how dark it is behind them, in percent.
+    size: u32, shade: u32,
+    /// Whether recordings show it. Every picture of the screen does then, so the model sees it as well.
+    recorded: bool,
+}
 
 static CHOICE: Mutex<Option<Choice>> = Mutex::new(None);
 /// What the open chats are doing, in a word, as Basalt only knows about its own part.
-static DOING: Mutex<String> = Mutex::new(String::new());
+static DOING: Mutex<(String, Option<Instant>)> = Mutex::new((String::new(), None));
+/// The end of the chat: who or what each piece is from, and its words.
+static FEED: Mutex<Vec<(String, String)>> = Mutex::new(vec![]);
 static NUMBERS: Mutex<Option<Numbers>> = Mutex::new(None);
 /// Counts up when the readout is turned on or off, which ends the threads of the time before.
 static RUN: AtomicU64 = AtomicU64::new(0);
@@ -34,10 +47,30 @@ pub fn readout(choice: Choice) {
 pub fn readout_screens() -> Vec<[i32; 4]> { crate::computer::screens() }
 
 #[tauri::command]
-pub fn readout_doing(word: String) { *DOING.lock().unwrap() = word; }
+pub fn readout_doing(word: String, seconds: Option<f64>) {
+    let since = seconds.and_then(|s| Duration::try_from_secs_f64(s).ok()).and_then(|s| Instant::now().checked_sub(s));
+    *DOING.lock().unwrap() = (word, since);
+}
+
+/// Minutes and seconds, as on a stopwatch.
+fn clock(s: u64) -> String { if s < 3600 { format!("{}:{:02}", s / 60, s % 60) } else { format!("{}:{:02}:{:02}", s / 3600, s / 60 % 60, s % 60) } }
+
+#[tauri::command]
+pub fn readout_feed(lines: Vec<(String, String)>) { *FEED.lock().unwrap() = lines; }
+
+/// Where the chat goes: away from the corner, and never off the screen. Left, top, width and height.
+fn beside(numbers: (i32, i32), [x, y, w, h]: [i32; 4], edge: i32, c: &Choice) -> [i32; 4] {
+    let (right, low) = (c.corner.ends_with("right"), c.corner.starts_with("bottom"));
+    let own = |n: u32| (n.min(8000) as i64 * h as i64 / 1080) as i32;
+    // Without numbers it takes their place.
+    let (nw, nh) = (if numbers.0 > 0 { numbers.0 + edge } else { 0 }, if numbers.1 > 0 { numbers.1 + edge } else { 0 });
+    let (dx, dy) = if c.beside { (nw, 0) } else { (0, nh) };
+    let (wide, high) = (own(c.wide).min(w - 2 * edge - dx).max(0), own(c.high).min(h - 2 * edge - dy).max(0));
+    [if right { x + w - edge - dx - wide } else { x + edge + dx }, if low { y + h - edge - dy - high } else { y + edge + dy }, wide, high]
+}
 
 #[derive(Clone, Default, PartialEq, Debug)]
-struct Numbers { up: bool, slot: u64, state: String, speed: f64, cache: Option<f64>, used: u64, room: u64, prefill: f64, read: Option<u64> }
+struct Numbers { up: bool, slot: u64, state: String, speed: f64, cache: Option<f64>, used: u64, room: u64, prefill: f64, read: Option<u64>, gpu: Option<f64> }
 
 impl Numbers {
     /// Between requests Basalt gives no speeds, so the last ones stay.
@@ -66,6 +99,7 @@ impl Numbers {
         }
     }
     fn metrics(&mut self, m: &Value) {
+        self.gpu = m["hardware"]["gpus"][0]["mem_used"].as_f64();
         let Some(last) = m["requests"].as_array().into_iter().flatten().max_by(|a, b| a["time"].as_f64().unwrap_or(0.0).total_cmp(&b["time"].as_f64().unwrap_or(0.0))) else { return };
         let n = |k: &str| last[k].as_f64().unwrap_or(0.0);
         if n("prompt_tokens") > 0.0 { self.cache = Some(n("reused") / n("prompt_tokens")); }
@@ -73,9 +107,18 @@ impl Numbers {
         if n("prompt_ms") > 0.0 && n("prompt_tokens") > n("reused") { self.prefill = (n("prompt_tokens") - n("reused")) / n("prompt_ms") * 1000.0; }
         if self.state == "idle" && n("decode_tok_s") > 0.0 { self.speed = n("decode_tok_s"); }
     }
-    /// Each line: what stands out, and what it is.
-    fn lines(&self, doing: &str) -> Vec<(String, String)> {
-        if !self.up { return vec![("Basalt is off".into(), String::new())]; }
+    /// The chosen numbers, in rows of so many.
+    fn rows(&self, doing: &str, seconds: Option<u64>, c: &Choice) -> Vec<Vec<(String, String)>> {
+        let mut all = self.lines(doing);
+        // How long the work has gone on, so that a step that hangs is seen to hang.
+        if let (true, Some(s)) = (self.up, seconds) { all[0].2 = format!("{} {}", all[0].2, clock(s)).trim().into(); }
+        if !self.up { return vec![vec![(all[0].1.clone(), all[0].2.clone())]]; }
+        let chosen: Vec<_> = c.order.iter().filter(|k| !c.off.contains(k)).filter_map(|k| all.iter().find(|l| l.0 == k)).map(|l| (l.1.clone(), l.2.clone())).collect();
+        chosen.chunks(c.columns.clamp(1, 6)).map(<[_]>::to_vec).collect()
+    }
+    /// Each number: its name in the settings, what stands out, and what it is.
+    fn lines(&self, doing: &str) -> Vec<(&'static str, String, String)> {
+        if !self.up { return vec![("doing", "Basalt is off".into(), String::new())]; }
         let word = match (self.state.as_str(), doing) {
             ("prefill", _) => "Prefilling",
             (_, d) if !d.is_empty() => d,
@@ -83,13 +126,15 @@ impl Numbers {
             _ => "Writing",
         };
         let dash = |x: f64, s: String| if x > 0.0 { s } else { "–".into() };
-        vec![
-            (word.into(), self.read.map(|r| format!("{r}%")).unwrap_or_default()),
-            (dash(self.speed, format!("{:.0}", self.speed)), "tok/s".into()),
-            (self.cache.map_or("–".into(), |c| format!("{:.0}%", if c < 1.0 { (c * 100.0).min(99.0) } else { 100.0 })), "cached".into()),
-            (short(self.used as f64), format!("of {}", short(self.room as f64))),
-            (dash(self.prefill, short(self.prefill)), "prefill".into()),
-        ]
+        let mut all = vec![
+            ("doing", word.into(), self.read.map(|r| format!("{r}%")).unwrap_or_default()),
+            ("speed", dash(self.speed, format!("{:.0}", self.speed)), "tok/s".into()),
+            ("cache", self.cache.map_or("–".into(), |c| format!("{:.0}%", if c < 1.0 { (c * 100.0).min(99.0) } else { 100.0 })), "cached".into()),
+            ("context", short(self.used as f64), format!("of {}", short(self.room as f64))),
+            ("prefill", dash(self.prefill, short(self.prefill)), "prefill".into()),
+        ];
+        if let Some(g) = self.gpu { all.push(("gpu", format!("{:.1}", g / (1u64 << 30) as f64), "GB".into())); }
+        all
     }
 }
 
@@ -116,10 +161,10 @@ fn ask(run: u64) {
 }
 
 #[cfg(windows)]
-mod show {
+pub(crate) mod show {
     use super::*;
     use std::ptr::null_mut;
-    use windows_sys::Win32::Foundation::{POINT, SIZE};
+    use windows_sys::Win32::Foundation::{POINT, RECT, SIZE};
     use windows_sys::Win32::Graphics::Gdi::*;
     use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
@@ -127,7 +172,7 @@ mod show {
 
     /// The text as a picture with see-through surroundings, four bytes a pixel, and its size. A dark rim keeps it readable
     /// on anything.
-    pub fn draw(lines: &[(String, String)], height: i32, right: bool) -> (Vec<u8>, i32, i32) {
+    pub fn draw(rows: &[Vec<(String, String)>], height: i32, right: bool) -> (Vec<u8>, i32, i32) {
         unsafe {
             let dc = CreateCompatibleDC(null_mut());
             let font = |weight: u32| CreateFontW(-height, 0, 0, 0, weight as i32, 0, 0, 0, DEFAULT_CHARSET as u32, OUT_DEFAULT_PRECIS as u32, CLIP_DEFAULT_PRECIS as u32, ANTIALIASED_QUALITY as u32, 0, wide("Segoe UI").as_ptr());
@@ -135,8 +180,11 @@ mod show {
             let first = SelectObject(dc, fonts[0]);
             let size = |n: usize, s: &str| { let mut z = SIZE { cx: 0, cy: 0 }; SelectObject(dc, fonts[n]); let w = wide(s); GetTextExtentPoint32W(dc, w.as_ptr(), w.len() as i32 - 1, &mut z); z };
             let (rim, gap, step) = ((height / 9).max(1), height / 4, size(0, "0").cy);
-            let widths: Vec<_> = lines.iter().map(|(a, b)| { let (x, y) = (size(0, a).cx, size(1, b).cx); (x, if b.is_empty() { x } else { x + gap + y }) }).collect();
-            let (w, h) = (widths.iter().map(|x| x.1).max().unwrap_or(0) + 2 * rim, step * lines.len() as i32 + 2 * rim);
+            let widths: Vec<Vec<_>> = rows.iter().map(|r| r.iter().map(|(a, b)| { let (x, y) = (size(0, a).cx, size(1, b).cx); (x, if b.is_empty() { x } else { x + gap + y }) }).collect()).collect();
+            // Numbers that stand under each other share a column as wide as the widest.
+            let columns: Vec<i32> = (0..rows.iter().map(Vec::len).max().unwrap_or(0)).map(|c| widths.iter().filter_map(|r| r.get(c)).map(|x| x.1).max().unwrap_or(0)).collect();
+            let start = |c: usize| rim + columns[..c].iter().map(|x| x + height).sum::<i32>();
+            let (w, h) = (start(columns.len()) + rim - if columns.is_empty() { 0 } else { height }, step * rows.len() as i32 + 2 * rim);
             let mut form: BITMAPINFO = std::mem::zeroed();
             form.bmiHeader = BITMAPINFOHEADER { biSize: size_of::<BITMAPINFOHEADER>() as u32, biWidth: w, biHeight: -h, biPlanes: 1, biBitCount: 32, ..std::mem::zeroed() };
             let mut bits = null_mut();
@@ -144,8 +192,8 @@ mod show {
             if bitmap.is_null() { SelectObject(dc, first); for f in fonts { DeleteObject(f); } DeleteDC(dc); return (vec![], 0, 0); }
             let old = SelectObject(dc, bitmap);
             SetBkMode(dc, TRANSPARENT as i32);
-            for (n, ((a, b), (x, all))) in lines.iter().zip(&widths).enumerate() {
-                let (left, top) = (if right { w - rim - all } else { rim }, rim + n as i32 * step);
+            for (n, c, (a, b), (x, all)) in rows.iter().zip(&widths).enumerate().flat_map(|(n, (r, s))| r.iter().zip(s).enumerate().map(move |(c, (l, s))| (n, c, l, s))) {
+                let (left, top) = (start(c) + if right { columns[c] - all } else { 0 }, rim + n as i32 * step);
                 // How much of a pixel a letter covers: in red for what stands out, in green for the rest.
                 for (f, s, at, color) in [(0, a, left, 0x0000FF), (1, b, left + x + gap, 0x00FF00)] {
                     let s = wide(s);
@@ -167,6 +215,59 @@ mod show {
                 // Already multiplied by how solid the pixel is, as Windows wants it. Blue, green, red.
                 for (c, (l, s)) in [(38, 214), (170, 218), (255, 222)].into_iter().enumerate() { out[i + c] = ((loud * l + soft * s) / 255).min(ink) as u8; }
                 out[i + 3] = (ink + dark * (255 - ink) / 255) as u8;
+            } }
+            (out, w, h)
+        }
+    }
+
+    /// The end of the chat on a see-through ground, the newest at the bottom. What does not fit goes off at the top.
+    pub fn feed(lines: &[(String, String)], w: i32, h: i32, height: i32, shade: u32) -> (Vec<u8>, i32, i32) {
+        unsafe {
+            let dc = CreateCompatibleDC(null_mut());
+            let font = |weight: u32| CreateFontW(-height, 0, 0, 0, weight as i32, 0, 0, 0, DEFAULT_CHARSET as u32, OUT_DEFAULT_PRECIS as u32, CLIP_DEFAULT_PRECIS as u32, ANTIALIASED_QUALITY as u32, 0, wide("Segoe UI").as_ptr());
+            let fonts = [font(FW_SEMIBOLD), font(FW_BOLD)];
+            let mut form: BITMAPINFO = std::mem::zeroed();
+            form.bmiHeader = BITMAPINFOHEADER { biSize: size_of::<BITMAPINFOHEADER>() as u32, biWidth: w, biHeight: -h, biPlanes: 1, biBitCount: 32, ..std::mem::zeroed() };
+            let mut bits = null_mut();
+            let bitmap = CreateDIBSection(dc, &form, DIB_RGB_COLORS, &mut bits, null_mut(), 0);
+            if bitmap.is_null() { for f in fonts { DeleteObject(f); } DeleteDC(dc); return (vec![], 0, 0); }
+            let (old, first) = (SelectObject(dc, bitmap), SelectObject(dc, fonts[0]));
+            SetBkMode(dc, TRANSPARENT as i32);
+            let pad = height / 2;
+            IntersectClipRect(dc, pad, pad, w - pad, h - pad);
+            let mut low = h - pad;
+            for (who, words) in lines.iter().rev() {
+                if low <= pad { break; }
+                // How much of a pixel a letter covers: in red for the user, in green for the model, in blue for what it does.
+                let (f, color) = match who.as_str() { "user" => (1, 0x0000FF), "did" => (0, 0xFF0000), _ => (0, 0x00FF00) };
+                SelectObject(dc, fonts[f]); SetTextColor(dc, color);
+                let s = wide(words);
+                let how = DT_WORDBREAK | DT_EDITCONTROL | DT_NOPREFIX;
+                let mut r = RECT { left: pad, top: 0, right: w - pad, bottom: 0 };
+                DrawTextW(dc, s.as_ptr(), s.len() as i32 - 1, &mut r, how | DT_CALCRECT);
+                let tall = r.bottom;
+                let mut r = RECT { left: pad, top: low - tall, right: w - pad, bottom: low };
+                DrawTextW(dc, s.as_ptr(), s.len() as i32 - 1, &mut r, how);
+                low -= tall + height / 3;
+            }
+            GdiFlush();
+            let cover = std::slice::from_raw_parts(bits as *const u8, (w * h * 4) as usize).to_vec();
+            SelectObject(dc, old); SelectObject(dc, first); DeleteObject(bitmap); for f in fonts { DeleteObject(f); } DeleteDC(dc);
+            let ground = shade * 255 / 100;
+            let ink = |i: usize| (cover[i] as u32 + cover[i + 1] as u32 + cover[i + 2] as u32).min(255);
+            let mut out = vec![0u8; cover.len()];
+            for y in 0..h as usize { for x in 0..w as usize {
+                let i = (y * w as usize + x) * 4;
+                let solid = ink(i);
+                // A thin shadow keeps the words readable where the ground is clear.
+                let near = if solid == 255 { 0 } else {
+                    let row = w as usize * 4;
+                    [(x > 0, i.wrapping_sub(4)), (x + 1 < w as usize, i + 4), (y > 0, i.wrapping_sub(row)), (y + 1 < h as usize, i + row)].iter().filter(|p| p.0).map(|p| ink(p.1)).max().unwrap_or(0) * 200 / 255
+                };
+                let dark = ground.max(near);
+                let (did, said, user) = (cover[i] as u32, cover[i + 1] as u32, cover[i + 2] as u32);
+                for (c, (u, s, d)) in [(38, 214, 158), (170, 218, 190), (255, 222, 205)].into_iter().enumerate() { out[i + c] = ((user * u + said * s + did * d) / 255).min(solid) as u8; }
+                out[i + 3] = (solid + dark * (255 - solid) / 255) as u8;
             } }
             (out, w, h)
         }
@@ -232,40 +333,82 @@ mod show {
         }
     }
 
+    /// What stands on one screen: each window with what it shows now, how large the numbers are and the widest they were.
+    struct Spot { numbers: (isize, String), feed: (isize, String), size: (i32, i32), broad: i32, fresh: bool }
+    fn hide((w, was): &mut (isize, String)) { if !was.is_empty() { unsafe { ShowWindow(*w as _, SW_HIDE); } was.clear(); } }
+    fn show((w, was): &mut (isize, String), now: String, picture: &(Vec<u8>, i32, i32), x: i32, y: i32) {
+        put(*w, picture, x, y);
+        if was.is_empty() { unsafe { ShowWindow(*w as _, SW_SHOWNOACTIVATE); } }
+        *was = now;
+    }
+
+    /// Waits, but answers at once what other programs ask these windows. The controller for the PC asks every window on the
+    /// screen many times before it is ready. Answers that took a tenth of a second each made it give up.
+    pub fn rest(time: Duration) {
+        let end = Instant::now() + time;
+        loop {
+            unsafe {
+                let mut m = std::mem::zeroed();
+                while PeekMessageW(&mut m, null_mut(), 0, 0, PM_REMOVE) != 0 { DispatchMessageW(&m); }
+                let left = end.saturating_duration_since(Instant::now()).as_millis() as u32;
+                if left == 0 { return; }
+                MsgWaitForMultipleObjects(0, std::ptr::null(), 0, left, QS_ALLINPUT);
+            }
+        }
+    }
+
     pub fn serve(run: u64) {
-        let mut windows: Vec<(isize, String)> = vec![];
+        let (mut spots, mut before): (Vec<Spot>, Choice) = (vec![], Choice::default());
         let (mut tick, mut last) = (0u32, 0isize);
         while RUN.load(Ordering::Relaxed) == run {
             let choice = CHOICE.lock().unwrap().clone().unwrap_or_default();
             let numbers = NUMBERS.lock().unwrap().clone();
             if let Some(numbers) = numbers {
-                let lines = numbers.lines(&DOING.lock().unwrap());
+                let (word, since) = DOING.lock().unwrap().clone();
+                let rows = numbers.rows(&word, since.map(|s| s.elapsed().as_secs()), &choice);
+                let said = if choice.feed { FEED.lock().unwrap().clone() } else { vec![] };
                 let places = places(&choice.screen, choice.aside, &mut last);
                 let (right, low) = (choice.corner.ends_with("right"), choice.corner.starts_with("bottom"));
-                while windows.len() < places.len() { match window() { 0 => return, w => windows.push((w, String::new())) } }
-                for (n, (w, was)) in windows.iter_mut().enumerate() {
-                    let Some([x, y, wide, high]) = places.get(n).copied() else {
-                        if !was.is_empty() { unsafe { ShowWindow(*w as _, SW_HIDE); } was.clear(); }
-                        continue;
-                    };
-                    let now = format!("{lines:?}{:?}{}", places[n], choice.corner);
-                    if now != *was {
-                        let height = (high / 90).max(15);
-                        let picture = draw(&lines, height, right);
-                        let edge = height / 2;
-                        put(*w, &picture, if right { x + wide - picture.1 - edge } else { x + edge }, if low { y + high - picture.2 - edge } else { y + edge });
-                        if was.is_empty() { unsafe { ShowWindow(*w as _, SW_SHOWNOACTIVATE); } }
-                        *was = now;
+                let anew = before != choice;
+                if anew { before = choice.clone(); }
+                while spots.len() < places.len() {
+                    let (a, b) = (window(), window());
+                    if a == 0 || b == 0 { return; }
+                    spots.push(Spot { numbers: (a, String::new()), feed: (b, String::new()), size: (0, 0), broad: 0, fresh: true });
+                }
+                for (n, spot) in spots.iter_mut().enumerate() {
+                    if anew || spot.fresh {
+                        (spot.broad, spot.fresh) = (0, false);
+                        let how = if choice.recorded { WDA_NONE } else { WDA_EXCLUDEFROMCAPTURE };
+                        for w in [spot.numbers.0, spot.feed.0] { if unsafe { SetWindowDisplayAffinity(w as _, how) } == 0 { return; } }
+                    }
+                    let Some(area) = places.get(n).copied() else { hide(&mut spot.numbers); hide(&mut spot.feed); continue };
+                    let [x, y, wide, high] = area;
+                    let (height, edge) = ((high / 90).max(15), (high / 90).max(15) / 2);
+                    let now = format!("{rows:?}{area:?}{}", choice.corner);
+                    if rows.is_empty() { hide(&mut spot.numbers); spot.size = (0, 0); }
+                    else if now != spot.numbers.1 {
+                        let picture = draw(&rows, height, right);
+                        spot.size = (picture.1, picture.2);
+                        show(&mut spot.numbers, now, &picture, if right { x + wide - picture.1 - edge } else { x + edge }, if low { y + high - picture.2 - edge } else { y + edge });
+                    }
+                    // The numbers get wider and narrower all the time. The feed beside them stays where the widest left it.
+                    spot.broad = spot.broad.max(spot.size.0);
+                    let [fx, fy, fw, fh] = beside((spot.broad, spot.size.1), area, edge, &choice);
+                    let now = format!("{said:?}{:?}{}{}", [fx, fy, fw, fh], choice.size, choice.shade);
+                    if said.is_empty() || fw < 40 || fh < 20 { hide(&mut spot.feed); }
+                    else if now != spot.feed.1 {
+                        let letters = (height as i64 * choice.size.clamp(50, 200) as i64 / 100) as i32;
+                        show(&mut spot.feed, now, &feed(&said, fw, fh, letters, choice.shade.min(100)), fx, fy);
                     }
                     // A game that came to the front may have put itself above.
-                    if tick % 10 == 0 { unsafe { SetWindowPos(*w as _, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE); } }
+                    if tick % 10 == 0 { for w in [spot.numbers.0, spot.feed.0] { unsafe { SetWindowPos(w as _, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE); } } }
                 }
             }
             tick = tick.wrapping_add(1);
-            unsafe { let mut m = std::mem::zeroed(); while PeekMessageW(&mut m, null_mut(), 0, 0, PM_REMOVE) != 0 { DispatchMessageW(&m); } }
-            std::thread::sleep(Duration::from_millis(100));
+            rest(Duration::from_millis(100));
         }
-        for (w, _) in windows { unsafe { DestroyWindow(w as _); } }
+        for s in spots { unsafe { DestroyWindow(s.numbers.0 as _); DestroyWindow(s.feed.0 as _); } }
     }
 }
 
@@ -276,16 +419,95 @@ mod tests {
     #[test]
     fn says_what_basalt_is_doing() {
         let (mut n, mut p, t) = (Numbers::default(), None, Instant::now());
-        assert_eq!(n.lines("Thinking")[0].0, "Basalt is off");
+        assert_eq!(n.lines("Thinking")[0].1, "Basalt is off");
+        let said = |n: &Numbers, d: &str| n.lines(d).into_iter().map(|l| (l.1, l.2)).collect::<Vec<_>>();
         let row = |state: &str, done: u64, made: u64| json!([{ "id": 0, "n_ctx": 131072, "is_processing": state != "idle", "state": state, "tok_s": if made > 0 { 124.4 } else { 0.0 }, "generated": made, "prompt_tokens": 68000, "prefill_done": done, "started": 5.0, "ctx_used": 68446 }]);
         n.slots(&row("prefill", 34000, 0), &mut p, t);
         n.slots(&row("prefill", 51000, 0), &mut p, t + Duration::from_secs(5));
-        assert_eq!(n.lines("Thinking")[0], ("Prefilling".into(), "75%".into()));
-        assert_eq!(n.lines("")[4], ("3.4k".into(), "prefill".into()));
+        assert_eq!(said(&n, "Thinking")[0], ("Prefilling".into(), "75%".into()));
+        assert_eq!(said(&n, "")[4], ("3.4k".into(), "prefill".into()));
         n.slots(&row("decode", 68000, 300), &mut p, t);
-        assert_eq!(n.lines("Thinking")[..2], [("Thinking".into(), String::new()), ("124".into(), "tok/s".into())]);
+        assert_eq!(said(&n, "Thinking")[..2], [("Thinking".into(), String::new()), ("124".into(), "tok/s".into())]);
         n.slots(&row("idle", 0, 0), &mut p, t);
         n.metrics(&json!({ "requests": [{ "time": 2.0, "prompt_tokens": 1000, "reused": 999, "prompt_ms": 10.0 }, { "time": 1.0, "prompt_tokens": 9, "reused": 0 }] }));
-        assert_eq!(n.lines(""), [("Idle", ""), ("124", "tok/s"), ("99%", "cached"), ("68k", "of 131k"), ("100", "prefill")].map(|(a, b)| (a.to_string(), b.to_string())));
+        assert_eq!(said(&n, ""), [("Idle", ""), ("124", "tok/s"), ("99%", "cached"), ("68k", "of 131k"), ("100", "prefill")].map(|(a, b)| (a.to_string(), b.to_string())));
+    }
+
+    #[test]
+    fn numbers_come_as_chosen() {
+        let mut n = Numbers { up: true, state: "idle".into(), speed: 48.0, ..Default::default() };
+        let c = |order: &[&str], off: &[&str], columns| Choice { order: order.iter().map(|s| s.to_string()).collect(), off: off.iter().map(|s| s.to_string()).collect(), columns, ..Default::default() };
+        let first = |n: &Numbers, c: &Choice| n.rows("", None, c).iter().map(|r| r.iter().map(|x| x.0.clone()).collect::<Vec<_>>().join(" ")).collect::<Vec<_>>();
+        // GPU memory shows once Basalt has told it.
+        assert_eq!(first(&n, &c(&["gpu", "speed", "doing"], &[], 2)), ["48 Idle"]);
+        n.metrics(&json!({ "requests": [], "hardware": { "gpus": [{ "mem_used": 32212254720u64 }] } }));
+        assert_eq!(first(&n, &c(&["gpu", "speed", "doing"], &[], 2)), ["30.0 48", "Idle"]);
+        assert_eq!(first(&n, &c(&["gpu", "speed", "doing"], &["speed"], 1)), ["30.0", "Idle"]);
+        assert!(first(&n, &c(&["gpu"], &["gpu"], 1)).is_empty());
+    }
+
+    #[test]
+    fn a_running_clock_follows_the_word() {
+        let n = Numbers { up: true, state: "decode".into(), ..Default::default() };
+        let c = Choice { order: vec!["doing".into()], columns: 1, ..Default::default() };
+        assert_eq!(n.rows("Using the screen", Some(83), &c), [[("Using the screen".to_string(), "1:23".to_string())]]);
+        assert_eq!(Numbers { state: "prefill".into(), read: Some(42), ..n }.rows("Thinking", Some(5), &c), [[("Prefilling".to_string(), "42% 0:05".to_string())]]);
+        assert_eq!(clock(3725), "1:02:05");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn the_windows_answer_at_once() {
+        use windows_sys::Win32::UI::WindowsAndMessaging::*;
+        let (tell, told) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            tell.send(show::window()).unwrap();
+            for _ in 0..30 { show::rest(Duration::from_millis(100)); }
+        });
+        let window = told.recv().unwrap();
+        assert_ne!(window, 0);
+        let began = Instant::now();
+        for _ in 0..50 { assert_ne!(unsafe { SendMessageTimeoutW(window as _, WM_NULL, 0, 0, SMTO_NORMAL, 1000, std::ptr::null_mut()) }, 0); }
+        assert!(began.elapsed() < Duration::from_millis(500), "{:?}", began.elapsed());
+    }
+
+    #[test]
+    fn the_chat_grows_away_from_the_corner() {
+        let screen = [100, 0, 1920, 1080];
+        let c = |corner: &str, beside, wide, high| Choice { corner: corner.into(), beside, wide, high, ..Default::default() };
+        assert_eq!(beside((90, 120), screen, 8, &c("bottom-left", false, 420, 260)), [108, 684, 420, 260]);
+        assert_eq!(beside((90, 120), screen, 8, &c("bottom-left", true, 420, 260)), [206, 812, 420, 260]);
+        assert_eq!(beside((90, 120), screen, 8, &c("top-right", true, 420, 260)), [1494, 8, 420, 260]);
+        assert_eq!(beside((90, 120), screen, 8, &c("top-right", false, 420, 260)), [1592, 136, 420, 260]);
+        assert_eq!(beside((0, 0), screen, 8, &c("top-left", true, 420, 260)), [108, 8, 420, 260]);
+        // It takes what room there is, and twice the pixels on a screen twice as high.
+        assert_eq!(beside((90, 120), screen, 8, &c("top-left", false, 9000, 9000)), [108, 136, 1904, 936]);
+        assert_eq!(beside((0, 0), [0, 0, 3840, 2160], 16, &c("top-left", false, 420, 260))[2..], [840, 520]);
+    }
+
+    /// Writes what the overlay looks like over a bright and a dark ground, to be looked at.
+    #[cfg(windows)]
+    #[test]
+    #[ignore]
+    fn paints() {
+        let n = Numbers { up: true, state: "decode".into(), speed: 48.0, cache: Some(0.99), used: 84_000, room: 131_072, prefill: 2150.0, gpu: Some(3.1e10), ..Default::default() };
+        let order = ["doing", "speed", "cache", "context", "prefill", "gpu"].map(String::from).to_vec();
+        let said = [("user", "Continue playing the game!"), ("said", "Market drifted down. Tomota ¥8,126, Hardbank ¥21,074. I'll buy 1 Tomota on Monday after tax."), ("user", "Finish up your move, save, then break."), ("said", "Finishing up: dismissing the news, pausing, then saving."), ("did", "The save list is open. The oldest row is at the bottom, so I press Down until it is marked.")].map(|(a, b)| (a.to_string(), b.to_string()));
+        let (w, h) = (1920, 1080);
+        let mut img = image::RgbImage::from_fn(w, h, |x, y| if x < w / 2 { image::Rgb([20, 60 + (y / 12) as u8, 40]) } else { image::Rgb([235, 235, 225 - (y / 12) as u8]) });
+        for (corner, by, columns) in [("bottom-left", false, 2), ("top-right", true, 1), ("top-left", true, 3), ("bottom-right", false, 1)] {
+            let c = Choice { corner: corner.into(), beside: by, wide: 420, high: 260, columns, order: order.clone(), ..Default::default() };
+            let (right, low, edge) = (corner.ends_with("right"), corner.starts_with("bottom"), 7);
+            let a = show::draw(&n.rows("Thinking", Some(83), &c), 15, right);
+            let [x, y, fw, fh] = beside((a.1, a.2), [0, 0, w as i32, h as i32], edge, &c);
+            let at = (if right { w as i32 - a.1 - edge } else { edge }, if low { h as i32 - a.2 - edge } else { edge });
+            for ((p, pw, ph), (x, y)) in [(show::feed(&said, fw, fh, 15, 60), (x, y)), (a, at)] {
+                for j in 0..ph { for i in 0..pw {
+                    let k = ((j * pw + i) * 4) as usize; let to = img.get_pixel_mut((x + i) as u32, (y + j) as u32);
+                    for c in 0..3 { to.0[c] = (p[k + 2 - c] as u32 + to.0[c] as u32 * (255 - p[k + 3] as u32) / 255).min(255) as u8; }
+                } }
+            }
+        }
+        img.save(std::env::var("PAINT").unwrap()).unwrap();
     }
 }

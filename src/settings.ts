@@ -15,6 +15,8 @@ export const BAR = [
   { value: "prefill", label: "Prefill speed" }, { value: "gpu", label: "GPU memory" },
 ] as const;
 
+/** What can stand on the screen. */
+export const NUMBERS: Record<string, string> = { doing: "What it is doing", speed: "Writing speed", cache: "Cache", context: "Context", prefill: "Prefill speed", gpu: "GPU memory" };
 export const CORNERS = [
   { value: "top-left", label: "Top left" }, { value: "top-right", label: "Top right" },
   { value: "bottom-left", label: "Bottom left" }, { value: "bottom-right", label: "Bottom right" },
@@ -27,7 +29,11 @@ export const DEFAULTS = {
   compactAt: 0,
   bar: { speed: true, cache: true, context: true, prefill: true, gpu: false },
   /** The numbers in a corner of the screen, over other programs. `screen` is "used", "all" or a number. */
-  readout: { on: false, corner: "top-right", screen: "used", aside: false },
+  readout: { on: false, corner: "top-right", screen: "used", aside: false, order: ["doing", "speed", "cache", "context", "prefill", "gpu"], off: [] as string[], columns: 1,
+    /** The chat beside the numbers. Its size is in pixels on a screen 1080 high, its letters and its ground in percent. */
+    feed: false, beside: false, wide: 420, high: 260, size: 100, shade: 60,
+    /** Whether recordings show both, for a demo. The model then sees them as well. */
+    recorded: false },
   checker: false,
   /** Opens the session used last instead of the start screen. */
   reopen: false,

@@ -1,6 +1,6 @@
 [package]
 name = "tephra"
-version = "1.5.2"
+version = "1.6.1"
 edition = "2021"
 license = "MIT"
 rust-version = "1.93"

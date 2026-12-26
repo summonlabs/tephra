@@ -1,4 +1,4 @@
-import { createEffect, createMemo, createSignal, For, on, onCleanup, onMount, Show } from "solid-js";
+import { createEffect, createMemo, createSignal, For, on, onCleanup, onMount, Show, untrack } from "solid-js";
 import { invoke, WEB } from "./bridge";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { Changes, closeChanges } from "./Changes";
@@ -15,7 +15,7 @@ import { Left } from "./Left";
 import { rpc } from "./bridge";
 import { settings } from "./settings";
 import { SettingsPanel } from "./SettingsPanel";
-import { Turn, turns } from "./Turn";
+import { doing, Turn, turns } from "./Turn";
 import { lookForUpdate } from "./update";
 import { Preview } from "./Preview";
 import { Button } from "@opencode/ui/button";
@@ -24,8 +24,9 @@ import { IconButton } from "@opencode/ui/icon-button";
 import { Composer } from "./Composer";
 import { Sidebar, Start, Stats } from "./Sidebar";
 import { TitleBar } from "./TitleBar";
+import { voice } from "./voice";
 import { admit, openRemote, remote } from "./remote";
-import { type Approval, connect, current, decide, followModel, newSession, open, pollReading, pollSpeed, sentCount, state } from "./store";
+import { type Approval, connect, current, decide, followModel, newSession, open, pollReading, pollSpeed, sentCount, state, textOf } from "./store";
 
 /** A device that opened the phone's address links with the number it shows, typed here. So only one in the user's hand gets in. */
 function Knocks() {
@@ -136,9 +137,10 @@ export function App() {
   if (!WEB) {
     createEffect(() => { const choice = { ...settings.readout }; invoke("readout", { choice }).catch((e) => console.error(e)); });
     // Basalt knows when it reads and writes. What the writing is, and that a tool is at work, only the chat knows.
+    const working = () => (current()?.turn ? current() : Object.values(state.sessions).find((x) => x.turn));
     const word = createMemo(() => {
       if (!settings.readout.on) return "";
-      const s = current()?.turn ? current() : Object.values(state.sessions).find((x) => x.turn);
+      const s = working();
       if (!s) return "";
       const last = s.items.at(-1);
       switch (last?.type) {
@@ -150,7 +152,23 @@ export function App() {
         default: return "Thinking";
       }
     });
-    createEffect(() => { invoke("readout_doing", { word: word() }).catch(() => {}); });
+    const began = createMemo(() => working()?.began);
+    createEffect(() => { const since = began(); invoke("readout_doing", { word: word(), seconds: since ? Math.max(0, Date.now() - since) / 1000 : null }).catch(() => {}); });
+    // The end of the chat for the screen: what was said and thought, what the model does now, and what you are saying.
+    const feed = createMemo(() => {
+      if (!settings.readout.on || !settings.readout.feed) return [];
+      const s = current()?.turn ? current() : Object.values(state.sessions).find((x) => x.turn) ?? current();
+      const last = s?.items.at(-1);
+      const lines = (s?.items.slice(-60) ?? []).flatMap((i): [string, string][] => {
+        const words = i.type === "userMessage" ? textOf(i) : i.type === "agentMessage" || i.type === "reasoning" ? i.text ?? "" : i === last && s!.turn ? doing(i) : "";
+        return words.trim() ? [[i.type === "userMessage" ? "user" : i.type === "agentMessage" ? "said" : "did", words.trim().slice(-1500)]] : [];
+      });
+      if (voice.heard) lines.push(["user", voice.heard]);
+      return lines.slice(-12);
+    });
+    let due = 0;
+    // An answer grows many times a second. The screen gets it a few times.
+    createEffect(() => { feed(); due ||= window.setTimeout(() => { due = 0; invoke("readout_feed", { lines: untrack(feed) }).catch(() => {}); }, 150); });
   }
   createEffect(() => { const on = settings.tray; if (!WEB) invoke("tray", { on }).catch((e) => console.error(e)); });
   // On a phone the list and the panels cover the chat, so choosing something uncovers it again.

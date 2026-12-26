@@ -6,7 +6,8 @@ import { invoke, WEB } from "./bridge";
 import { createEffect, createMemo, createResource, createSignal, For, Show, type JSX } from "solid-js";
 import { Pick, SidePanel } from "./parts";
 import { PanelTabs } from "./PanelTabs";
-import { CORNERS, BAR, change, clampTokens, compactLimit, most, settings, VIEWS } from "./settings";
+import { drag } from "./drag";
+import { CORNERS, BAR, NUMBERS, change, clampTokens, compactLimit, most, settings, VIEWS } from "./settings";
 import { compactNow, current, currentModel, idle, restartSoon, sentence, state, useAddress } from "./store";
 import { restore } from "./restore";
 import { forget, remote, switchPhone, switchRemote } from "./remote";
@@ -164,9 +165,20 @@ function Restore() {
   );
 }
 
+function Slide(p: { name: string; hint?: string; value: number; unit: string; min: number; max: number; step?: number; set: (n: number) => void }) {
+  const take = (n: number) => p.set(Math.round(Math.min(p.max, Math.max(p.min, n))));
+  return (
+    <Row name={p.name} hint={p.hint}>
+      <input type="range" aria-label={p.name} min={p.min} max={p.max} step={p.step ?? 1} value={p.value} onInput={(e) => take(+e.currentTarget.value)} />
+      <NumberBox label={`${p.name} value`} value={p.value} unit={p.unit} set={take} />
+    </Row>
+  );
+}
+
 /** The numbers in a corner of the screen. */
 function OnScreen() {
   const [screens] = createResource(() => invoke<number[][]>("readout_screens").catch(() => []));
+  const move = (from: number, to: number) => { const order = [...settings.readout.order]; order.splice(to, 0, ...order.splice(from, 1)); change("readout", "order", order); };
   const choices = () => [
     { value: "used", label: "The one in use" }, { value: "all", label: "All" },
     ...((screens() ?? []).length > 1 ? screens()! : []).map(([, , w, h], n) => ({ value: String(n + 1), label: `Screen ${n + 1}, ${w} x ${h}` })),
@@ -174,13 +186,38 @@ function OnScreen() {
   return (
     <Group name="On-screen numbers" now={settings.readout.on ? CORNERS.find((c) => c.value === settings.readout.corner)?.label : "Off"}>
       <div class="card">
-        <Toggle name="Show over other programs" hint="What Basalt is doing, its speed, cache, context and prefill in a corner, like a frame counter. The model does not see it, and screenshots leave it out." on={settings.readout.on} set={(v) => change("readout", "on", v)} />
+        <Toggle name="Show over other programs" hint="What Basalt is doing, its speed, cache, context and prefill in a corner, like a frame counter. Clicks go through it." on={settings.readout.on} set={(v) => change("readout", "on", v)} />
         <Show when={settings.readout.on}>
           <Row name="Corner"><Pick label="Corner" value={settings.readout.corner} choices={CORNERS} onPick={(v) => change("readout", "corner", v)} /></Row>
           <Row name="Screen"><Pick label="Screen" value={settings.readout.screen} choices={choices()} onPick={(v) => change("readout", "screen", v)} /></Row>
           <Toggle name="Hide while Tephra is in front" hint="Tephra shows these numbers at the bottom left itself." on={settings.readout.aside} set={(v) => change("readout", "aside", v)} />
+          <Toggle name="Show in recordings" hint="For demos: recordings and screenshots then show the numbers and the chat. The model sees them too while it uses this PC." on={settings.readout.recorded} set={(v) => change("readout", "recorded", v)} />
+          <Row name="Columns" hint="How many numbers stand side by side."><Pick label="Columns" value={String(settings.readout.columns)} choices={[1, 2, 3, 4, 6].map((n) => ({ value: String(n), label: String(n) }))} onPick={(v) => change("readout", "columns", +v)} /></Row>
+          <Row name="Numbers" hint="Drag to change the order.">
+            <ul class="arrange" aria-label="Numbers on the screen">
+              <For each={settings.readout.order}>{(id) => (
+                <li onPointerDown={(e) => drag(e, e.currentTarget, [...e.currentTarget.parentElement!.querySelectorAll<HTMLElement>("li")], move)}>
+                  <Icon name="outline-dots" /><span>{NUMBERS[id]}</span>
+                  <Switch checked={!settings.readout.off.includes(id)} onChange={(v) => change("readout", "off", v ? settings.readout.off.filter((x: string) => x !== id) : [...settings.readout.off, id])} hideLabel>{NUMBERS[id]}</Switch>
+                </li>
+              )}</For>
+            </ul>
+          </Row>
         </Show>
       </div>
+      <Show when={settings.readout.on}>
+        <div class="card">
+          <Toggle name="Chat on the screen" hint="What you say, what the model thinks and what it answers, see-through, next to the numbers. Clicks go through it." on={settings.readout.feed} set={(v) => change("readout", "feed", v)} />
+          <Show when={settings.readout.feed}>
+            <Row name="Place"><Pick label="Place of the chat" value={settings.readout.beside ? "beside" : "stack"} choices={[{ value: "stack", label: settings.readout.corner.startsWith("bottom") ? "Above the numbers" : "Below the numbers" }, { value: "beside", label: settings.readout.corner.endsWith("right") ? "Left of the numbers" : "Right of the numbers" }]} onPick={(v) => change("readout", "beside", v === "beside")} /></Row>
+            <Slide name="Chat width" value={settings.readout.wide} unit="px" min={160} max={1600} step={10} set={(n) => change("readout", "wide", n)} />
+            <Slide name="Chat height" value={settings.readout.high} unit="px" min={60} max={1040} step={10} set={(n) => change("readout", "high", n)} />
+            <Slide name="Chat text size" value={settings.readout.size} unit="%" min={50} max={200} step={5} set={(n) => change("readout", "size", n)} />
+            <Slide name="Chat background" hint="0% is clear, 100% is black." value={settings.readout.shade} unit="%" min={0} max={100} step={5} set={(n) => change("readout", "shade", n)} />
+            <Row name="Regular size"><Button onClick={() => change("readout", { wide: 420, high: 260, size: 100, shade: 60 })}>Reset</Button></Row>
+          </Show>
+        </div>
+      </Show>
     </Group>
   );
 }
