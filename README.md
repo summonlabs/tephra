@@ -63,8 +63,9 @@ There is no model picker. Tephra uses whatever Basalt has loaded. Without Basalt
 > **Use this only on Wi-Fi you trust, such as your own at home.** Anyone on the same Wi-Fi can open the address, but they only
 > see a number to link with. They get in only if you type that number into Tephra on the PC, so never type one you did not ask for.
 >
-> The connection is plain http, which is not encrypted. Someone on the same Wi-Fi with the right tools could read what is sent,
-> your chats included, and could copy a linked device's key to get in as that device.
+> The connection is plain http on purpose. For https at home, you would have to install and trust a certificate on every phone,
+> and linking would no longer be just an address and six digits. On a network you trust, http works well. On any other, someone with
+> the right tools could read what is sent, your chats included, and could copy a linked device's key to get in as that device.
 >
 > **A linked device can do what you can do in Tephra.** It can send messages, switch to Full and turn on Use this PC, which lets the
 > model use your mouse, keyboard and any app. Link only your own devices, remove the ones you no longer use, and turn off
