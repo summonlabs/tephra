@@ -5,7 +5,7 @@ import { Changes, closeChanges } from "./Changes";
 import { Find, Viewer } from "./chat";
 import { copyCode } from "./code";
 import { plainCommand } from "./command";
-import { onScreen } from "./computer";
+import { computer, lookHidden, onScreen } from "./computer";
 import { ContextPanel } from "./ContextPanel";
 import { lookAgain } from "./folders";
 import { onNotificationClick } from "./notify";
@@ -107,7 +107,7 @@ export function App() {
     if (!WEB) {
       connect();
       openRemote();
-      const clocks = [setInterval(pollSpeed, 1000), setInterval(pollReading, 200), setInterval(followModel, 3000), setInterval(lookForUpdate, 6 * 3600_000)];
+      const clocks = [setInterval(pollSpeed, 1000), setInterval(pollReading, 200), setInterval(followModel, 3000), setInterval(() => { if (computer.hidden || Object.values(state.sessions).some((s) => s.turn)) lookHidden(); }, 1500), setInterval(lookForUpdate, 6 * 3600_000)];
       lookForUpdate();
       addEventListener("focus", lookAgain);
       const clicks = onNotificationClick((id) => state.sessions[id] && open(id));
@@ -136,12 +136,14 @@ export function App() {
   });
   if (!WEB) {
     createEffect(() => { const choice = { ...settings.readout }; invoke("readout", { choice }).catch((e) => console.error(e)); });
+    createEffect(() => { const choice = { ...settings.pointer, recorded: settings.readout.recorded }; settings.computer; invoke("computer_pointer", { choice }).catch((e) => console.error(e)); });
     // Basalt knows when it reads and writes. What the writing is, and that a tool is at work, only the chat knows.
     const working = () => (current()?.turn ? current() : Object.values(state.sessions).find((x) => x.turn));
     const word = createMemo(() => {
       if (!settings.readout.on) return "";
       const s = working();
       if (!s) return "";
+      if (computer.hidden) return `In ${computer.hidden.split(/[:—]| - /)[0].trim().slice(0, 24)}, hidden`;
       const last = s.items.at(-1);
       switch (last?.type) {
         case "reasoning": return "Thinking";

@@ -22,6 +22,8 @@ read everything after that again, and a long session can take minutes. Tephra is
 - **It updates with care.** A new Codex is tried on your own model first. Tephra switches only if it passes.
 - **It listens.** Press Ctrl+M or Ctrl+D and talk. Speech becomes text on your PC, on the processor, so the GPU stays with Basalt.
 - **It works hands-free.** Press Ctrl+H and just talk: each message is sent when you pause.
+- **It has a mouse of its own.** The model works in one window while you go on using your PC. You keep your mouse, your keyboard
+  and the window in front, and its window can be behind others or minimized.
 - **It has full computer use**, thanks to [NVIDIA NOCA](https://github.com/NVIDIA/NOCA). Press Ctrl+U, and the model sees your
   screen and uses the mouse and keyboard.
 
@@ -132,6 +134,25 @@ Press Ctrl+H, or the button beside the mic, to talk hands-free: the mic stays on
 [Cohere Transcribe 2 Nano](https://huggingface.co/CohereLabs/cohere-transcribe-2.0-nano), which Tephra downloads once
 (528 MB). It writes 14 languages and uses the one Windows is set to.
 
+## Two mice, one PC
+
+The model can work in one window with a mouse of its own, while you do something else with yours. Tell it to play a game or use an
+app, and it takes that window and leaves the rest of your PC to you. There is no virtual machine.
+
+- **Its window can be anywhere:** on another monitor, behind your windows, or minimized. Minimize it, and it keeps running. Click it
+  in the taskbar, and it is back.
+- **It has its own cursor,** in your color, with an outline and a name. It shows only where the model's window can be seen, and not in
+  games unless you want it. All of it can be turned off, and the model works just the same.
+- **Tephra learns how each program takes clicks** and remembers it. Games built on SDL, for example, need them sent in another way.
+
+Tried with Firefox, Balatro and STONKS-9800. Programs differ, so this is what to expect:
+
+- Some take only the real mouse, such as Paint in Windows 11. There, Tephra borrows yours for a moment at each action and gives it back.
+- Keys pressed together, such as Ctrl+S, do not work in a window behind others. The model uses menus and buttons there.
+- A program that runs as administrator, as games do when Steam does, needs Run as administrator in Tephra too.
+
+You find the switches under **Use this PC** in Settings.
+
 ## Full computer use
 
 Press Ctrl+U, or **Use this PC** under the message box, and the model can see your screen, click, drag, scroll and type. It
@@ -206,6 +227,9 @@ com.summonlabs.tephra\
 └─ computer\                 after you first turn on Use this PC
    ├─ on, spoke              whether it is on, and a note that you sent a message
    ├─ buttons.json           buttons the model was told to remember
+   ├─ ways.json              how each program takes the model's clicks
+   ├─ pointer.json           how the model's cursor looks
+   ├─ hidden.json            only while its window is minimized: how to put it back
    └─ v0.0.2\                NVIDIA's controller and its logs
       ├─ run-<number>\       keys for one run
       └─ answer-<number>.json    the last picture of the screen, replaced at each action

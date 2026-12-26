@@ -4,7 +4,13 @@ import { createStore } from "solid-js/store";
 import { change, settings } from "./settings";
 import { connect, hasTools, idle, restartSoon, sentence } from "./store";
 
-export const [computer, set] = createStore({ stage: "" as "" | "offer" | "download", done: 0, total: 0, problem: "" });
+export const [computer, set] = createStore({ stage: "" as "" | "offer" | "download", done: 0, total: 0, problem: "", hidden: "" });
+
+/** Looks whether the model works in a window the user minimized. */
+export async function lookHidden() {
+  const title = (await invoke<string | null>("computer_hidden").catch(() => null)) ?? "";
+  if (title !== computer.hidden) set("hidden", title);
+}
 
 /** The tools look at the switch before every action, so it works at once, also in the middle of a piece of work. */
 async function use(on: boolean) {
@@ -45,6 +51,7 @@ export function onScreen(tool: string, a: any = {}): string {
   const where = a.window ? ` in ${short(a.window)}` : "";
   switch (tool) {
     case "see": return "Look at the screen";
+    case "work_in": return `Work in ${short(a.window) || "one window"}`;
     case "wait": return "Wait until something changes";
     case "wait_and_press": return `Wait, and press ${short((a.buttons ?? []).join(" or "))} whenever it shows up`;
     case "click": return `${a.button === "right" ? "Right-click" : a.count > 1 ? "Double-click" : "Click"} ${short(a.what) || "the screen"}`;

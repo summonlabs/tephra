@@ -1,0 +1,301 @@
+//! Sees and uses one window without the user's mouse, keyboard or front window, also when it is behind others.
+//!
+//! The window gets the same messages Windows itself would send it. Programs differ in what they make of them, so there are
+//! ways to do it, and the one that worked is kept for each program:
+//! - Plain: move, press, let go. Browsers and many games.
+//! - Held: SDL asks where the mouse is and puts its cursor there whenever the messages stop, so they must not stop until the
+//!   click is over. Measured on Balatro: 28 of 30 clicks landed this way, and none without it.
+//! - Real: programs that take only the real mouse, such as Paint in Windows 11.
+//!
+//! A program that runs as administrator takes messages only from another one that does. Windows says nothing about it.
+use std::thread::sleep;
+use std::time::{Duration, Instant};
+use windows_sys::Win32::Foundation::{POINT, RECT};
+use windows_sys::Win32::Graphics::Gdi::*;
+use windows_sys::Win32::Storage::Xps::{PrintWindow, PRINT_WINDOW_FLAGS};
+use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
+use windows_sys::Win32::UI::WindowsAndMessaging::*;
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Way { Plain, Held, Real }
+impl Way {
+    pub fn name(self) -> &'static str { match self { Way::Plain => "plain", Way::Held => "held", Way::Real => "real" } }
+    pub fn named(name: &str) -> Option<Self> { [Way::Plain, Way::Held, Way::Real].into_iter().find(|w| w.name() == name) }
+    /// The way to try after this one changed nothing.
+    pub fn next(self) -> Option<Self> { match self { Way::Plain => Some(Way::Held), Way::Held => Some(Way::Real), Way::Real => None } }
+}
+/// The way to begin with for a program that is not known yet.
+pub fn guess(window: usize) -> Way { if class(window).starts_with("SDL") { Way::Held } else { Way::Plain } }
+
+fn class(window: usize) -> String {
+    let mut name = [0u16; 200];
+    let n = unsafe { GetClassNameW(window as _, name.as_mut_ptr(), name.len() as i32) };
+    String::from_utf16_lossy(&name[..n.max(0) as usize])
+}
+fn process(window: usize) -> u32 { let mut id = 0; unsafe { GetWindowThreadProcessId(window as _, &mut id) }; id }
+fn frame(window: usize) -> [i32; 4] {
+    let mut r: RECT = unsafe { std::mem::zeroed() };
+    unsafe { GetWindowRect(window as _, &mut r); }
+    [r.left, r.top, r.right - r.left, r.bottom - r.top]
+}
+
+/// What a window shows, also behind others, as rows of blue, green, red and nothing, with its width and height on the screen.
+/// A minimized window shows nothing.
+pub fn picture(window: usize) -> Result<(Vec<u8>, i32, i32), String> {
+    /// Also what a program draws with the graphics card.
+    const ALL: PRINT_WINDOW_FLAGS = 2;
+    let [_, _, wide, high] = frame(window);
+    if unsafe { IsIconic(window as _) } != 0 || wide <= 0 || high <= 0 { return Err("That window is minimized, so it shows nothing.".into()); }
+    let mut pixels = vec![0u8; wide as usize * high as usize * 4];
+    let done = unsafe {
+        let screen = GetDC(std::ptr::null_mut());
+        let (dc, bitmap) = (CreateCompatibleDC(screen), CreateCompatibleBitmap(screen, wide, high));
+        let before = SelectObject(dc, bitmap);
+        let drawn = PrintWindow(window as _, dc, ALL) != 0;
+        SelectObject(dc, before);
+        let mut form: BITMAPINFO = std::mem::zeroed();
+        form.bmiHeader = BITMAPINFOHEADER { biSize: size_of::<BITMAPINFOHEADER>() as u32, biWidth: wide, biHeight: -high, biPlanes: 1, biBitCount: 32, ..std::mem::zeroed() };
+        let lines = GetDIBits(dc, bitmap, 0, high as u32, pixels.as_mut_ptr() as _, &mut form, DIB_RGB_COLORS);
+        DeleteObject(bitmap);
+        DeleteDC(dc);
+        ReleaseDC(std::ptr::null_mut(), screen);
+        drawn && lines == high
+    };
+    if !done { return Err("Windows did not give a picture of that window.".into()); }
+    // A program that Windows enlarges draws itself at its own size, into the top left corner.
+    let dpi = |d: u32| if d == 0 { 96 } else { d as i64 };
+    let (own, real) = unsafe { (dpi(GetDpiForWindow(window as _)), dpi(screen_dpi(window))) };
+    if own < real { pixels = enlarge(&pixels, wide as usize, high as usize, own as f64 / real as f64); }
+    Ok((pixels, wide, high))
+}
+unsafe fn screen_dpi(window: usize) -> u32 {
+    use windows_sys::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
+    let (mut x, mut y) = (0, 0);
+    unsafe { GetDpiForMonitor(MonitorFromWindow(window as _, MONITOR_DEFAULTTONEAREST), MDT_EFFECTIVE_DPI, &mut x, &mut y); }
+    x
+}
+/// Spreads the top left part of a picture over all of it. `part` is how much of each side it takes.
+fn enlarge(from: &[u8], wide: usize, high: usize, part: f64) -> Vec<u8> {
+    let mut to = vec![0; from.len()];
+    let across: Vec<usize> = (0..wide).map(|x| ((x as f64 * part) as usize).min(wide - 1) * 4).collect();
+    for (y, row) in to.chunks_exact_mut(wide * 4).enumerate() {
+        let line = ((y as f64 * part) as usize).min(high - 1) * wide * 4;
+        for (x, p) in row.chunks_exact_mut(4).enumerate() { p.copy_from_slice(&from[line + across[x]..line + across[x] + 4]); }
+    }
+    to
+}
+
+/// The part of a window that takes the mouse at a point of the desktop. Parts of another process only draw.
+fn part(window: usize, x: i32, y: i32) -> usize {
+    let mut at = window;
+    for _ in 0..20 {
+        let mut p = POINT { x, y };
+        let inner = unsafe {
+            ScreenToClient(at as _, &mut p);
+            ChildWindowFromPointEx(at as _, p, CWP_SKIPINVISIBLE | CWP_SKIPDISABLED | CWP_SKIPTRANSPARENT) as usize
+        };
+        if inner == 0 || inner == at || process(inner) != process(window) { break; }
+        at = inner;
+    }
+    at
+}
+
+/// Two numbers in one, as mouse messages carry their point.
+fn pair(low: i32, high: i32) -> isize { ((high as u16 as u32) << 16 | low as u16 as u32) as i32 as isize }
+fn within(window: usize, x: i32, y: i32) -> isize {
+    let mut p = POINT { x, y };
+    unsafe { ScreenToClient(window as _, &mut p); }
+    pair(p.x, p.y)
+}
+const DENIED: &str = "Windows does not let Tephra use that window. If it runs as administrator, the user can turn on \"Run as administrator\" in Tephra's Settings.";
+fn post(window: usize, message: u32, w: usize, l: isize) -> Result<(), String> {
+    if unsafe { PostMessageW(window as _, message, w, l) } == 0 { Err(DENIED.into()) } else { Ok(()) }
+}
+
+/// Between a move and the press, so that a button notices the mouse first.
+const NOTICE: Duration = Duration::from_millis(80);
+/// How long the held way sends moves before a press and after it.
+const BEFORE: Duration = Duration::from_millis(60);
+const AFTER: Duration = Duration::from_millis(80);
+
+/// Sends moves around a point without a pause. A move to the very same point may be left out, so it wavers a little.
+fn keep(target: usize, x: i32, y: i32, held: usize, time: Duration) -> Result<(), String> {
+    let end = Instant::now() + time;
+    while Instant::now() < end {
+        for d in -4..=4 {
+            // A full queue takes no more for a moment, which is no refusal.
+            unsafe { PostMessageW(target as _, WM_MOUSEMOVE, held, within(target, x + d, y)); }
+        }
+    }
+    Ok(())
+}
+
+/// What a mouse message says about the buttons that are down.
+const LEFT: usize = 1;
+const RIGHT: usize = 2;
+const MIDDLE: usize = 16;
+
+/// Presses at one point and lets go at another, both on the desktop, with the points in between.
+fn stroke(window: usize, way: Way, from: (i32, i32), to: (i32, i32), button: &str, hold: Duration, double: bool) -> Result<(), String> {
+    let (down, up, twice, held) = match button {
+        "right" => (WM_RBUTTONDOWN, WM_RBUTTONUP, WM_RBUTTONDBLCLK, RIGHT),
+        "middle" => (WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MBUTTONDBLCLK, MIDDLE),
+        _ => (WM_LBUTTONDOWN, WM_LBUTTONUP, WM_LBUTTONDBLCLK, LEFT),
+    };
+    let target = part(window, from.0, from.1);
+    let at = |p: (i32, i32)| within(target, p.0, p.1);
+    post(target, WM_MOUSEMOVE, 0, at(from))?;
+    if way == Way::Held { keep(target, from.0, from.1, 0, BEFORE)?; } else { sleep(NOTICE); }
+    post(target, if double { twice } else { down }, held, at(from))?;
+    let steps = if from == to { 0 } else { 24 };
+    let each = hold / (steps + 1);
+    for n in 0..=steps {
+        let along = |a: i32, b: i32| if steps == 0 { a } else { a + ((b - a) as i64 * n as i64 / steps as i64) as i32 };
+        let p = (along(from.0, to.0), along(from.1, to.1));
+        if way == Way::Held { keep(target, p.0, p.1, held, each)?; } else { if n > 0 { post(target, WM_MOUSEMOVE, held, at(p))?; } sleep(each); }
+    }
+    // The button must come up again whatever happened, or the program thinks it is held for ever.
+    let mut done = post(target, up, 0, at(to));
+    for _ in 0..50 { if done.is_ok() { break; } sleep(Duration::from_millis(10)); done = post(target, up, 0, at(to)); }
+    if way == Way::Held { keep(target, to.0, to.1, 0, AFTER)?; }
+    done
+}
+
+pub fn click(window: usize, way: Way, at: (i32, i32), button: &str, count: usize, hold: Duration) -> Result<(), String> {
+    for n in 0..count.max(1) { stroke(window, way, at, at, button, hold, n % 2 == 1)?; }
+    Ok(())
+}
+pub fn drag(window: usize, way: Way, from: (i32, i32), to: (i32, i32), time: Duration) -> Result<(), String> { stroke(window, way, from, to, "left", time, false) }
+pub fn hover(window: usize, way: Way, at: (i32, i32)) -> Result<(), String> {
+    let target = part(window, at.0, at.1);
+    post(target, WM_MOUSEMOVE, 0, within(target, at.0, at.1))?;
+    if way == Way::Held { keep(target, at.0, at.1, 0, Duration::from_millis(300))?; }
+    Ok(())
+}
+/// Turns the wheel by so many steps. This message carries its point on the desktop.
+pub fn wheel(window: usize, way: Way, at: (i32, i32), direction: &str, steps: i32) -> Result<(), String> {
+    let (message, by) = match direction { "up" => (WM_MOUSEWHEEL, 120), "down" => (WM_MOUSEWHEEL, -120), "left" => (WM_MOUSEHWHEEL, -120), _ => (WM_MOUSEHWHEEL, 120) };
+    hover(window, way, at)?;
+    sleep(Duration::from_millis(30));
+    let target = part(window, at.0, at.1);
+    for _ in 0..steps.max(1) {
+        post(target, message, (by as i16 as u16 as usize) << 16, pair(at.0, at.1))?;
+        if way == Way::Held { keep(target, at.0, at.1, 0, Duration::from_millis(20))?; } else { sleep(Duration::from_millis(15)); }
+    }
+    Ok(())
+}
+
+/// Types text into the part that was used last.
+pub fn text(target: usize, words: &str, gap: Duration) -> Result<(), String> {
+    for c in words.encode_utf16() {
+        post(target, WM_CHAR, if c == 10 { 13 } else { c as usize }, 1)?;
+        sleep(gap);
+    }
+    Ok(())
+}
+/// The code of a key by its name, and whether it is one of those that were added to the first keyboards.
+fn code(key: &str) -> Option<(u16, bool)> {
+    const KEYS: &[(&str, u16, bool)] = &[("enter", VK_RETURN, false), ("return", VK_RETURN, false), ("esc", VK_ESCAPE, false), ("escape", VK_ESCAPE, false), ("space", VK_SPACE, false), ("tab", VK_TAB, false),
+        ("backspace", VK_BACK, false), ("delete", VK_DELETE, true), ("del", VK_DELETE, true), ("insert", VK_INSERT, true), ("home", VK_HOME, true), ("end", VK_END, true),
+        ("pageup", VK_PRIOR, true), ("pagedown", VK_NEXT, true), ("up", VK_UP, true), ("down", VK_DOWN, true), ("left", VK_LEFT, true), ("right", VK_RIGHT, true)];
+    if let Some(k) = KEYS.iter().find(|k| k.0 == key) { return Some((k.1, k.2)); }
+    if let Some(n) = key.strip_prefix('f').and_then(|n| n.parse::<u16>().ok()).filter(|n| (1..=24).contains(n)) { return Some((VK_F1 + n - 1, false)); }
+    let mut all = key.chars();
+    let (c, None) = (all.next()?, all.next()) else { return None };
+    let found = unsafe { VkKeyScanW(c as u16) };
+    // One that needs Shift is typed, not pressed.
+    (c.is_ascii() && found >= 0 && found >> 8 == 0).then_some((found as u16 & 0xff, false))
+}
+/// Presses one key. Programs ask the real keyboard about Ctrl, Alt and Shift, so keys together cannot be pressed this way.
+pub fn press(target: usize, keys: &[String], hold: Duration) -> Result<(), String> {
+    let [key] = keys else { return Err("Keys together, such as ctrl+s, cannot be pressed in a window behind others. Use its menu or a button instead.".into()) };
+    let (key, extra) = code(key).ok_or(format!("There is no key named {key}."))?;
+    let about = 1 | (unsafe { MapVirtualKeyW(key as u32, MAPVK_VK_TO_VSC) } as isize & 0xff) << 16 | (extra as isize) << 24;
+    post(target, WM_KEYDOWN, key as usize, about)?;
+    sleep(hold);
+    post(target, WM_KEYUP, key as usize, about | 0xC000_0000)
+}
+/// Where keys go in a window: to the part at the point that was used last.
+pub fn typing(window: usize, last: Option<(i32, i32)>) -> usize { last.map_or(window, |(x, y)| part(window, x, y)) }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::{mpsc, Mutex};
+
+    static HEARD: Mutex<Vec<(u32, usize, isize)>> = Mutex::new(Vec::new());
+    unsafe extern "system" fn hear(window: windows_sys::Win32::Foundation::HWND, message: u32, w: usize, l: isize) -> isize {
+        if (WM_MOUSEFIRST..=WM_MOUSEHWHEEL).contains(&message) || matches!(message, WM_KEYDOWN | WM_KEYUP | WM_CHAR) { HEARD.lock().unwrap().push((message, w, l)); }
+        unsafe { DefWindowProcW(window, message, w, l) }
+    }
+    /// A window of our own that is never shown in front and writes down what it is told.
+    fn window() -> usize {
+        let (tell, told) = mpsc::channel();
+        std::thread::spawn(move || unsafe {
+            let name: Vec<u16> = "tephra quiet test\0".encode_utf16().collect();
+            let mut c: WNDCLASSW = std::mem::zeroed();
+            c.lpfnWndProc = Some(hear);
+            c.lpszClassName = name.as_ptr();
+            RegisterClassW(&c);
+            let w = CreateWindowExW(WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW, name.as_ptr(), name.as_ptr(), WS_POPUP, -3000, 100, 400, 300, std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null());
+            ShowWindow(w, SW_SHOWNOACTIVATE);
+            tell.send(w as usize).unwrap();
+            let mut m = std::mem::zeroed();
+            while GetMessageW(&mut m, std::ptr::null_mut(), 0, 0) > 0 { DispatchMessageW(&m); }
+        });
+        told.recv().unwrap()
+    }
+
+    #[test]
+    fn a_window_is_used_without_the_mouse() {
+        let w = window();
+        let mouse = || { let mut p = POINT { x: 0, y: 0 }; unsafe { GetCursorPos(&mut p); } (p.x, p.y) };
+        let (front, _) = (unsafe { GetForegroundWindow() }, mouse());
+        let heard = || { sleep(Duration::from_millis(150)); std::mem::take(&mut *HEARD.lock().unwrap()) };
+        let kinds = |h: &[(u32, usize, isize)]| h.iter().map(|m| m.0).filter(|m| *m != WM_MOUSEMOVE).collect::<Vec<_>>();
+        heard();
+        click(w, Way::Plain, (-2900, 150), "left", 1, Duration::from_millis(20)).unwrap();
+        let h = heard();
+        assert_eq!(kinds(&h), [WM_LBUTTONDOWN, WM_LBUTTONUP]);
+        assert_eq!(h.iter().find(|m| m.0 == WM_LBUTTONDOWN).unwrap(), &(WM_LBUTTONDOWN, 1, pair(100, 50)), "in the window's own points");
+        // Held: a move stands right before the press, right after it, and at the end.
+        click(w, Way::Held, (-2900, 150), "right", 1, Duration::from_millis(40)).unwrap();
+        let h = heard();
+        assert_eq!(kinds(&h), [WM_RBUTTONDOWN, WM_RBUTTONUP]);
+        let at = h.iter().position(|m| m.0 == WM_RBUTTONDOWN).unwrap();
+        assert!(h[at - 1].0 == WM_MOUSEMOVE && h[at + 1] .0 == WM_MOUSEMOVE && h[at + 1].1 == 2 && h.last().unwrap().0 == WM_MOUSEMOVE);
+        click(w, Way::Plain, (-2900, 150), "left", 2, Duration::from_millis(10)).unwrap();
+        assert_eq!(kinds(&heard()), [WM_LBUTTONDOWN, WM_LBUTTONUP, WM_LBUTTONDBLCLK, WM_LBUTTONUP]);
+        drag(w, Way::Plain, (-2900, 150), (-2800, 200), Duration::from_millis(100)).unwrap();
+        let h = heard();
+        assert_eq!((h.last().unwrap().0, h.last().unwrap().2), (WM_LBUTTONUP, pair(200, 100)));
+        assert!(h.iter().filter(|m| m.0 == WM_MOUSEMOVE && m.1 == 1).count() >= 20, "a line needs its points");
+        wheel(w, Way::Plain, (-2900, 150), "down", 2).unwrap();
+        let h = heard();
+        assert_eq!(h.iter().filter(|m| m.0 == WM_MOUSEWHEEL && (m.1 >> 16) as u16 as i16 == -120 && m.2 == pair(-2900, 150)).count(), 2);
+        text(w, "é\n", Duration::from_millis(1)).unwrap();
+        assert_eq!(heard().iter().map(|m| (m.0, m.1)).collect::<Vec<_>>(), [(WM_CHAR, 0xe9), (WM_CHAR, 13)]);
+        press(w, &["down".into()], Duration::from_millis(10)).unwrap();
+        let h = heard();
+        assert_eq!((h[0].0, h[0].1, h[0].2 >> 24 & 1, h[1].0), (WM_KEYDOWN, VK_DOWN as usize, 1, WM_KEYUP));
+        assert!(press(w, &["ctrl".into(), "s".into()], Duration::ZERO).is_err() && press(w, &["nokey".into()], Duration::ZERO).is_err());
+        assert_eq!(unsafe { GetForegroundWindow() }, front, "the front window stays");
+        let (pixels, wide, high) = picture(w).unwrap();
+        assert_eq!((wide, high, pixels.len()), (400, 300, 480_000));
+    }
+
+    #[test]
+    fn a_small_picture_is_spread_out() {
+        // 4 x 2 pixels, of which the left half of the upper line is the real picture.
+        let from: Vec<u8> = [1, 2, 0, 0, 0, 0, 0, 0].iter().flat_map(|n| [*n; 4]).collect();
+        let to: Vec<u8> = enlarge(&from, 4, 2, 0.5).chunks(4).map(|p| p[0]).collect();
+        assert_eq!(to, [1, 1, 2, 2, 1, 1, 2, 2]);
+    }
+
+    #[test]
+    fn each_way_has_a_name_and_a_next() {
+        for w in [Way::Plain, Way::Held, Way::Real] { assert_eq!(Way::named(w.name()), Some(w)); }
+        assert_eq!((Way::Plain.next(), Way::Held.next(), Way::Real.next()), (Some(Way::Held), Some(Way::Real), None));
+    }
+}

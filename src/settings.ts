@@ -37,6 +37,10 @@ export const DEFAULTS = {
   checker: false,
   /** Opens the session used last instead of the start screen. */
   reopen: false,
+  /** The model's own mouse: whether it has one, and how its cursor looks. Without a name it has no tag. */
+  pointer: { own: true, show: true, color: "#ff6a2b", outline: "#ffffff", name: "Tephra", size: 100, games: false,
+    /** Whether it goes on in a window that is minimized. */
+    unseen: true },
   /** Lets the model see the screen and use the mouse and keyboard. */
   computer: false,
   brightness: 50,
@@ -65,12 +69,12 @@ export const DEFAULTS = {
   ids: {} as Record<string, string>,
 };
 const saved = JSON.parse(localStorage.settings ?? "{}");
-export const [settings, put] = createStore({ ...DEFAULTS, ...saved, bar: { ...DEFAULTS.bar, ...saved.bar }, readout: { ...DEFAULTS.readout, ...saved.readout } });
+export const [settings, put] = createStore({ ...DEFAULTS, ...saved, bar: { ...DEFAULTS.bar, ...saved.bar }, readout: { ...DEFAULTS.readout, ...saved.readout }, pointer: { ...DEFAULTS.pointer, ...saved.pointer } });
 
 /** What each device keeps for itself: how the chat looks there. */
 export const OWN = ["view", "zoom", "brightness", "sidebar", "panel"] as const;
 /** What another device may not change. */
-const LOCKED = ["moved", "ids", "readout", "tray", "remote", "phone", "devices"];
+const LOCKED = ["moved", "ids", "readout", "pointer", "tray", "remote", "phone", "devices"];
 const keep = (...args: any[]) => {
   (put as any)(...args);
   localStorage.settings = JSON.stringify(unwrap(settings));

@@ -12,6 +12,8 @@ mod folders;
 mod guard;
 mod links;
 mod logs;
+mod pointer;
+mod quiet;
 mod readout;
 mod relay;
 mod remote;
@@ -22,6 +24,7 @@ mod settle;
 mod tray;
 mod notify;
 mod patch;
+mod veil;
 mod voice;
 
 use tauri::{Manager, RunEvent};
@@ -70,6 +73,8 @@ fn main() {
             computer::computer_spoke,
             computer::computer_download,
             computer::computer_step_back,
+            computer::computer_pointer,
+            computer::computer_hidden,
             context::basalt_context,
             context::set_basalt_context,
             chats::chats_root,

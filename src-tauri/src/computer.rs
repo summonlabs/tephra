@@ -4,9 +4,10 @@
 use base64::{prelude::BASE64_STANDARD, Engine};
 use image::codecs::jpeg::JpegEncoder;
 use serde_json::{json, Value};
-use crate::{closeup::{self, Tries}, rounds::{self, Act, Rounds}, settle::{self, Settle}, spots};
-use std::{collections::HashSet, fs, hash::{DefaultHasher, Hash, Hasher}, io::{BufRead, Write}, net::TcpListener, path::{Path, PathBuf}, process::{Child, Command, Stdio}, sync::{atomic::{AtomicBool, Ordering}, mpsc, Arc, Mutex}, thread::{sleep, JoinHandle}, time::{Duration, Instant, SystemTime}};
+use crate::{closeup::{self, Tries}, quiet::{self, Way}, rounds::{self, Act, Rounds}, settle::{self, Settle}, spots};
+use std::{collections::{BTreeMap, HashSet}, fs, hash::{DefaultHasher, Hash, Hasher}, io::{BufRead, Write}, net::TcpListener, path::{Path, PathBuf}, process::{Child, Command, Stdio}, sync::{atomic::{AtomicBool, Ordering}, mpsc, Arc, Mutex}, thread::{sleep, JoinHandle}, time::{Duration, Instant, SystemTime}};
 use crate::patch::{change, shrink, Patch};
+use crate::{pointer, veil};
 use tauri::{ipc::Channel, AppHandle, Manager};
 use ureq::tls::{Certificate, RootCerts, TlsConfig, TlsProvider};
 use windows_sys::Win32::{
@@ -94,6 +95,19 @@ fn unpack(work: &Path) -> Result<(), String> {
     fs::remove_file(work.join(NAME)).map_err(text)
 }
 
+/// How the model's own cursor looks, or that it has none. The helper reads it again and again.
+#[tauri::command]
+pub fn computer_pointer(app: AppHandle, choice: Value) -> Result<(), String> {
+    let file = pointer::file(&folder(&app)?);
+    // Without the controller there is no folder yet, and nothing that would draw a cursor.
+    if file.parent().is_some_and(Path::is_dir) { fs::write(file, choice.to_string()).map_err(text)?; }
+    Ok(())
+}
+
+/// The title of the window the model works in unseen, if the user minimized it.
+#[tauri::command(async)]
+pub fn computer_hidden(app: AppHandle) -> Option<String> { veil::hidden(&folder(&app).ok()?) }
+
 /// After a click on Approve, Tephra is in front. This lets the bridge put the window the model was using back there.
 #[tauri::command]
 pub fn computer_step_back() {
@@ -151,7 +165,17 @@ struct Controller { child: Child, line: Line, secrets: PathBuf, hold: Option<fs:
 struct Seen { screen: usize, x: f64, y: f64, width: f64, height: f64, scale: f64, front: usize, lies: [f64; 4], look: Vec<u8> }
 
 type Answer = Result<Value, Fault>;
+/// The window the model works in by itself, while the user goes on with their own mouse and keyboard. `last` is where its
+/// mouse is, on the desktop.
+struct Work { window: usize, program: String, way: Way, last: Option<(i32, i32)>, game: bool }
 struct Computer {
+    work: Option<Work>,
+    /// How each program takes clicks from behind, as far as that is known.
+    ways: BTreeMap<String, Way>,
+    /// The cursor that is drawn for it.
+    pointer: pointer::Shared,
+    /// Tells what watches over the window which one it is, and that it is in use.
+    watched: veil::Watched,
     folder: PathBuf,
     controller: Option<Controller>,
     /// The controller while it starts. It takes some seconds, in which the model already looks at the screen.
@@ -541,7 +565,8 @@ fn owner(window: usize) -> u32 {
 }
 
 /// The file name of the program a window belongs to. It stays the same when the program is started again.
-fn program(window: usize) -> String {
+fn program(window: usize) -> String { path_of(window).rsplit('\\').next().unwrap_or_default().to_lowercase() }
+fn path_of(window: usize) -> String {
     let mut path = [0u16; 1024];
     let mut size = path.len() as u32;
     unsafe {
@@ -550,7 +575,7 @@ fn program(window: usize) -> String {
         if QueryFullProcessImageNameW(handle, 0, path.as_mut_ptr(), &mut size) == 0 { size = 0; }
         CloseHandle(handle);
     }
-    String::from_utf16_lossy(&path[..size as usize]).rsplit('\\').next().unwrap_or_default().to_lowercase()
+    String::from_utf16_lossy(&path[..size as usize])
 }
 /// The inside of a window, without its title bar and edges, on the desktop.
 fn inside(window: usize) -> [i32; 4] {
@@ -585,6 +610,145 @@ fn save_buttons(folder: &Path, buttons: &[Button]) {
     if let Some(to) = folder.parent() { let _ = fs::write(to.join("buttons.json"), json!(list).to_string()); }
 }
 
+/// Kept beside the controller, like the buttons.
+fn load_ways(folder: &Path) -> BTreeMap<String, Way> {
+    let kept: BTreeMap<String, String> = folder.parent().and_then(|f| fs::read(f.join("ways.json")).ok()).and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+    // Tried by hand: Paint takes only the real mouse.
+    [("mspaint.exe".to_string(), Way::Real)].into_iter().chain(kept.into_iter().filter_map(|(p, w)| Some((p, Way::named(&w)?)))).collect()
+}
+fn save_ways(folder: &Path, ways: &BTreeMap<String, Way>) {
+    let list: BTreeMap<&String, &str> = ways.iter().map(|(p, w)| (p, w.name())).collect();
+    if let Some(to) = folder.parent() { let _ = fs::write(to.join("ways.json"), json!(list).to_string()); }
+}
+
+/// The model's own mouse.
+impl Computer {
+    /// The window that is looked at and used: the model's own, or the one in front.
+    fn mine(&self) -> usize { self.work.as_ref().map_or_else(front, |w| w.window) }
+    /// That window and a small copy of what it shows.
+    fn glance(&self) -> (usize, Vec<u8>) {
+        let Some(w) = &self.work else { return glance() };
+        (w.window, quiet::picture(w.window).map_or_else(|_| vec![0; 960 * 540 * 4], |(p, wide, high)| thin(&p, wide as usize, high as usize, 960, 540)))
+    }
+    /// A part of the desktop at its own size. In the model's window it is as that window shows it, whatever lies over it.
+    fn cut(&self, area: [i32; 4]) -> Vec<u8> {
+        let Some(w) = &self.work else { return copy(area, area[2], area[3]) };
+        let ([left, top, ..], mut out) = (place(w.window), vec![0; (area[2] * area[3] * 4) as usize]);
+        let Ok((p, wide, high)) = quiet::picture(w.window) else { return out };
+        for y in 0..area[3] { for x in 0..area[2] {
+            let (from_x, from_y) = (area[0] - left + x, area[1] - top + y);
+            if from_x < 0 || from_y < 0 || from_x >= wide || from_y >= high { continue; }
+            let (from, to) = (((from_y * wide + from_x) * 4) as usize, ((y * area[2] + x) * 4) as usize);
+            out[to..to + 4].copy_from_slice(&p[from..from + 4]);
+        } }
+        out
+    }
+    /// The same as a photograph, that many times smaller.
+    fn photo(&self, area: [i32; 4], scale: f64) -> Result<image::RgbImage, String> {
+        if self.work.is_none() { return photograph(area, scale); }
+        let rgb = self.cut(area).chunks_exact(4).flat_map(|p| [p[2], p[1], p[0]]).collect();
+        let whole = image::RgbImage::from_raw(area[2] as u32, area[3] as u32, rgb).ok_or("the picture has the wrong size")?;
+        let size = |n: i32| ((n as f64 / scale).round() as u32).max(1);
+        Ok(image::imageops::resize(&whole, size(area[2]), size(area[3]), image::imageops::FilterType::Triangle))
+    }
+
+    /// From now on the model sees and uses this window alone, also behind others.
+    fn work_in(&mut self, words: &str) -> Result<Value, String> {
+        let words = words.trim().to_lowercase();
+        if words.is_empty() { return Err("window is missing.".into()); }
+        if !pointer::choice(&self.folder).own { return Err("The user has turned off a mouse of your own. Use the screen as it is, with see.".into()); }
+        let window = named(&words).ok_or_else(|| {
+            let open: Vec<String> = windows().into_iter().filter(|w| !minimized(*w)).map(title).filter(|t| t != "(no title)").take(20).collect();
+            format!("No open window has \"{words}\" in its title. Open are: {}.", open.join("; "))
+        })?;
+        if ours(window) { return Err("That is Tephra itself, which belongs to the user.".into()); }
+        let program = program(window);
+        let way = self.ways.get(&program).copied().unwrap_or_else(|| quiet::guess(window));
+        self.work = Some(Work { window, program, way, last: None, game: pointer::game(window, &path_of(window)) });
+        (self.seen, self.dull, self.settle, self.restless) = (None, (0.0, 0.0, 0), Settle::new(960), 0);
+        self.show(&format!("You work in {} by yourself now, with your own mouse. {}", title(window), if way == Way::Real { BORROWS } else { "" }))
+    }
+
+    /// Carries actions out in the model's window with messages, so that the user's mouse and front window stay as they are.
+    fn quietly(&mut self, actions: &[Value]) -> Result<String, String> {
+        let Some(w) = self.work.as_mut() else { return Ok(String::new()) };
+        let (window, way) = (w.window, w.way);
+        let spot = |a: &Value| Some((a["point"]["x"].as_f64()? as i32, a["point"]["y"].as_f64()? as i32));
+        let millis = |a: &Value, k: &str, or: u64| Duration::from_millis(a[k].as_u64().unwrap_or(or));
+        let (game, pointer) = (w.game, self.pointer.clone());
+        let go = |at: (i32, i32), press: bool| {
+            let mut p = pointer.lock().unwrap_or_else(|e| e.into_inner());
+            *p = pointer::Place { window, at, game, moved: Some(Instant::now()), pressed: if press { Some(Instant::now() + Duration::from_millis(60)) } else { p.pressed } };
+        };
+        self.settle = self.settle.next();
+        let asked = SystemTime::now();
+        let mut n = 0;
+        while n < actions.len() {
+            if self.stopped.load(Ordering::Relaxed) { return Err("Stopped.".into()); }
+            let a = &actions[n];
+            // The same click again right after it is a double click.
+            let same = actions[n..].iter().take_while(|b| *b == a).count();
+            let target = quiet::typing(window, w.last);
+            let done = match a["action"].as_str().unwrap_or_default() {
+                "drag" => {
+                    let (from, to) = (spot(&a["from"]).ok_or("the point is missing")?, spot(&a["to"]).ok_or("the point is missing")?);
+                    w.last = Some(to);
+                    go(from, true);
+                    if from != to { go(to, false); }
+                    if from == to { n += same - 1; quiet::click(window, way, from, a["button"].as_str().unwrap_or("left"), same, millis(a, "duration_ms", PRESS)) }
+                    else { quiet::drag(window, way, from, to, millis(a, "duration_ms", 500)) }
+                }
+                "move_pointer" => { let to = spot(&a["target"]).ok_or("the point is missing")?; w.last = Some(to); go(to, false); quiet::hover(window, way, to) }
+                "scroll" => { let at = spot(&a["target"]).ok_or("the point is missing")?; w.last = Some(at); go(at, false); quiet::wheel(window, way, at, a["direction"].as_str().unwrap_or("down"), a["amount"].as_i64().unwrap_or(5) as i32) }
+                "type_text" => quiet::text(target, a["text"].as_str().unwrap_or_default(), Duration::from_millis(KEY_GAP)),
+                "hold_key" => quiet::press(target, &[a["key"].as_str().unwrap_or_default().to_string()], Duration::from_millis(HOLD)),
+                "hotkey" => quiet::press(target, &a["keys"].as_array().into_iter().flatten().filter_map(Value::as_str).map(String::from).collect::<Vec<_>>(), Duration::from_millis(HOLD)),
+                other => Err(format!("{other} is not possible in a window of your own.")),
+            };
+            if let Err(why) = done { return Ok(format!("It was not carried out: {why} ")); }
+            n += 1;
+            if n < actions.len() { sleep(GAP); }
+        }
+        let end = Instant::now();
+        while !self.settled(end, asked) { sleep(Duration::from_millis(20)); }
+        Ok(String::new())
+    }
+
+    /// For a program that takes only the real mouse: brings its window to the front for a moment, and then gives the user their
+    /// window and mouse back.
+    fn borrowing(&mut self, actions: &[Value]) -> Result<String, String> {
+        let (window, user) = (self.mine(), front());
+        let mut mouse = POINT { x: 0, y: 0 };
+        unsafe { GetCursorPos(&mut mouse); }
+        if user != window && !bring(window) { return Ok("It was not carried out: that window would not come to the front. ".into()); }
+        let done = self.really(actions);
+        if user != window { unsafe { SetForegroundWindow(user as _); } }
+        unsafe { SetCursorPos(mouse.x, mouse.y); }
+        done
+    }
+
+    /// Learns from a click how the program in the model's window takes them. Says so when Tephra goes over to another way.
+    fn learn(&mut self) -> &'static str {
+        let Some(w) = self.work.as_mut() else { return "" };
+        if self.dull.2 == 0 {
+            if self.ways.insert(w.program.clone(), w.way) != Some(w.way) { save_ways(&self.folder, &self.ways); }
+            return "";
+        }
+        // Once a click has worked in a program, one that changes nothing is a miss and not the wrong way.
+        if self.dull.2 < 2 || self.ways.contains_key(&w.program) { return ""; }
+        let Some(way) = w.way.next() else { return "" };
+        (w.way, self.dull.2) = (way, 0);
+        if way == Way::Real { BORROWS } else { "That window took no notice of your clicks, so Tephra sends them in another way from now on. Try the same again. " }
+    }
+}
+const BORROWS: &str = "This program takes only the user's real mouse, so Tephra borrows that for a moment at each action. Use steps to do several at once. ";
+/// Every so many pixels of a picture.
+fn thin(from: &[u8], wide: usize, high: usize, to_wide: usize, to_high: usize) -> Vec<u8> {
+    let mut out = Vec::with_capacity(to_wide * to_high * 4);
+    for y in 0..to_high { let row = y * high / to_high * wide; for x in 0..to_wide { let i = (row + x * wide / to_wide) * 4; out.extend_from_slice(&from[i..i + 4]); } }
+    out
+}
+
 impl Computer {
     /// Starts the controller in the background, unless it runs.
     fn wake(&mut self) -> Result<(), String> {
@@ -612,6 +776,15 @@ impl Computer {
 
     /// Screens count from 1, the main one first.
     fn see(&mut self, screen: Option<u64>) -> Result<Value, String> {
+        // Naming a screen ends the work in one window.
+        if screen.is_some() { self.work = None; *self.pointer.lock().unwrap_or_else(|e| e.into_inner()) = Default::default(); }
+        if self.work.as_ref().is_some_and(|w| unsafe { IsWindow(w.window as _) } == 0) {
+            (self.work, self.seen) = (None, None);
+            let mut now = self.see(None)?;
+            now[1]["text"] = json!(format!("The window you worked in is closed, so this is the user's screen. {}", now[1]["text"].as_str().unwrap_or_default()));
+            return Ok(now);
+        }
+        if let Some((window, last)) = self.work.as_ref().map(|w| (w.window, w.last)) { return self.see_own(window, last); }
         self.wake()?;
         let screens = screens();
         let at = screen.map_or_else(|| self.seen.as_ref().map_or(0, |s| s.screen), |n| (n as usize).wrapping_sub(1));
@@ -640,6 +813,28 @@ impl Computer {
         ]))
     }
 
+    fn see_own(&mut self, window: usize, last: Option<(i32, i32)>) -> Result<Value, String> {
+        let area = place(window);
+        let scale = (area[2].max(area[3]) as f64 / LONGEST as f64).max(1.0);
+        if minimized(window) {
+            if !pointer::choice(&self.folder).unseen { return Err("The user has minimized the window you work in, so it shows nothing. Wait for them, or work in another window.".into()); }
+            veil::hide(window, &self.folder)?;
+            sleep(Duration::from_millis(400));
+        }
+        let small = self.photo(area, scale)?;
+        let (width, height) = small.dimensions();
+        let mut jpeg = Vec::new();
+        JpegEncoder::new_with_quality(&mut jpeg, 85).encode_image(&small).map_err(text)?;
+        let mouse = last.map(|(x, y)| format!(" Your mouse is at {:.0}, {:.0}.", (x - area[0]) as f64 / scale, (y - area[1]) as f64 / scale)).unwrap_or_default();
+        let look = small.pixels().flat_map(|p| [p[2], p[1], p[0], 0]).collect();
+        let (wide, high) = (width as f64, height as f64);
+        self.seen = Some(Seen { lies: [0.0, 0.0, wide, high], screen: 0, x: area[0] as f64, y: area[1] as f64, width: wide, height: high, scale, front: window, look });
+        Ok(json!([
+            { "type": "image", "mimeType": "image/jpeg", "data": BASE64_STANDARD.encode(jpeg) },
+            { "type": "text", "text": format!("Your window by itself, {width} x {height} pixels.{mouse} {IN_FRONT} {}", title(window)) }
+        ]))
+    }
+
     /// Turns a point in the last picture into one on the desktop.
     fn point(&self, a: &Value, x: &str, y: &str) -> Result<Value, String> {
         let s = self.seen.as_ref().ok_or("Look at the screen with see first.")?;
@@ -650,6 +845,11 @@ impl Computer {
 
     /// The model names the window it means to type into. Keys that open or switch windows go anywhere.
     fn meant(&self, a: &Value, keys: &[String]) -> Result<(), String> {
+        if let Some(w) = &self.work {
+            let (meant, mine) = (a["window"].as_str().unwrap_or_default().trim().to_lowercase(), title(w.window));
+            if meant.is_empty() || mine.to_lowercase().contains(&meant) { return Ok(()); }
+            return Err(format!("Nothing was typed. You work in {mine}. For another window, call work_in with its title first."));
+        }
         let any = |names: &[&str]| keys.iter().any(|k| names.contains(&k.as_str()));
         // With an arrow, the Windows key changes the window in front, which must not be another one.
         if (any(&["win", "super", "meta", "cmd", "command"]) && !any(&["up", "down", "left", "right"])) || (any(&["alt"]) && any(&["tab"])) { return Ok(()); }
@@ -666,7 +866,7 @@ impl Computer {
 
     /// Brings the window to the front that is meant to get the keys. True if another was there before.
     fn fetch(&self, name: &str, a: &Value) -> bool {
-        if name != "type" && name != "press" { return false; }
+        if self.work.is_some() || name != "type" && name != "press" { return false; }
         let keys = keys(a);
         if self.meant(a, &keys).is_ok() { return false; }
         let meant = a["window"].as_str().unwrap_or_default().trim().to_lowercase();
@@ -675,7 +875,7 @@ impl Computer {
 
     /// Puts the window the model last saw in front back there, if Tephra took its place to ask the user.
     fn step_back(&self) {
-        let Some(s) = &self.seen else { return };
+        let Some(s) = self.seen.as_ref().filter(|_| self.work.is_none()) else { return };
         if s.front == front() || !ours(front()) { return; }
         unsafe { if IsWindow(s.front as _) != 0 { SetForegroundWindow(s.front as _); } }
         sleep(Duration::from_millis(250));
@@ -685,7 +885,7 @@ impl Computer {
     fn act(&mut self, action: Value, times: usize) -> Result<Value, String> {
         let s = self.seen.as_ref().ok_or("Look at the screen with see first.")?;
         // Keys go to the window in front, so it has to be the one the model saw there and the one it means.
-        if action["target"]["focused"] == true && s.front != front() {
+        if self.work.is_none() && action["target"]["focused"] == true && s.front != front() {
             let mut now = self.see(None)?;
             now[1]["text"] = json!(format!("Nothing was typed: another window came to the front since you last looked. {}", now[1]["text"].as_str().unwrap_or_default()));
             return Ok(now);
@@ -706,6 +906,10 @@ impl Computer {
 
     /// Several at once cost the controller a single picture of the desktop, which takes it longer than most actions.
     fn carry_all(&mut self, actions: &[Value]) -> Result<String, String> {
+        match self.work.as_ref().map(|w| w.way) { None => self.really(actions), Some(Way::Real) => self.borrowing(actions), Some(_) => self.quietly(actions) }
+    }
+    /// With the real mouse and keyboard, through the controller.
+    fn really(&mut self, actions: &[Value]) -> Result<String, String> {
         let Some(action) = actions.first() else { return Ok(String::new()) };
         // Windows drops clicks and keys for a program with more rights than ours, and tells nobody.
         let point = action["target"]["point"].as_object().or(action["from"]["point"].as_object()).map(|p| POINT { x: p["x"].as_f64().unwrap_or(0.0) as i32, y: p["y"].as_f64().unwrap_or(0.0) as i32 });
@@ -776,7 +980,7 @@ impl Computer {
     /// Whether the window has finished showing an action that ended at `end`. Stop and a message from the user end the wait.
     fn settled(&mut self, end: Instant, asked: SystemTime) -> bool {
         if self.settle.due(Instant::now()) {
-            let (window, now) = glance();
+            let (window, now) = self.glance();
             self.settle.look(window, now, Instant::now());
         }
         let Some(how) = self.settle.done(end, Instant::now(), settle::limit(self.restless)) else {
@@ -793,13 +997,12 @@ impl Computer {
         let (wide, high) = ((30.0 * scale) as i32, (14.0 * scale) as i32);
         let at = |k: &str| target["point"][k].as_f64().unwrap_or(0.0) as i32;
         let spot = [at("x") - wide / 2, at("y") - high / 2, wide, high];
-        let look = || Patch::new(copy(spot, wide, high), wide as usize, high as usize);
-        let mut looks = vec![look()];
+        let mut looks = vec![Patch::new(self.cut(spot), wide as usize, high as usize)];
         self.carry(json!({ "action": "move_pointer", "target": target }), 1)?;
-        looks.push(look());
+        looks.push(Patch::new(self.cut(spot), wide as usize, high as usize));
         let looks: Vec<Patch> = looks.into_iter().flatten().collect();
         if looks.is_empty() { return Ok(format!("{name} was not remembered: there is nothing to recognise at that point. ")); }
-        let window = unsafe { GetAncestor(WindowFromPoint(POINT { x: at("x"), y: at("y") }), GA_ROOT) as usize };
+        let window = self.work.as_ref().map_or_else(|| unsafe { GetAncestor(WindowFromPoint(POINT { x: at("x"), y: at("y") }), GA_ROOT) as usize }, |w| w.window);
         let (program, [_, _, wide, high]) = (program(window), inside(window));
         self.buttons.retain(|b| b.name != name || b.program != program);
         if self.buttons.len() >= 60 { self.buttons.remove(0); }
@@ -813,7 +1016,7 @@ impl Computer {
         /// How much of the window has to change within a second, for example by a message that opens.
         const MUCH: f64 = 0.06;
         if !names.is_empty() {
-            let program = program(front());
+            let program = program(self.mine());
             let known: Vec<&str> = self.buttons.iter().filter(|b| b.program == program).map(|b| b.name.as_str()).collect();
             if let Some(name) = names.iter().find(|n| !known.contains(n)) {
                 let known = if known.is_empty() { String::new() } else { format!(" Remembered in this app: {}.", known.join(", ")) };
@@ -824,7 +1027,7 @@ impl Computer {
         let limit = Duration::from_secs_f64(seconds.clamp(1.0, 120.0));
         let began = Instant::now();
         let asked = SystemTime::now();
-        let first = front();
+        let first = self.mine();
         let mut seen: Vec<(Instant, Vec<u8>)> = vec![];
         let (mut stirred, mut still): (Option<Instant>, Instant) = (None, Instant::now());
         // A paused game may still blink, but it soon shows only what it has shown before. One that runs shows something new.
@@ -836,7 +1039,7 @@ impl Computer {
             if self.stopped.load(Ordering::Relaxed) { return Err("Stopped.".into()); }
             if !switch(&self.folder).exists() { return Err(OFF.into()); }
             if began.elapsed() >= limit { break "the time was up"; }
-            let (window, now) = glance();
+            let (window, now) = self.glance();
             if window != first { break "another window came to the front"; }
             let mut sum = DefaultHasher::new();
             now.hash(&mut sum);
@@ -855,7 +1058,7 @@ impl Computer {
                     let note = self.carry(json!({ "action": "drag", "from": point, "to": point, "button": "left", "duration_ms": PRESS, "steps": 2 }), 1)?;
                     if !note.is_empty() { return self.show(&note); }
                     presses.push(name);
-                    idle = if change(&now, &glance().1) < 0.001 { idle + 1 } else { 0 };
+                    idle = if change(&now, &self.glance().1) < 0.001 { idle + 1 } else { 0 };
                     if idle == 3 { break "pressing the button changed nothing, so try a key such as enter instead"; }
                     seen.clear();
                     fresh = Instant::now();
@@ -892,7 +1095,7 @@ impl Computer {
         let wanted: Vec<_> = names.iter().filter_map(|n| self.buttons.iter().find(|b| b.name == *n && b.program == program).map(|b| (*n, b))).collect();
         if wanted.is_empty() { return None; }
         let at = inside(window);
-        let picture = copy(at, at[2], at[3]);
+        let picture = self.cut(at);
         // As it was first, which is also right for an app that keeps its size when its window changes. Then by proportion.
         let exact = wanted.iter().find_map(|(name, b)| b.looks.iter().find_map(|l| l.find(&picture, at[2] as usize, at[3] as usize)).map(|(x, y)| (*name, at[0] + x as i32, at[1] + y as i32)));
         exact.or_else(|| wanted.iter().find_map(|(name, b)| {
@@ -925,9 +1128,14 @@ impl Computer {
     /// Whether a point no longer looks as it did in the last picture, for example because a message covers it.
     fn differs(&self, a: &Value) -> bool {
         let (Some(s), Some(x), Some(y)) = (&self.seen, a["x"].as_f64(), a["y"].as_f64()) else { return false };
-        let Some(at) = screens().get(s.screen).copied() else { return true };
         let (wide, high) = (s.width as usize, s.height as usize);
-        let now = copy(at, wide as i32, high as i32);
+        let now = if self.work.is_some() {
+            let at = place(self.mine());
+            thin(&self.cut(at), at[2] as usize, at[3] as usize, wide, high)
+        } else {
+            let Some(at) = screens().get(s.screen).copied() else { return true };
+            copy(at, wide as i32, high as i32)
+        };
         let (left, top) = ((x as usize).saturating_sub(24).min(wide.saturating_sub(48)), (y as usize).saturating_sub(10).min(high.saturating_sub(20)));
         let part = |p: &[u8]| (top..(top + 20).min(high)).flat_map(|j| p[(j * wide + left) * 4..(j * wide + (left + 48).min(wide)) * 4].to_vec()).collect::<Vec<u8>>();
         change(&part(&s.look), &part(&now)) > 0.5
@@ -985,7 +1193,7 @@ impl Computer {
     /// Two clicks on one spot that change nothing are enough to say so. Keys often do what a click there does not.
     fn dulled(&mut self, a: &Value, before: &(usize, Vec<u8>)) -> &'static str {
         let (x, y) = (a["x"].as_f64().unwrap_or(0.0), a["y"].as_f64().unwrap_or(0.0));
-        let now = glance();
+        let now = self.glance();
         let same = now.0 == before.0 && change(&before.1, &now.1) < 0.01;
         let near = (x - self.dull.0).abs() < 60.0 && (y - self.dull.1).abs() < 40.0;
         self.dull = (x, y, if !same { 0 } else if near { self.dull.2 + 1 } else { 1 });
@@ -999,7 +1207,7 @@ impl Computer {
         let (wide, high) = closeup::SHOWS;
         let (left, top) = ((x - wide / 2.0).min(s.width - wide).max(0.0).round(), (y - high / 2.0).min(s.height - high).max(0.0).round());
         let real = |n: f64| (n * s.scale).round() as i32;
-        let mut near = photograph([s.x as i32 + real(left), s.y as i32 + real(top), real(wide), real(high)], s.scale / closeup::LARGER)?;
+        let mut near = self.photo([s.x as i32 + real(left), s.y as i32 + real(top), real(wide), real(high)], s.scale / closeup::LARGER)?;
         closeup::rule(&mut near, left, top);
         let mut jpeg = Vec::new();
         JpegEncoder::new_with_quality(&mut jpeg, 88).encode_image(&near).map_err(text)?;
@@ -1010,13 +1218,20 @@ impl Computer {
     }
 
     fn run(&mut self, name: &str, a: &Value) -> Result<Value, String> {
-        if ["see", "wait", "wait_and_press"].contains(&name) { return self.carry_out(name, a); }
+        self.keep_watch();
+        let done = self.run_it(name, a);
+        self.keep_watch();
+        done
+    }
+    fn keep_watch(&self) { *self.watched.lock().unwrap_or_else(|e| e.into_inner()) = (self.work.as_ref().map_or(0, |w| w.window), Some(Instant::now())); }
+    fn run_it(&mut self, name: &str, a: &Value) -> Result<Value, String> {
+        if ["see", "work_in", "wait", "wait_and_press"].contains(&name) { return self.carry_out(name, a); }
         let act = act(name, a);
         if self.rounds.enough(&act) {
             return self.show(&format!("Nothing was done: this action and the one before it brought back the same two pictures {} times each. Tephra carries them out again once something else was done. ", self.rounds.times()));
         }
         let mut done = self.carry_out(name, a)?;
-        self.rounds.done(act, glance().1);
+        self.rounds.done(act, self.glance().1);
         if self.rounds.times() >= rounds::TOLD {
             done[1]["text"] = json!(format!("The last two actions keep bringing back the same two pictures, {} times each by now. {}", self.rounds.times(), done[1]["text"].as_str().unwrap_or_default()));
         }
@@ -1027,6 +1242,7 @@ impl Computer {
         if name != "see" && name != "wait" { self.step_back(); }
         match name {
             "see" => self.see(a["screen"].as_u64()),
+            "work_in" => self.work_in(a["window"].as_str().unwrap_or_default()),
             "wait" => self.wait(a["seconds"].as_f64().unwrap_or(30.0), &[], a["through"] == true),
             "wait_and_press" => {
                 let names: Vec<&str> = a["buttons"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
@@ -1043,10 +1259,10 @@ impl Computer {
             }
             _ => {
                 if self.fetch(name, a) { return self.show(FETCHED); }
-                let before = (name == "click").then(glance);
+                let before = (name == "click").then(|| self.glance());
                 let (action, times, mut note) = self.plan(name, a)?;
                 let mut done = self.act(action, times)?;
-                if let Some(before) = before { note += self.dulled(a, &before); } else { self.dull.2 = 0; }
+                if let Some(before) = before { note += self.dulled(a, &before); note += self.learn(); } else { self.dull.2 = 0; }
                 done[1]["text"] = json!(note + done[1]["text"].as_str().unwrap_or_default());
                 let stuck = name == "click" && self.tried(a);
                 self.closer(done, stuck, a)
@@ -1097,10 +1313,11 @@ fn tools() -> Value {
         "name": name,
         "description": format!("{what} Returns a picture of the screen afterwards, or why nothing was done: for (const c of result.content) c.type === 'image' ? image(c) : text(c.text). Of several in one script, only the last picture reaches you"),
         "inputSchema": { "type": "object", "properties": args, "required": need, "additionalProperties": false },
-        "annotations": { "readOnlyHint": name == "see" || name == "wait", "openWorldHint": false }
+        "annotations": { "readOnlyHint": matches!(name, "see" | "wait" | "work_in"), "openWorldHint": false }
     });
     json!([
-        tool("see", "Looks at the user's real screen.", json!({ "screen": { "type": "integer", "description": "1 is the main screen. Left out: the one you looked at last." } }), &[]),
+        tool("see", "Looks at the user's real screen.", json!({ "screen": { "type": "integer", "description": "1 is the main screen. Left out: what you looked at last, a screen or your window." } }), &[]),
+        tool("work_in", "Gives you one open window to work in by yourself, with a mouse of your own, also when it is behind others. The user goes on using their mouse and keyboard meanwhile. Call this first for any job in one app or game. Pictures and points are then of that window alone. See with a screen number ends it.", json!({ "window": { "type": "string", "description": "Part of the window's title" } }), &["window"]),
         tool("click", "Clicks a point on the user's real screen.", json!({ "what": { "type": "string", "description": "What is at that point, in a few words. The user is asked with it" }, "x": x, "y": y, "button": { "type": "string", "enum": ["left", "right", "middle"] }, "count": { "type": "integer", "description": "2 for a double click" }, "hold": { "type": "integer", "description": "Milliseconds to keep the button down, up to 10000, for buttons that count on while they are held" }, "remember": { "type": "string", "description": "A name for this button, such as OK, if it will come back. wait_and_press then presses it by itself" } }), &["what", "x", "y"]),
         tool("wait", &format!("Waits until something visibly changes in the window in front, such as a message that opens. Ends after 3 seconds without anything new, and movement that goes on all the time is not new. {LONG}"), json!({ "seconds": seconds, "through": { "type": "boolean", "description": "True to wait even if nothing new shows, for example for an install or a download" } }), &["seconds"]),
         tool("wait_and_press", &format!("Like wait, but presses remembered buttons by itself whenever they show up, and goes on waiting. A button is remembered by clicking it once with remember. {LONG}"), json!({ "seconds": seconds, "buttons": { "type": "array", "items": { "type": "string" }, "description": "Names given with remember" } }), &["seconds", "buttons"]),
@@ -1124,8 +1341,15 @@ pub fn serve(folder: PathBuf) {
     let running = Running::default();
     // Points are real pixels, whatever size Windows shows things at.
     unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2); }
-    let buttons = load_buttons(&folder);
-    let mut computer = Computer { folder, controller: None, starting: None, seen: None, used: None, state: None, pending: None, running: running.clone(), stopped: Arc::default(), dull: (0.0, 0.0, 0), tries: Tries::default(), rounds: Rounds::default(), settle: Settle::new(960), restless: 0, moving: false, buttons };
+    let (place, over) = (pointer::Shared::default(), Arc::new(AtomicBool::new(false)));
+    let drawing = { let (folder, place, over) = (folder.clone(), place.clone(), over.clone()); std::thread::spawn(move || pointer::serve(folder, place, over)) };
+    let watched = veil::Watched::default();
+    let watching = {
+        let (folder, watched, over) = (folder.clone(), watched.clone(), over.clone());
+        std::thread::spawn(move || { let of = folder.clone(); veil::serve(folder, watched, over, move || pointer::choice(&of).unseen) })
+    };
+    let (buttons, ways) = (load_buttons(&folder), load_ways(&folder));
+    let mut computer = Computer { folder, controller: None, work: None, ways, pointer: place.clone(), watched: watched.clone(), starting: None, seen: None, used: None, state: None, pending: None, running: running.clone(), stopped: Arc::default(), dull: (0.0, 0.0, 0), tries: Tries::default(), rounds: Rounds::default(), settle: Settle::new(960), restless: 0, moving: false, buttons };
     let stop = computer.stopped.clone();
     let answer_file = computer.folder.join(format!("{ANSWER}{}.json", std::process::id()));
     // Requests are read here while one is carried out, so that Stop reaches it at once.
@@ -1170,6 +1394,9 @@ pub fn serve(folder: PathBuf) {
         match answer { Ok(r) => reply["result"] = r, Err(e) => reply["error"] = e }
         if writeln!(out, "{reply}").and_then(|_| out.flush()).is_err() { break; }
     }
+    over.store(true, Ordering::Relaxed);
+    let _ = drawing.join();
+    let _ = watching.join();
     let _ = fs::remove_file(&answer_file);
     *computer.running.lock().unwrap() = None;
     if let Some(Ok(mut c)) = computer.starting.and_then(|s| s.join().ok()) { c.stop(); }

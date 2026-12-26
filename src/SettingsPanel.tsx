@@ -175,6 +175,31 @@ function Slide(p: { name: string; hint?: string; value: number; unit: string; mi
   );
 }
 
+/** The model's own mouse and its cursor. */
+function OwnMouse() {
+  const p = () => settings.pointer;
+  const Color = (c: { name: string; key: "color" | "outline" }) => (
+    <Row name={c.name}><input type="color" class="color" aria-label={c.name} value={p()[c.key]} onInput={(e) => change("pointer", c.key, e.currentTarget.value)} /></Row>
+  );
+  return (
+    <div class="card">
+      <Toggle name="A mouse of its own" hint="The model works in one window, also behind others, and you keep your mouse and keyboard. Off, it uses yours. Some programs, such as Paint, take only yours." on={p().own} set={(v) => change("pointer", "own", v)} />
+      <Show when={p().own}>
+        <Toggle name="Go on when minimized" hint="Minimize the window it works in, and it goes on unseen. Click it in the taskbar to bring it back. Off, it waits until the window is open again." on={p().unseen} set={(v) => change("pointer", "unseen", v)} />
+        <Toggle name="Show its cursor" hint="Where the model is in its window. Off, it works just the same and nothing is drawn." on={p().show} set={(v) => change("pointer", "show", v)} />
+        <Show when={p().show}>
+          <Color name="Cursor color" key="color" />
+          <Color name="Outline" key="outline" />
+          <Row name="Name" hint="Leave it empty for no name."><TextInput aria-label="Name on the cursor" maxLength={24} value={p().name} onChange={(e) => change("pointer", "name", e.currentTarget.value)} /></Row>
+          <Slide name="Cursor size" value={p().size} unit="%" min={50} max={300} step={10} set={(n) => change("pointer", "size", n)} />
+          <Toggle name="Show it in games" hint="Most games draw a cursor themselves." on={p().games} set={(v) => change("pointer", "games", v)} />
+          <Row name="Regular cursor"><Button onClick={() => change("pointer", { color: "#ff6a2b", outline: "#ffffff", name: "Tephra", size: 100, games: false })}>Reset</Button></Row>
+        </Show>
+      </Show>
+    </div>
+  );
+}
+
 /** The numbers in a corner of the screen. */
 function OnScreen() {
   const [screens] = createResource(() => invoke<number[][]>("readout_screens").catch(() => []));
@@ -241,6 +266,7 @@ export function SettingsPanel() {
         <Compaction />
         <Show when={!WEB}><Group name="Use this PC" now={admin() ? "As administrator" : "Not as administrator"}>
           <div class="card"><Admin on={!!admin()} /></div>
+          <OwnMouse />
         </Group></Show>
         <Show when={!WEB}><Group name="Window" now={settings.tray ? "Closes to tray" : undefined}>
           <div class="card"><Toggle name="Close to tray" hint="Closing the window leaves Tephra running beside the clock, so work goes on and your phone stays connected. Right-click its icon there to quit." on={settings.tray} set={(v) => change("tray", v)} /></div>
