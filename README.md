@@ -60,10 +60,13 @@ There is no model picker. Tephra uses whatever Basalt has loaded. Without Basalt
 3. Type the six digits from the phone into Tephra on the PC. They are random, work once and last two minutes.
 
 > [!WARNING]
-> **Use this only on Wi-Fi you trust, such as your own at home.** Anyone on the same Wi-Fi can open the address, but they only
-> see a number to link with. They get in only if you type that number into Tephra on the PC, so never type one you did not ask for.
+> **Use this only on a network you trust: your own at home, or a secure workplace network where only trusted people get access.
+> Never in a hotel, airport or coffee shop.** Windows must have the network set to Private, or phones cannot connect.
 >
-> The connection is plain http on purpose. For https at home, you would have to install and trust a certificate on every phone,
+> Anyone on the same network can open the address, but they only see a number to link with. They get in only if you type that number
+> into Tephra on the PC, so never type one you did not ask for.
+>
+> The connection is plain http on purpose. For https on a local network, you would have to install and trust a certificate on every phone,
 > and linking would no longer be just an address and six digits. On a network you trust, http works well. On any other, someone with
 > the right tools could read what is sent, your chats included, and could copy a linked device's key to get in as that device.
 >
