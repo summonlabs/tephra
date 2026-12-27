@@ -136,12 +136,11 @@ export function App() {
     else getCurrentWebview().setZoom(settings.zoom / 100).catch(() => {});
   });
   if (!WEB) {
-    createEffect(() => { const choice = { ...settings.readout }; invoke("readout", { choice }).catch((e) => console.error(e)); });
+    createEffect(() => { const choice = { ...settings.readout, precision: settings.precision }; invoke("readout", { choice }).catch((e) => console.error(e)); });
     createEffect(() => { const choice = { ...settings.pointer, recorded: settings.readout.recorded }; settings.computer; invoke("computer_pointer", { choice }).catch((e) => console.error(e)); });
     // Basalt knows when it reads and writes. What the writing is, and that a tool is at work, only the chat knows.
     const working = () => (current()?.turn ? current() : Object.values(state.sessions).find((x) => x.turn));
     const word = createMemo(() => {
-      if (!settings.readout.on) return "";
       const s = working();
       if (!s) return "";
       if (computer.hidden) return `In ${computer.hidden.split(/[:—]| - /)[0].trim().slice(0, 24)}, hidden`;
@@ -155,8 +154,24 @@ export function App() {
         default: return "Thinking";
       }
     });
-    const began = createMemo(() => working()?.began);
-    createEffect(() => { const since = began(); invoke("readout_doing", { word: word(), seconds: since ? Math.max(0, Date.now() - since) / 1000 : null }).catch(() => {}); });
+    const phaseKey = createMemo(() => {
+      const w = word();
+      if (!w) return "";
+      const s = working();
+      const last = s?.items.at(-1);
+      return `${s?.id ?? ""}|${s?.turn ?? ""}|${w}|${last?.id ?? ""}`;
+    });
+    let lastKey = "";
+    let phaseBegan = 0;
+    createEffect(() => {
+      const key = phaseKey();
+      if (key !== lastKey) {
+        lastKey = key;
+        phaseBegan = key ? Date.now() : 0;
+      }
+      if (!settings.readout.on) return;
+      invoke("readout_doing", { word: word(), seconds: phaseBegan ? Math.max(0, Date.now() - phaseBegan) / 1000 : null }).catch(() => {});
+    });
     // The end of the chat for the screen: what was said and thought, what the model does now, and what you are saying.
     const feed = createMemo(() => {
       if (!settings.readout.on || !settings.readout.feed) return [];

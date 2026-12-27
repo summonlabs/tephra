@@ -2,9 +2,10 @@
 import { Channel, far, invoke } from "./bridge";
 import { createStore } from "solid-js/store";
 import { change, settings } from "./settings";
+import { rateTracker } from "./rate";
 import { connect, hasTools, idle, restartSoon, sentence } from "./store";
 
-export const [computer, set] = createStore({ stage: "" as "" | "offer" | "download", done: 0, total: 0, problem: "", hidden: "" });
+export const [computer, set] = createStore({ stage: "" as "" | "offer" | "download", done: 0, total: 0, rate: 0, problem: "", hidden: "" });
 
 /** Looks whether the model works in a window the user minimized. */
 export async function lookHidden() {
@@ -33,16 +34,17 @@ export const switchComputer = far("switchComputer", async () => {
 });
 
 export const getComputer = far("getComputer", async () => {
-  set({ stage: "download", done: 0, total: 0, problem: "" });
+  set({ stage: "download", done: 0, total: 0, rate: 0, problem: "" });
   const progress = new Channel<[number, number]>();
-  progress.onmessage = ([done, total]) => set({ done, total });
+  const track = rateTracker();
+  progress.onmessage = ([done, total]) => set({ done, total, rate: track(done) });
   try {
     await invoke("computer_download", { progress });
     await use(true);
   } catch (e) {
     set("problem", sentence(e));
   }
-  set("stage", "");
+  set({ stage: "", rate: 0 });
 });
 
 /** What the model is doing on the screen, or wants to do, in words. */

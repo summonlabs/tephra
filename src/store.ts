@@ -847,6 +847,8 @@ export async function pollReading() {
   }
 }
 
+const MIN_PREFILL_TOKENS = 128;
+let lastPrefillId = "";
 export async function pollSpeed() {
   if (WEB || state.phase !== "ready" || unseen()) return;
   try {
@@ -854,10 +856,15 @@ export async function pollSpeed() {
     const requests: Request[] = [...(m.requests ?? [])].sort((a, b) => b.time - a.time);
     for (const r of requests) past.set(`${r.prompt_tokens}/${r.output_tokens}`, r);
     const last = requests[0];
-    // The last prefill speed stays on screen too. A request that ended unseen brings its own.
-    if (last && last.id !== state.basalt.requests[0]?.id && !state.reading) {
-      const speed = last.prompt_ms ? ((last.prompt_tokens - last.reused) / last.prompt_ms) * 1000 : 0;
-      if (speed) set("prefilled", speed);
+    // The last meaningful prefill speed stays on screen; tiny cached turns are skipped so KV overhead doesn't distort it.
+    const big = requests.find((r) => r.prompt_ms > 0 && r.prompt_tokens - r.reused >= MIN_PREFILL_TOKENS);
+    if (!state.reading) {
+      if (big && (!state.prefilled || big.id !== lastPrefillId)) {
+        lastPrefillId = big.id;
+        set("prefilled", ((big.prompt_tokens - big.reused) / big.prompt_ms) * 1000);
+      } else if (!state.prefilled && last?.prompt_ms && last.prompt_tokens > last.reused) {
+        set("prefilled", ((last.prompt_tokens - last.reused) / last.prompt_ms) * 1000);
+      }
     }
     if (state.prefilled) localStorage.prefilled = String(state.prefilled);
     // Between requests Basalt reports no speed, so the last one stays on screen, even after a restart.

@@ -14,7 +14,7 @@ import { UpdateNotice } from "./UpdateNotice";
 import { short } from "./ContextPanel";
 import { toggle, toggleContext } from "./panel";
 import { drag } from "./drag";
-import { change, settings } from "./settings";
+import { change, fmtPct, settings } from "./settings";
 import { archive, compactNow, exportSession, fork, isChat, keyOf, current, currentModel, newSession, open, pin, remove, removeAll, rename, sentence, state } from "./store";
 import { renameFolder } from "./folders";
 
@@ -257,8 +257,8 @@ export function Stats(p: { class?: string }) {
     <button class={`stats ${p.class ?? ""}`} onClick={() => toggleContext(false)} title="Context">
       <Show when={state.phase === "ready"} fallback={<span>{waiting()}</span>}>
         <Show when={settings.bar.speed}><span><b>{state.speed.tokS ? state.speed.tokS.toFixed(0) : "–"}</b> tok/s</span></Show>
-        <Show when={settings.bar.prefill && state.reading?.done != null} fallback={<Show when={settings.bar.cache}><span><b>{!state.speed.tokS ? "–" : state.speed.cache > 0.995 && state.speed.cache < 1 ? (Math.floor(state.speed.cache * 1000) / 10).toFixed(1) + "%" : (state.speed.cache * 100).toFixed(0) + "%"}</b> cached</span></Show>}>
-          <span><b>{Math.floor((state.reading!.done! / state.reading!.total) * 100)}%</b> read</span>
+        <Show when={settings.bar.prefill && state.reading?.done != null} fallback={<Show when={settings.bar.cache}><span><b>{!state.speed.tokS ? "–" : fmtPct(state.speed.cache, settings.precision)}</b> cached</span></Show>}>
+          <span><b>{fmtPct(state.reading!.done! / state.reading!.total, settings.precision)}</b> read</span>
         </Show>
         <Show when={settings.bar.context && (currentModel()?.context_length || current()?.window)}><span><b>{!current()?.tokens && current()?.items.length && !current()!.turn ? "–" : short(current()?.tokens ?? 0)}</b> of {short(currentModel()?.context_length || current()!.window)}</span></Show>
         <Show when={settings.bar.prefill && (state.reading?.speed || state.prefilled)}><span class="right"><b>{short(state.reading?.speed || state.prefilled)}</b> prefill</span></Show>

@@ -23,10 +23,10 @@ export function Fold(p: { class?: string; head: JSX.Element; children: JSX.Eleme
 }
 
 export type Choice = { value: string; label: string; hint?: string };
-export function Pick(p: { label: string; value: string; choices: Choice[]; up?: boolean; onPick: (value: string) => void }) {
+export function Pick(p: { label: string; value: string; choices: Choice[]; up?: boolean; disabled?: boolean; onPick: (value: string) => void }) {
   return (
     <Select aria-label={p.label} options={p.choices} current={p.choices.find((c) => c.value === p.value)} value={(c) => c.value} label={(c) => c.label}
-      placement={p.up ? "top-start" : "bottom-end"} onSelect={(c) => c && c.value !== p.value && p.onPick(c.value)}>
+      disabled={p.disabled} placement={p.up ? "top-start" : "bottom-end"} onSelect={(c) => c && c.value !== p.value && p.onPick(c.value)}>
       {(c) => <span class="choice"><span>{c.label}</span><Show when={c.hint}><small>{c.hint}</small></Show></span>}
     </Select>
   );

@@ -2,11 +2,12 @@
 import { Channel, far, invoke } from "./bridge";
 import { createStore } from "solid-js/store";
 import { connect, idle, loadedModel, sentence, state } from "./store";
+import { rateTracker } from "./rate";
 import { trial } from "./trial";
 
 export type Step = "" | "offer" | "download" | "wait" | "test" | "done" | "failed";
 export const [update, set] = createStore({
-  version: "", latest: "", step: "" as Step, done: 0, total: 0, canGoBack: false,
+  version: "", latest: "", step: "" as Step, done: 0, total: 0, rate: 0, canGoBack: false,
   // What went wrong as a short full sentence, the technical reason behind it, and whether trying again could help.
   message: "", detail: "", retry: false,
 });
@@ -23,7 +24,7 @@ class Problem {
 const problem = (message: string) => (e: any): never => { throw new Problem(message, sentence(e)); };
 const failed = (e: any) => {
   const p = e instanceof Problem ? e : new Problem("The update did not work.", sentence(e));
-  set({ step: "failed", message: p.message, detail: p.detail, retry: p.retry });
+  set({ step: "failed", rate: 0, message: p.message, detail: p.detail, retry: p.retry });
 };
 const words = (e: any) => String(e?.message ?? e);
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
@@ -44,13 +45,14 @@ async function quiet() {
 export const runUpdate = far("runUpdate", async () => {
   if (working()) return;
   const { latest, version } = update;
-  set({ step: "download", done: 0, total: 0 });
+  set({ step: "download", done: 0, total: 0, rate: 0 });
   try {
     const progress = new Channel<[number, number]>();
-    progress.onmessage = ([done, total]) => set({ done, total });
+    const track = rateTracker();
+    progress.onmessage = ([done, total]) => set({ done, total, rate: track(done) });
     await invoke("engine_download", { version: latest, progress })
       .catch((e) => problem(/damaged/.test(words(e)) ? "The download was damaged." : "The download failed.")(e));
-    set("step", "test");
+    set({ step: "test", rate: 0 });
     const models = await invoke<any>("basalt_models").catch(problem("Basalt is not running."));
     const model = loadedModel(models);
     if (!model) throw new Problem("Basalt has no model loaded.");

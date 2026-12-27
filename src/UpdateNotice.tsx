@@ -2,6 +2,7 @@
 import { Match, Show, Switch } from "solid-js";
 import { Button } from "@opencode/ui/button";
 import { Tool } from "./parts";
+import { fmtRate } from "./rate";
 import { dismiss, goBack, runUpdate, update } from "./update";
 
 const mb = (n: number) => Math.round(n / 1e6);
@@ -16,7 +17,7 @@ export function UpdateNotice() {
             <Button size="small" variant="contrast" onClick={runUpdate}>{update.version ? "Update" : "Get it"}</Button>
           </Match>
           <Match when={update.step === "download"}>
-            <span>{update.done ? `Downloading ${mb(update.done)}${update.total ? ` of ${mb(update.total)}` : ""} MB.` : "Starting the download."}</span>
+            <span>{update.done ? `Downloading ${mb(update.done)}${update.total ? ` of ${mb(update.total)}` : ""} MB${fmtRate(update.rate) ? ` · ${fmtRate(update.rate)}` : ""}.` : "Starting the download."}</span>
             <div class="track"><div style={{ width: `${update.total ? (100 * update.done) / update.total : 0}%` }} /></div>
           </Match>
           <Match when={update.step === "wait"}><span>Waiting for your work to finish.</span></Match>

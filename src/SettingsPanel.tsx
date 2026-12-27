@@ -7,11 +7,13 @@ import { createEffect, createMemo, createResource, createSignal, For, Show, type
 import { Pick, SidePanel } from "./parts";
 import { PanelTabs } from "./PanelTabs";
 import { drag } from "./drag";
-import { CORNERS, BAR, NUMBERS, change, clampTokens, compactLimit, most, settings, VIEWS } from "./settings";
+import { CORNERS, BAR, NUMBERS, PRECISION, change, clampTokens, compactLimit, most, settings, VIEWS } from "./settings";
 import { compactNow, current, currentModel, idle, restartSoon, sentence, state, useAddress } from "./store";
 import { restore } from "./restore";
 import { forget, remote, switchPhone, switchRemote } from "./remote";
 import { goBack, runUpdate, update } from "./update";
+import { VOICE_MODELS, VOICE_NAMES, VOICE_SHORT, VOICE_SIZES, fmtVoiceSize, chooseVoice, getVoice, pickCustomVoice, refreshVoice, removeVoice, voice } from "./voice";
+import { fmtRate } from "./rate";
 import { Copy } from "./chat";
 
 /** `line` keeps what is set on the right, also beside a long name. */
@@ -226,6 +228,7 @@ function OnScreen() {
           <Row name="Screen"><Pick label="Screen" value={settings.readout.screen} choices={choices()} onPick={(v) => change("readout", "screen", v)} /></Row>
           <Toggle name="Hide while Tephra is in front" hint="Tephra shows these numbers at the bottom left itself." on={settings.readout.aside} set={(v) => change("readout", "aside", v)} />
           <Toggle name="Show in recordings" hint="For demos: recordings and screenshots then show the numbers and the chat. The model sees them too while it uses this PC." on={settings.readout.recorded} set={(v) => change("readout", "recorded", v)} />
+          <Row name="Percent precision" hint="Decimals for cache, prefill and drafts, here and in the bottom bar."><Pick label="Percent precision" value={String(settings.precision)} choices={[...PRECISION]} onPick={(v) => change("precision", +v as 0 | 1 | 2)} /></Row>
           <Row name="Columns" hint="How many numbers stand side by side."><Pick label="Columns" value={String(settings.readout.columns)} choices={[1, 2, 3, 4, 6].map((n) => ({ value: String(n), label: String(n) }))} onPick={(v) => change("readout", "columns", +v)} /></Row>
           <Row name="Numbers" hint="Drag to change the order.">
             <ul class="arrange" aria-label="Numbers on the screen">
@@ -257,6 +260,63 @@ function OnScreen() {
   );
 }
 
+/** Local speech-to-text model selection, download, removal, and custom GGUF/BIN picker. */
+function Voice() {
+  const [error, setError] = createSignal("");
+  createEffect(() => { if (!WEB) refreshVoice(); });
+  const info = () => voice.info;
+  const active = () => info()?.active ?? "full";
+  const label = () => {
+    const a = active();
+    if (a === "q5") return "Transcribe 2 (Q5)";
+    if (a === "nano") return "Nano";
+    if (a === "custom") return info()?.custom_label || "Custom";
+    return "Transcribe 2 (Q8)";
+  };
+  const pickCustom = async () => {
+    setError("");
+    try { await pickCustomVoice(); } catch (e) { setError(sentence(e)); }
+  };
+  const onPick = async (v: string) => {
+    setError("");
+    if (v === "custom") return pickCustom();
+    try { await chooseVoice(v); } catch (e) { setError(sentence(e)); }
+  };
+  const extras = () => (info()?.installed ?? []).filter((id) => id !== active());
+  const activeSize = () => VOICE_SIZES[active()] ?? VOICE_SIZES.full;
+  return (
+    <Group name="Voice" now={label()}>
+      <div class="card">
+        <Row name="Speech model" hint="Runs on the processor so your GPU stays free for Basalt.">
+          <Pick label="Speech model" value={active()} choices={VOICE_MODELS} disabled={voice.stage === "download"} onPick={onPick} />
+        </Row>
+        <Show when={voice.stage === "download"}>
+          <Row name={`Getting ${VOICE_SHORT[voice.downloading || active()] ?? "model"}: ${Math.round(voice.done / 1e6)} of ${Math.round((voice.total || VOICE_SIZES[voice.downloading || active()] || VOICE_SIZES.full) / 1e6)} MB${fmtRate(voice.rate) ? ` · ${fmtRate(voice.rate)}` : ""}`}><span /></Row>
+        </Show>
+        <Show when={voice.stage !== "download"}>
+          <Show when={active() === "custom"} fallback={
+            <Show when={info()?.installed.includes(active())} fallback={
+              <Row name="Not downloaded"><Button variant="contrast" onClick={() => { setError(""); getVoice(active()); }}>Download ({fmtVoiceSize(activeSize())})</Button></Row>
+            }>
+              <Row name={`${VOICE_SHORT[active()] ?? "Model"} installed`}><span /></Row>
+            </Show>
+          }>
+            <Row name={info()?.custom_label || "No file chosen"} hint={info()?.custom_path || undefined}>
+              <Button onClick={pickCustom}>Choose file…</Button>
+            </Row>
+          </Show>
+        </Show>
+        <For each={extras()}>{(id) => (
+          <Row name={VOICE_NAMES[id] ?? id} hint="Also saved on disk.">
+            <Button onClick={() => removeVoice(id).catch((e) => setError(sentence(e)))}>Remove</Button>
+          </Row>
+        )}</For>
+        <Show when={error()}><p class="error">{error()}</p></Show>
+      </div>
+    </Group>
+  );
+}
+
 export function SettingsPanel() {
   const [admin] = createResource(() => !WEB, () => invoke<boolean>("admin").catch(() => false));
   const [wrong, setWrong] = createSignal("");
@@ -282,10 +342,12 @@ export function SettingsPanel() {
           <div class="card"><Toggle name="Close to tray" hint="Closing the window leaves Tephra running beside the clock, so work goes on and your phone stays connected. Right-click its icon there to quit." on={settings.tray} set={(v) => change("tray", v)} /></div>
         </Group></Show>
         <Show when={!WEB}><OnScreen /></Show>
+        <Show when={!WEB}><Voice /></Show>
         <Show when={!WEB}><Remote /></Show>
         <Group name="Bottom bar" now={`${BAR.filter((b) => settings.bar[b.value]).length} of ${BAR.length}`}>
           <div class="card">
           <For each={BAR}>{(b) => <Toggle name={b.label} on={settings.bar[b.value]} set={(v) => change("bar", b.value, v)} />}</For>
+          <Row name="Percent precision"><Pick label="Percent precision" value={String(settings.precision)} choices={[...PRECISION]} onPick={(v) => change("precision", +v as 0 | 1 | 2)} /></Row>
           </div>
         </Group>
         <Group name="Look">

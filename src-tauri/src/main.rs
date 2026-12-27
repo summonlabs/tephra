@@ -115,7 +115,11 @@ fn main() {
             remote::remote_put,
             remote::remote_reply,
             voice::voice_ready,
+            voice::voice_info,
+            voice::voice_choose,
             voice::voice_download,
+            voice::voice_remove,
+            voice::voice_release,
             voice::voice_text
         ])
         .build(context)

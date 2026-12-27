@@ -1,13 +1,54 @@
 // Talking instead of typing: records the microphone and turns it into text on this PC.
+import { open as pickFile } from "@tauri-apps/plugin-dialog";
 import { Channel, invoke, WEB } from "./bridge";
 import { createStore } from "solid-js/store";
 import { chatter, hearing, unfinished } from "./hearing";
+import { rateTracker } from "./rate";
 import { sentence } from "./store";
 
+export type VoiceKind = "full" | "q5" | "nano";
+export const VOICE_MODELS = [
+  { value: "full", label: "Cohere Transcribe 2 — Q8 (2.35 GB, recommended)" },
+  { value: "q5", label: "Cohere Transcribe 2 — Q5 (1.66 GB)" },
+  { value: "nano", label: "Cohere Transcribe 2 Nano — Q8 (528 MB, fastest)" },
+  { value: "custom", label: "Custom file (.gguf / .bin)…" },
+];
+export const VOICE_SIZES: Record<string, number> = {
+  full: 2_352_361_856,
+  q5: 1_660_023_168,
+  nano: 527_797_280,
+};
+export const VOICE_NAMES: Record<string, string> = {
+  full: "Cohere Transcribe 2 (Q8, 2.35 GB)",
+  q5: "Cohere Transcribe 2 (Q5, 1.66 GB)",
+  nano: "Cohere Transcribe 2 Nano (528 MB)",
+};
+export const VOICE_SHORT: Record<string, string> = {
+  full: "Transcribe 2 (Q8)",
+  q5: "Transcribe 2 (Q5)",
+  nano: "Nano",
+};
+export const fmtVoiceSize = (n: number) => (n >= 1e9 ? `${(n / 1e9).toFixed(2)} GB` : `${Math.round(n / 1e6)} MB`);
+
 export type Stage = "" | "offer" | "download" | "listening" | "writing";
-export const [voice, set] = createStore({ stage: "" as Stage, free: false, done: 0, total: 0, seconds: 0, level: 0, wave: [] as number[], problem: "",
+export type VoiceInfo = {
+  active: VoiceKind | "custom";
+  custom_path: string;
+  custom_label: string;
+  installed: string[];
+  ready: boolean;
+  offer_name: string;
+  offer_size: number;
+};
+export const [voice, set] = createStore({
+  stage: "" as Stage, free: false, done: 0, total: 0, rate: 0, seconds: 0, level: 0, wave: [] as number[], problem: "",
   /** What was heard so far and is not sent yet. */
-  heard: "" });
+  heard: "",
+  pick: "full" as VoiceKind,
+  downloading: "" as VoiceKind | "",
+  info: null as VoiceInfo | null,
+});
+export const setVoicePick = (k: VoiceKind) => set("pick", k);
 export const speaking = () => voice.stage === "listening" || voice.stage === "writing";
 
 /** The model wants 16,000 samples a second. */
@@ -142,17 +183,21 @@ async function listen(begin: () => Write, post: () => void, free: boolean) {
   stream.getTracks().forEach((t) => t.stop());
   context.close();
   set({ stage: "writing", level: 0 });
-  await live;
-  if (!keep) (write as Write | null)?.("");
-  else if (!free || voiced.spoken) try {
-    await read();
-    // A recording that caught nothing but an "oh" or a "hmm" leaves nothing behind.
-    if (shown && chatter(shown)) (write as Write | null)?.("");
-    if (!shown && !free) set("problem", "No words were heard.");
-  } catch (e) {
-    set("problem", sentence(e));
+  try {
+    await live;
+    if (!keep) (write as Write | null)?.("");
+    else if (!free || voiced.spoken) try {
+      await read();
+      // A recording that caught nothing but an "oh" or a "hmm" leaves nothing behind.
+      if (shown && chatter(shown)) (write as Write | null)?.("");
+      if (!shown && !free) set("problem", "No words were heard.");
+    } catch (e) {
+      set("problem", sentence(e));
+    }
+  } finally {
+    set({ stage: "", heard: "" });
+    if (!WEB) invoke("voice_release").catch(() => {});
   }
-  set({ stage: "", heard: "" });
 }
 
 /** Hands-free: sends what was said so far without waiting for the pause. */
@@ -160,6 +205,45 @@ export const sendSpoken = () => { hurry = true; };
 
 /** Ends a recording; its words stay unless it is thrown away. */
 export const finish = (write = true) => end?.(write);
+
+export async function refreshVoice(): Promise<VoiceInfo | null> {
+  if (WEB) return null;
+  const info = await invoke<VoiceInfo>("voice_info").catch(() => null);
+  if (info) {
+    set("info", info);
+    if (info.active !== "custom") set("pick", info.active);
+  }
+  return info;
+}
+
+export async function chooseVoice(kind: string, path?: string): Promise<VoiceInfo> {
+  set("problem", "");
+  const info = await invoke<VoiceInfo>("voice_choose", { kind, path: path ?? null });
+  set("info", info);
+  if (info.active !== "custom") set("pick", info.active);
+  return info;
+}
+
+export async function pickCustomVoice(): Promise<boolean> {
+  set("problem", "");
+  const picked = await pickFile({ multiple: false, filters: [{ name: "Speech model", extensions: ["gguf", "bin"] }] }).catch(() => null);
+  if (!picked || typeof picked !== "string") return false;
+  try {
+    await chooseVoice("custom", picked);
+    set("stage", "");
+    return true;
+  } catch (e) {
+    set("problem", sentence(e));
+    throw e;
+  }
+}
+
+export async function removeVoice(kind: string): Promise<VoiceInfo> {
+  set("problem", "");
+  const info = await invoke<VoiceInfo>("voice_remove", { kind });
+  set("info", info);
+  return info;
+}
 
 let starting = false;
 /** The mic button: starts listening, or stops. Words appear while you speak. Hands-free, the mic stays open and sends whenever you pause. */
@@ -170,18 +254,33 @@ export async function talk(begin: () => Write, post: () => void, free = false) {
   starting = true;
   set("problem", "");
   try {
-    if (await invoke<boolean>("voice_ready")) await listen(begin, post, free); else if (WEB) set("problem", "Tephra on the PC does not have voice yet. Press its mic button once to get it."); else set("stage", "offer");
+    if (WEB) {
+      if (await invoke<boolean>("voice_ready")) await listen(begin, post, free);
+      else set("problem", "Tephra on the PC does not have voice yet. Press its mic button once to get it.");
+    } else {
+      const info = await refreshVoice();
+      if (info?.ready) await listen(begin, post, free);
+      else if (info?.active === "custom") set("problem", "Your custom voice model file is missing. Pick another in Settings > Voice.");
+      else set("stage", "offer");
+    }
   } catch (e: any) {
     set("problem", e?.name === "NotFoundError" ? "No microphone was found." : e?.name === "NotAllowedError" ? WEB ? "The browser is not letting Tephra use the microphone." : "Windows is not letting Tephra use the microphone." : e?.name === "NotReadableError" ? "The microphone could not be started." : sentence(e?.message ?? e));
   }
   starting = false;
 }
 
-export async function getVoice() {
-  set({ stage: "download", done: 0, total: 0, problem: "" });
+export async function getVoice(kind?: string) {
+  const target = (kind ?? voice.pick ?? "full") as VoiceKind;
+  set({ stage: "download", downloading: target, done: 0, total: 0, rate: 0, problem: "" });
   const progress = new Channel<[number, number]>();
-  progress.onmessage = ([done, total]) => set({ done, total });
-  await invoke("voice_download", { progress }).catch((e) => set("problem", sentence(e)));
-  set("stage", "");
+  const track = rateTracker();
+  progress.onmessage = ([done, total]) => set({ done, total, rate: track(done) });
+  try {
+    const info = await invoke<VoiceInfo>("voice_download", { kind: target, progress });
+    set("info", info);
+  } catch (e) {
+    set("problem", sentence(e));
+  }
+  set({ stage: "", downloading: "", rate: 0 });
 }
 export const quiet = () => set("problem", "");

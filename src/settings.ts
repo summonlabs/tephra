@@ -16,7 +16,24 @@ export const BAR = [
 ] as const;
 
 /** What can stand on the screen. */
-export const NUMBERS: Record<string, string> = { doing: "What it is doing", speed: "Writing speed", cache: "Cache", context: "Context", prefill: "Prefill speed", gpu: "GPU memory" };
+export const NUMBERS: Record<string, string> = {
+  doing: "What it is doing", speed: "Writing speed", cache: "Cache", context: "Context",
+  prefill: "Prefill speed", read_time: "Prefill time", drafts: "Drafts taken", gpu: "GPU memory",
+};
+export const PRECISION = [
+  { value: "0", label: "Whole (99%)" },
+  { value: "1", label: "One decimal (99.9%)" },
+  { value: "2", label: "Two decimals (99.95%)" },
+] as const;
+/** Floors percentages below 100% so partial cache hits never round up to 100%. */
+export function fmtPct(ratio: number, decimals: number): string {
+  const r = Math.max(0, Math.min(1, ratio));
+  if (r >= 1) return "100%";
+  const d = Math.max(0, Math.min(2, Math.trunc(decimals)));
+  const scale = 10 ** d;
+  const v = Math.min(100 - 1 / scale, Math.floor(r * 100 * scale) / scale);
+  return `${v.toFixed(d)}%`;
+}
 export const CORNERS = [
   { value: "top-left", label: "Top left" }, { value: "top-right", label: "Top right" },
   { value: "middle-left", label: "Middle left" }, { value: "middle-right", label: "Middle right" },
@@ -29,8 +46,9 @@ export const DEFAULTS = {
   compactBy: "" as "" | "percent" | "tokens",
   compactAt: 0,
   bar: { speed: true, cache: true, context: true, prefill: true, gpu: false },
+  precision: 0 as 0 | 1 | 2,
   /** The numbers in a corner of the screen, over other programs. `screen` is "used", "all" or a number. */
-  readout: { on: false, corner: "top-right", screen: "used", aside: false, order: ["doing", "speed", "cache", "context", "prefill", "gpu"], off: [] as string[], columns: 1,
+  readout: { on: false, corner: "top-right", screen: "used", aside: false, order: ["doing", "speed", "cache", "context", "prefill", "gpu", "read_time", "drafts"], off: ["read_time", "drafts"] as string[], columns: 1,
     /** The chat beside the numbers. Its size is in pixels on a screen 1080 high, its letters and its ground in percent. */
     feed: false, place: "" as "" | "above" | "below" | "left" | "right", wide: 420, high: 260, size: 100, shade: 60,
     /** Whether recordings show both, for a demo. The model then sees them as well. */
@@ -73,8 +91,22 @@ export const DEFAULTS = {
 };
 /** Up to 2.4.12 the chat was either beside the numbers or not. */
 const besides = (r: any) => (r?.beside && !r.place ? { ...r, place: r.corner?.endsWith("left") ? "right" : "left" } : r);
+/** Ensures newly added readout metrics appear at the end (and stay off by default) for existing users. */
+const migrateReadout = (r: any) => {
+  const base = { ...DEFAULTS.readout, ...besides(r) };
+  if (!Array.isArray(r?.order)) return base;
+  const order = r.order.filter((k: string) => k in NUMBERS);
+  const off = new Set<string>(Array.isArray(r?.off) ? r.off : []);
+  for (const k of DEFAULTS.readout.order) {
+    if (!order.includes(k)) {
+      order.push(k);
+      if (DEFAULTS.readout.off.includes(k)) off.add(k);
+    }
+  }
+  return { ...base, order, off: [...off] };
+};
 const saved = JSON.parse(localStorage.settings ?? "{}");
-export const [settings, put] = createStore({ ...DEFAULTS, ...saved, bar: { ...DEFAULTS.bar, ...saved.bar }, readout: { ...DEFAULTS.readout, ...besides(saved.readout) }, pointer: { ...DEFAULTS.pointer, ...saved.pointer } });
+export const [settings, put] = createStore({ ...DEFAULTS, ...saved, bar: { ...DEFAULTS.bar, ...saved.bar }, readout: migrateReadout(saved.readout), pointer: { ...DEFAULTS.pointer, ...saved.pointer } });
 
 /** What each device keeps for itself: how the chat looks there. */
 export const OWN = ["view", "zoom", "brightness", "sidebar", "bare", "panel"] as const;

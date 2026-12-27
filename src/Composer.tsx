@@ -10,9 +10,10 @@ import { Pick, Tool } from "./parts";
 import { useFolder } from "./folders";
 import { computer, getComputer, switchComputer } from "./computer";
 import { MIC as HEARS, WEB } from "./bridge";
+import { fmtRate } from "./rate";
 import { settings } from "./settings";
 import { carryOut, MODES, type Offer, offers } from "./slash";
-import { finish, getVoice, quiet, sendSpoken, speaking, talk, voice } from "./voice";
+import { VOICE_MODELS, VOICE_SHORT, VOICE_SIZES, type VoiceKind, finish, getVoice, pickCustomVoice, quiet, sendSpoken, setVoicePick, speaking, talk, voice } from "./voice";
 import { away, canSee, choose, current, currentModel, enqueue, findFiles, canUndoEdit, clearDraft, dropEdit, isChat, isFix, newSession, type Queued, sentence, state, stop, submit, textOf, undoEdit, unqueue } from "./store";
 
 const LONGEST = 2048;
@@ -285,10 +286,14 @@ export function Composer() {
       />
       <Show when={note() || voice.problem || computer.problem}><div class="note">{note() || voice.problem || computer.problem}</div></Show>
       <div class="go">
-        <Show when={voice.stage === "offer"}><span class="hint">Voice needs a 528 MB download, once.</span><Button onClick={getVoice}>Get it</Button></Show>
-        <Show when={voice.stage === "download"}><span class="hint">Getting voice: {Math.round(voice.done / 1e6)} of {Math.round((voice.total || 527_797_280) / 1e6)} MB</span></Show>
+        <Show when={voice.stage === "offer"}>
+          <Pick up label="Speech model" value={voice.pick} choices={VOICE_MODELS}
+            onPick={(v) => (v === "custom" ? pickCustomVoice().catch(() => {}) : setVoicePick(v as VoiceKind))} />
+          <Button onClick={() => getVoice(voice.pick)}>Get it</Button>
+        </Show>
+        <Show when={voice.stage === "download"}><span class="hint">Getting {VOICE_SHORT[voice.downloading || voice.pick] ?? "voice"}: {Math.round(voice.done / 1e6)} of {Math.round((voice.total || VOICE_SIZES[voice.downloading || voice.pick] || VOICE_SIZES.full) / 1e6)} MB{fmtRate(voice.rate) ? ` · ${fmtRate(voice.rate)}` : ""}</span></Show>
         <Show when={computer.stage === "offer"}><span class="hint">Using the PC needs a 79 MB download from NVIDIA, once.</span><Button onClick={getComputer}>Get it</Button></Show>
-        <Show when={computer.stage === "download"}><span class="hint">Getting it: {Math.round(computer.done / 1048576)} of {Math.round((computer.total || 82_556_425) / 1048576)} MB</span></Show>
+        <Show when={computer.stage === "download"}><span class="hint">Getting it: {Math.round(computer.done / 1048576)} of {Math.round((computer.total || 82_556_425) / 1048576)} MB{fmtRate(computer.rate) ? ` · ${fmtRate(computer.rate)}` : ""}</span></Show>
         <Show when={listening()}><span class="wave" aria-hidden="true"><Index each={voice.wave}>{(x) => <i style={{ transform: `scaleY(${0.08 + x() * 0.92})` }} />}</Index></span><span class="hint">{voice.free ? "Hands-free: pause to send" : `Listening ${Math.floor(voice.seconds / 60)}:${String(voice.seconds % 60).padStart(2, "0")}`}</span></Show>
         <Show when={voice.stage === "writing"}><span class="hint">Writing it down</span></Show>
         <Show when={WEB}><label class="attach" title="Add images"><input type="file" accept="image/*" multiple onChange={(e) => { add(e.currentTarget.files ?? []); e.currentTarget.value = ""; }} aria-label="Add images" /><Icon name="photo" /></label></Show>
