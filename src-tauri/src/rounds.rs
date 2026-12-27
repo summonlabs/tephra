@@ -73,6 +73,7 @@ pub struct Rounds {
     pauses: VecDeque<Vec<bool>>,
 }
 impl Rounds {
+    fn alone(&self) -> Vec<bool> { (0..ACROSS * DOWN).map(|n| self.pauses.iter().filter(|p| p[n]).count() >= 2).collect() }
     /// Looks at what a window shows right before an action, and tells what is known of doing it there.
     pub fn before(&mut self, act: &Act, window: usize, picture: &[u8]) -> Seen {
         let now = grey(picture);
@@ -84,7 +85,7 @@ impl Rounds {
             _ => self.pauses.clear(),
         }
         // Once may be the end of what the last action did. What moves again and again moves by itself.
-        let alone: Vec<bool> = (0..ACROSS * DOWN).map(|n| self.pauses.iter().filter(|p| p[n]).count() >= 2).collect();
+        let alone = self.alone();
         let same: Vec<bool> = self.past.iter().map(|s| s.window == window && !differ(&s.state, &now).iter().zip(&alone).any(|(d, a)| *d && !a)).collect();
         let tried = |n: usize| same[n] && self.past[n].act.like(act);
         let fresh = (0..same.len()).rev().find(|n| tried(*n)).is_some_and(|n| self.past[n].at.elapsed() < LONG_AGO);
@@ -102,8 +103,22 @@ impl Rounds {
         }
         seen
     }
-    /// What the window shows once the action is done.
-    pub fn after(&mut self, window: usize, picture: &[u8]) { self.after = Some((window, grey(picture))); }
+    /// What the window shows once the action is done. True if three actions on the same spot just toggled back and forth.
+    pub fn after(&mut self, window: usize, picture: &[u8]) -> bool {
+        let now = grey(picture);
+        let toggled = if self.past.len() >= 3 {
+            let n = self.past.len();
+            let (s1, s2, s3) = (&self.past[n - 3], &self.past[n - 2], &self.past[n - 1]);
+            let alone = self.alone();
+            let same = |a: &[u8], b: &[u8]| !differ(a, b).iter().zip(&alone).any(|(d, a)| *d && !a);
+            s1.window == window && s2.window == window && s3.window == window
+                && s3.act.name != "move" && s1.at.elapsed() < LONG_AGO
+                && s1.act.like(&s2.act) && s2.act.like(&s3.act)
+                && !same(&s2.state, &s3.state) && same(&s2.state, &now)
+        } else { false };
+        self.after = Some((window, now));
+        toggled
+    }
 }
 
 #[cfg(test)]
@@ -169,5 +184,29 @@ mod tests {
     fn another_window_is_another_matter() {
         let (mut r, a) = (Rounds::default(), act("click", 0.5, 0.5));
         for n in 0..20 { let w = n % 7 + 1; assert!(!r.before(&a, w, &shows(&[], 0)).enough()); r.after(w, &shows(&[], 0)); }
+    }
+    #[test]
+    fn a_three_click_toggle_loop_is_noticed() {
+        let run = |acts: &[Act], states: &[Vec<usize>]| {
+            let mut r = Rounds::default();
+            let mut tick = 0;
+            acts.iter().enumerate().map(|(i, a)| {
+                tick += 1;
+                r.before(a, 1, &shows(&states[i], tick));
+                tick += 1;
+                r.after(1, &shows(&states[i + 1], tick))
+            }).collect::<Vec<_>>()
+        };
+        // S0 -> S1 -> S2 (hover changed from S0!) -> S1 on the same spot.
+        let toggle = [act("click", 0.40, 0.70), act("click", 0.41, 0.71), act("click", 0.40, 0.65)];
+        assert_eq!(run(&toggle, &[vec![50], vec![100], vec![101], vec![100]]), [false, false, true]);
+        // Different preceding action does not trigger on two clicks.
+        let mixed = [act("click", 0.10, 0.20), act("click", 0.40, 0.70), act("click", 0.40, 0.70)];
+        assert_eq!(run(&mixed, &[vec![50], vec![100], vec![101], vec![100]]), [false, false, false]);
+        // Progressive counter never triggers.
+        let same = vec![act("click", 0.40, 0.70); 3];
+        assert_eq!(run(&same, &[vec![50], vec![51], vec![52], vec![53]]), [false, false, false]);
+        // Dead clicks are handled by dull/again, not toggle.
+        assert_eq!(run(&same, &[vec![50], vec![50], vec![50], vec![50]]), [false, false, false]);
     }
 }

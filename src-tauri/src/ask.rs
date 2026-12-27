@@ -13,8 +13,12 @@ pub fn at(window: usize, x: i32, y: i32) -> Option<String> {
         let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
         let ask = || unsafe { look(window, x, y) }.ok().flatten();
         // Edge and Chrome get their page ready only once somebody asks, and answer with a bare kind until then.
-        let first = ask().filter(|a| a.contains('"'));
-        let _ = tell.send(first.or_else(|| { std::thread::sleep(Duration::from_millis(400)); ask() }).filter(|a| a.contains('"')));
+        let got = match ask() {
+            Some(a) if a.contains('"') => Some(a),
+            Some(_) => { std::thread::sleep(Duration::from_millis(400)); ask().filter(|a| a.contains('"')) }
+            None => None,
+        };
+        let _ = tell.send(got);
     });
     told.recv_timeout(LONGEST).ok().flatten()
 }

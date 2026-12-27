@@ -1353,7 +1353,7 @@ impl Computer {
                 // The mouse changes how a button looks, so the spot it was just used on is not compared.
                 let near = at.zip(last).is_some_and(|((x, y), (p, q))| (x - p).abs() < 40.0 && (y - q).abs() < 40.0);
                 if size > 0 && ((at.is_some() && !near) || a["later"] == true || !a["remember"].is_null()) { break; }
-                if done + size > 0 && a["later"] != true && !near && self.differs(a) { why = "what is there looks different from your last picture. ".into(); break; }
+                if check_step(done + size, a, near) && self.differs(a) { why = "what is there looks different from your last picture (use later: true if an earlier step makes it show up or change). ".into(); break; }
                 let what = a["do"].as_str().unwrap_or_default();
                 if size == 0 && self.fetch(what, a) { why = FETCHED.into(); break; }
                 match self.plan(what, a) {
@@ -1394,14 +1394,14 @@ impl Computer {
         if self.dull.2 < 2 { "" } else { "Clicking here has changed almost nothing, more than once. " }
     }
 
-    fn tried(&mut self, a: &Value, before: &(usize, Vec<u8>)) -> bool {
-        let Some((x, y)) = a["x"].as_f64().zip(a["y"].as_f64()) else { return false };
-        let answered = {
-            let ((window, then), now, r) = (before, self.glance(), place(before.0));
-            let at = self.seen.as_ref().map(|s| ((s.x + x * s.scale - r[0] as f64) / r[2] as f64, (s.y + y * s.scale - r[1] as f64) / r[3] as f64));
-            now.0 != *window || at.is_none_or(|at| closeup::answered(then, &now.1, 960, at))
-        };
-        self.tries.stuck(x, y, answered)
+    fn answered(&self, a: &Value, before: &(usize, Vec<u8>)) -> bool {
+        let Some((x, y)) = a["x"].as_f64().zip(a["y"].as_f64()) else { return true };
+        let ((window, then), now, r) = (before, self.glance(), place(before.0));
+        let at = self.seen.as_ref().map(|s| ((s.x + x * s.scale - r[0] as f64) / r[2] as f64, (s.y + y * s.scale - r[1] as f64) / r[3] as f64));
+        now.0 != *window || at.is_none_or(|at| closeup::answered(then, &now.1, 960, at))
+    }
+    fn tried(&mut self, a: &Value, answered: bool) -> bool {
+        a["x"].as_f64().zip(a["y"].as_f64()).is_some_and(|(x, y)| self.tries.stuck(x, y, answered))
     }
     /// Adds a close-up of the last point to the picture, for a model that keeps missing a small button there.
     fn closer(&self, mut done: Value, stuck: bool, a: &Value) -> Result<Value, String> {
@@ -1447,12 +1447,17 @@ impl Computer {
             return self.closer(now, name == "click", a);
         }
         let mut done = self.carry_out(name, a)?;
-        let there = there(self);
+        let already = done[1]["text"].as_str().unwrap_or_default().contains("At that point is:");
+        let there = if already { String::new() } else { there(self) };
         let (window, shows) = self.glance();
-        self.rounds.after(window, &shows);
+        let toggled = self.rounds.after(window, &shows);
+        let toggle = if toggled && words.is_empty() {
+            if name == "click" { "Clicking here is toggling this back and forth: the window now looks just as it did 2 clicks ago. " }
+            else { "Repeating this is toggling it back and forth: the window now looks just as it did 2 actions ago. " }
+        } else { "" };
         // One close-up may be there already.
         if name == "click" && !words.is_empty() && done.as_array().is_some_and(|d| d.len() < 3) { done = self.closer(done, true, a)?; }
-        if !words.is_empty() || !there.is_empty() { done[1]["text"] = json!(there + &words + done[1]["text"].as_str().unwrap_or_default()); }
+        if !words.is_empty() || !there.is_empty() || !toggle.is_empty() { done[1]["text"] = json!(there + &words + toggle + done[1]["text"].as_str().unwrap_or_default()); }
         Ok(done)
     }
 
@@ -1480,11 +1485,23 @@ impl Computer {
             _ => {
                 if self.fetch(name, a) { return self.show(FETCHED); }
                 let before = (name == "click").then(|| self.glance());
+                let before_look = (name == "click").then(|| self.seen.as_ref().map(|s| (s.width as usize, s.look.clone()))).flatten();
                 let (action, times, mut note) = self.plan(name, a)?;
+                let click_px = (name == "click").then(|| action["from"]["point"]["x"].as_f64().zip(action["from"]["point"]["y"].as_f64()).map(|(x, y)| (x as i32, y as i32))).flatten();
                 let mut done = self.act(action, times)?;
+                let answered = before.as_ref().is_none_or(|b| self.answered(a, b));
+                let greyed = before_look.as_ref().zip(self.seen.as_ref()).zip(a["x"].as_f64().zip(a["y"].as_f64()))
+                    .is_some_and(|(((w, pre), s), at)| *w == s.width as usize && closeup::greyed(pre, &s.look, *w, at));
+                if name == "click" && (!answered || greyed) {
+                    if let Some(t) = click_px.and_then(|(x, y)| ask::at(self.work.as_ref().map_or_else(|| root(x, y), |w| under(w.window, (x, y))), x, y)) {
+                        note += &format!("At that point is: {t}. ");
+                    } else if greyed {
+                        note += "What you clicked looks greyed out (disabled). ";
+                    }
+                }
                 if let Some(before) = &before { note += self.dulled(a, before); note += self.learn(); } else { self.dull.2 = 0; }
                 done[1]["text"] = json!(note + done[1]["text"].as_str().unwrap_or_default());
-                let stuck = before.is_some_and(|b| self.tried(a, &b));
+                let stuck = before.is_some() && self.tried(a, answered);
                 self.closer(done, stuck, a)
             }
         }
@@ -1523,6 +1540,11 @@ impl Computer {
     }
 }
 
+/// Whether a step's point should be compared against the last picture before carrying it out.
+fn check_step(index: usize, step: &Value, near: bool) -> bool {
+    index > 0 && step["later"] != true && !near && step["do"] != "move"
+}
+
 fn tools() -> Value {
     let number = |what: &str| json!({ "type": "number", "description": what });
     let (x, y) = (number("Pixels from the left of the last picture"), number("Pixels from the top of the last picture"));
@@ -1546,7 +1568,7 @@ fn tools() -> Value {
             "do": { "type": "string", "enum": ["click", "type", "press", "scroll", "drag", "move"] }, "what": { "type": "string", "description": "For click: what is at that point, in a few words" }, "x": x, "y": y, "to_x": x, "to_y": y,
             "button": { "type": "string", "enum": ["left", "right", "middle"] }, "count": { "type": "integer" }, "hold": { "type": "integer" }, "text": { "type": "string" }, "keys": { "type": "string" }, "window": window,
             "direction": { "type": "string", "enum": ["up", "down", "left", "right"] }, "amount": { "type": "integer" },
-            "later": { "type": "boolean", "description": "True if this only shows up after an earlier step, so it is not in your last picture" } } } } }), &["steps"]),
+            "later": { "type": "boolean", "description": "True if this only shows up or changes after an earlier step, so it looks different from your last picture" } } } } }), &["steps"]),
         tool("move", "Moves the mouse to a point without clicking, to find out what is there. Many programs then tell its name, its description, its value and whether it is switched off. Others show it in the picture.", json!({ "x": x, "y": y }), &["x", "y"]),
         tool("drag", "Drags from one point to another.", json!({ "x": x, "y": y, "to_x": x, "to_y": y }), &["x", "y", "to_x", "to_y"]),
         tool("scroll", "Scrolls at a point.", json!({ "x": x, "y": y, "direction": { "type": "string", "enum": ["up", "down", "left", "right"] }, "amount": { "type": "integer", "description": "Wheel steps, 5 if left out" } }), &["x", "y", "direction"]),
@@ -1654,6 +1676,18 @@ mod tests {
         assert_eq!(aim("steps", &list), Some(Aim::At(&list["steps"][0])));
         for name in ["see", "wait", "work_in"] { assert_eq!(aim(name, &click), None); }
         assert_eq!(aim("steps", &json!({ "steps": [] })), None);
+    }
+    #[test]
+    fn steps_checks_only_when_it_should() {
+        use super::{check_step, json};
+        let click = json!({ "do": "click", "x": 1, "y": 2 });
+        let later = json!({ "do": "click", "x": 1, "y": 2, "later": true });
+        let mv = json!({ "do": "move", "x": 1, "y": 2 });
+        assert!(!check_step(0, &click, false));
+        assert!(!check_step(1, &later, false));
+        assert!(!check_step(1, &click, true));
+        assert!(!check_step(1, &mv, false));
+        assert!(check_step(1, &click, false));
     }
 
     use super::*;

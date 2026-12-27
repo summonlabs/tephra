@@ -39,6 +39,61 @@ pub fn answered(before: &[u8], now: &[u8], wide: usize, at: (f64, f64)) -> bool 
     all == 0 || other as f64 > all as f64 * 0.06
 }
 
+/// Whether the spot clicked looks like a greyed-out (disabled) control both before and after the click, while the rest of the
+/// picture stayed mostly the same. Works identically for BGRA and RGBA pixels.
+pub fn greyed(before: &[u8], now: &[u8], wide: usize, at: (f64, f64)) -> bool {
+    if wide == 0 || before.len() != now.len() || before.len() < wide * 4 { return false; }
+    let high = before.len() / 4 / wide;
+    let pixels = before.len() / 4;
+    let (mut sampled, mut changed) = (0usize, 0usize);
+    for i in (0..pixels).step_by(19) {
+        let p = i * 4;
+        sampled += 1;
+        changed += (0..3).any(|c| before[p + c].abs_diff(now[p + c]) > 24) as usize;
+    }
+    if changed as f64 >= sampled.max(1) as f64 * 0.15 { return false; }
+    let (cx, cy) = (at.0.round() as isize, at.1.round() as isize);
+    let x0 = (cx - 24).clamp(0, wide as isize) as usize;
+    let x1 = (cx + 24).clamp(0, wide as isize) as usize;
+    let y0 = (cy - 12).clamp(0, high as isize) as usize;
+    let y1 = (cy + 12).clamp(0, high as isize) as usize;
+    if x1 <= x0 || y1 <= y0 || (x1 - x0) * (y1 - y0) < 16 { return false; }
+    let muted = |img: &[u8]| -> Option<(Vec<f64>, f64)> {
+        let n = (x1 - x0) * (y1 - y0);
+        let mut chromas = Vec::with_capacity(n);
+        let mut lums = Vec::with_capacity(n);
+        let (mut c_sum, mut l_sum) = (0.0f64, 0.0f64);
+        for y in y0..y1 {
+            for x in x0..x1 {
+                let p = (y * wide + x) * 4;
+                let (c0, c1, c2) = (img[p], img[p + 1], img[p + 2]);
+                let chroma = c0.max(c1).max(c2) - c0.min(c1).min(c2);
+                let lum = (c0 as f64 + 2.0 * c1 as f64 + c2 as f64) / 4.0;
+                chromas.push(chroma);
+                lums.push(lum);
+                c_sum += chroma as f64;
+                l_sum += lum;
+            }
+        }
+        let c_mean = c_sum / n as f64;
+        let l_mean = l_sum / n as f64;
+        let mut c_sorted = chromas;
+        c_sorted.sort_unstable();
+        let c_p75 = c_sorted[n * 3 / 4] as f64;
+        let mut l_sorted = lums.clone();
+        l_sorted.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        let l_span = l_sorted[(n * 95 / 100).min(n - 1)] - l_sorted[n * 5 / 100];
+        if c_mean < 12.0 && c_p75 < 18.0 && (40.0..=230.0).contains(&l_mean) && (4.0..=75.0).contains(&l_span) {
+            Some((lums, l_mean))
+        } else {
+            None
+        }
+    };
+    let (Some((l1, m1)), Some((l2, m2))) = (muted(before), muted(now)) else { return false };
+    let shape = l1.iter().zip(&l2).map(|(a, b)| ((a - m1) - (b - m2)).abs()).sum::<f64>() / l1.len() as f64;
+    shape < 20.0
+}
+
 /// Digits, three wide and five high, one row in three bits.
 const DIGITS: [u16; 10] = [0b111_101_101_101_111, 0b010_110_010_010_111, 0b111_001_111_100_111, 0b111_001_111_001_111, 0b101_101_111_001_001,
     0b111_100_111_001_111, 0b111_100_111_101_111, 0b111_001_010_010_010, 0b111_101_111_101_111, 0b111_101_111_001_111];
@@ -94,5 +149,35 @@ mod tests {
         let (still, sparks) = (shows(&[]), shows(&[(100, 100, 12), (700, 60, 12), (300, 420, 12), (490, 280, 8)]));
         assert!(!answered(&still, &sparks, 960, (0.5, 0.5)), "one small spark near the point too");
         assert!(answered(&still, &shows(&[(470, 260, 30)]), 960, (0.5, 0.5)), "a card that is lifted there");
+    }
+    #[test]
+    fn greyed_out_buttons_are_told_from_live_ones() {
+        let button = |bg: [u8; 3], fg: [u8; 3]| {
+            let mut p = vec![20u8; 200 * 100 * 4];
+            for y in 36..64 { for x in 70..130 { let i = (y * 200 + x) * 4; p[i..i + 3].copy_from_slice(&[bg[2], bg[1], bg[0]]); } }
+            for (lx, ly, lw, lh) in [(80, 44, 4, 12), (88, 44, 4, 12), (84, 49, 4, 3), (96, 44, 4, 12), (100, 44, 7, 3), (100, 50, 5, 3), (100, 53, 7, 3), (112, 44, 4, 12), (116, 44, 6, 3), (116, 49, 5, 3)] {
+                for y in ly..ly + lh { for x in lx..lx + lw { let i = (y * 200 + x) * 4; p[i..i + 3].copy_from_slice(&[fg[2], fg[1], fg[0]]); } }
+            }
+            p
+        };
+        let light_dis = button([225, 225, 225], [160, 160, 160]);
+        assert!(greyed(&light_dis, &light_dis, 200, (100.0, 50.0)));
+        let dark_dis = button([59, 59, 59], [110, 110, 110]);
+        let dark_dis_hover = button([40, 40, 40], [85, 85, 85]);
+        assert!(greyed(&dark_dis, &dark_dis, 200, (100.0, 50.0)));
+        assert!(greyed(&dark_dis, &dark_dis_hover, 200, (100.0, 50.0)));
+        let light_en = button([243, 243, 243], [26, 26, 26]);
+        let dark_en = button([59, 59, 59], [255, 255, 255]);
+        assert!(!greyed(&light_en, &light_en, 200, (100.0, 50.0)));
+        assert!(!greyed(&dark_en, &dark_en, 200, (100.0, 50.0)));
+        let live_color = button([235, 99, 37], [255, 255, 255]);
+        assert!(!greyed(&live_color, &dark_dis, 200, (100.0, 50.0)));
+        let blank_white = button([255, 255, 255], [255, 255, 255]);
+        let blank_grey = button([128, 128, 128], [128, 128, 128]);
+        assert!(!greyed(&blank_white, &blank_white, 200, (100.0, 50.0)));
+        assert!(!greyed(&blank_grey, &blank_grey, 200, (100.0, 50.0)));
+        let mut transitioned = light_dis.clone();
+        for y in 0..30 { for x in 0..200 { let i = (y * 200 + x) * 4; transitioned[i..i + 3].copy_from_slice(&[200, 200, 200]); } }
+        assert!(!greyed(&light_dis, &transitioned, 200, (100.0, 50.0)));
     }
 }
