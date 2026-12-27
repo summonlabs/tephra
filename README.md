@@ -22,8 +22,8 @@ read everything after that again, and a long session can take minutes. Tephra is
 - **It updates with care.** A new Codex is tried on your own model first. Tephra switches only if it passes.
 - **It listens.** Press Ctrl+M or Ctrl+D and talk. Speech becomes text on your PC, on the processor, so the GPU stays with Basalt.
 - **It works hands-free.** Press Ctrl+H and just talk: each message is sent when you pause.
-- **It has a mouse of its own.** The model works in one window while you go on using your PC. You keep your mouse, your keyboard
-  and the window in front, its window can be behind others or minimized, and if you click or type in it yourself, your own input wins.
+- **It has a mouse of its own.** The model works in one window while you go on using your PC—or shares the window in front with you smoothly.
+  You keep your mouse, your keyboard and the window in front, its window can be behind others or minimized, and your own input always wins.
 - **It has full computer use**, thanks to [NVIDIA NOCA](https://github.com/NVIDIA/NOCA). Press Ctrl+U, and the model sees your
   screen and uses the mouse and keyboard.
 
@@ -137,8 +137,8 @@ Press Ctrl+H, or the button beside the mic, to talk hands-free: the mic stays on
 ## Two mice, one PC
 
 The model can work in one window with a mouse of its own, while you do something else with yours. Tell it to play a game or use an
-app, and it takes that window and leaves the rest of your PC to you. It never uses your
-mouse or keyboard, except for programs that take nothing else. The taskbar, the Start menu and the desktop stay yours. There is no
+app, and it takes that window and leaves the rest of your PC to you. While you work elsewhere, it never touches your
+mouse or keyboard, except for programs that take nothing else; when you share its window in front, it steps in smoothly when your hand is idle and yields the instant you move. The taskbar, the Start menu and the desktop stay yours. There is no
 virtual machine.
 
 - **Its window can be anywhere:** on another monitor, behind your windows, or minimized. Minimize it, and it keeps running. Click it
@@ -149,7 +149,8 @@ virtual machine.
 - **It can ask what something is.** When it points at a button, an icon or a chart, many programs tell it the name, the description,
   the value, and whether it is switched off. It uses the interface made for screen readers. Games show their descriptions in the picture.
 - **You can move and resize its window** while it works. The model always gets it in a picture of the same size.
-- **Your own input wins.** If you click or type inside the model's window yourself, Tephra pauses until you finish or switch away, then shows the model a fresh picture before it acts again.
+- **Share the window in front.** When the model's window is already in front and your hand is off the mouse for half a second, clicks, drags, hovers and scrolls go straight to the window natively—so games and apps that read the real cursor respond smoothly. Tephra puts your cursor back only if you have not moved it, ignores its own clicks, and switches right back to silent background messages the moment the window goes behind others, is covered, or you move the mouse.
+- **Your own input wins.** If you click or type inside the model's window yourself, Tephra pauses until you finish (1.2 s idle) or switch away, then shows the model a fresh picture before it acts again. A brief mouse nudge that changes nothing lets the model go straight on without wasting a turn.
 - **Tephra learns how each program takes clicks** and remembers it. Games built on SDL, for example, need them sent in another way.
 - **It notices when the model gets nowhere.** Disabled or greyed-out buttons are caught on the first click, through accessibility or by sight. Dead retries, toggle loops and repeating cycles are caught even over animated backgrounds, with a close-up showing where the click landed, and refused if the model keeps repeating them.
 
