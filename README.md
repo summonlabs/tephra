@@ -11,7 +11,7 @@ Code with a model on your own GPU, talk to it, let it use your PC, and run all o
 A local model has to read a whole session before it answers. If a harness changes something early in it, Basalt has to
 read everything after that again, and a long session can take minutes. Tephra is built around that.
 
-- **It keeps Basalt's cache.** Compaction starts exactly like the session did, so Basalt reuses what it has already read.
+- **It keeps Basalt's cache.** Compaction starts exactly like the session did, so Basalt reuses what it has already read, and marks earlier messages as already acted on so the model does not repeat finished orders.
 - **It shows what is happening.** Writing speed, cache, context and prefill are always at the bottom left, and prefill
   counts up while a prompt is read.
 - **It runs on your phone too.** The same Tephra, in your phone's browser, over your home Wi-Fi. It is encrypted, and there
@@ -23,7 +23,7 @@ read everything after that again, and a long session can take minutes. Tephra is
 - **It listens.** Press Ctrl+M or Ctrl+D and talk. Speech becomes text on your PC, on the processor, so the GPU stays with Basalt.
 - **It works hands-free.** Press Ctrl+H and just talk: each message is sent when you pause.
 - **It has a mouse of its own.** The model works in one window while you go on using your PC. You keep your mouse, your keyboard
-  and the window in front, and its window can be behind others or minimized.
+  and the window in front, its window can be behind others or minimized, and if you click or type in it yourself, your own input wins.
 - **It has full computer use**, thanks to [NVIDIA NOCA](https://github.com/NVIDIA/NOCA). Press Ctrl+U, and the model sees your
   screen and uses the mouse and keyboard.
 
@@ -149,9 +149,9 @@ virtual machine.
 - **It can ask what something is.** When it points at a button, an icon or a chart, many programs tell it the name, the description,
   the value, and whether it is switched off. It uses the interface made for screen readers. Games show their descriptions in the picture.
 - **You can move and resize its window** while it works. The model always gets it in a picture of the same size.
+- **Your own input wins.** If you click or type inside the model's window yourself, Tephra pauses until you finish or switch away, then shows the model a fresh picture before it acts again.
 - **Tephra learns how each program takes clicks** and remembers it. Games built on SDL, for example, need them sent in another way.
-- **It notices when the model gets nowhere.** After the same useless action a few times, Tephra says so and shows a close-up of where
-  the click went. After more, it refuses that action until the model does something else.
+- **It notices when the model gets nowhere.** Disabled or greyed-out buttons are caught on the first click, through accessibility or by sight. Dead retries, toggle loops and repeating cycles are caught even over animated backgrounds, with a close-up showing where the click landed, and refused if the model keeps repeating them.
 
 Tried with Firefox, Balatro and STONKS-9800. Programs differ, so this is what to expect:
 
@@ -165,7 +165,7 @@ You find the switches under **Use this PC** in Settings.
 
 Press Ctrl+U, or **Use this PC** under the message box, and the model can see your screen, click, drag, scroll and type. It
 works through the Windows controller of [NVIDIA NOCA](https://github.com/NVIDIA/NOCA), which Tephra downloads once (79 MB),
-and needs a model that can see images. It can do several actions in one go, stops to look when something gets in the way, and
+and needs a model that can see images. It can do several actions in one go without waiting between normal steps, stops to look when something gets in the way, and
 knows a remembered button again when the window has another size. It brings the window it means to the front by itself.
 
 After every action the model gets one new picture of the screen, even if its script forgets to ask for it. Old pictures are
