@@ -4,7 +4,7 @@
 //! it, the model copies its own habit, and soon it writes nothing else. What happens to an item depends only on the item
 //! and the one after it, so the start of the prompt stays the same from request to request and Basalt's cache still holds.
 //!
-//! It also leaves out old pictures of the screen, many at a time, for the same reason, and adds the picture after an
+//! After a compaction it says of the user's older messages that they were read. It also leaves out old pictures of the screen, many at a time, for the same reason, and adds the picture after an
 //! action when the model's script did not pass it on.
 use base64::{engine::general_purpose::STANDARD, Engine};
 use serde_json::{json, Value};
@@ -92,7 +92,7 @@ fn pass(client: &TcpStream) -> io::Result<()> {
     // Codex gives only its compaction requests no tools.
     let compacting = request.as_ref().is_some_and(|r| r["tools"].as_array().is_none_or(|t| t.is_empty()));
     if let Some(r) = request.as_mut() {
-        if tidy(r) | pass_on(r, compacting) | forget_pictures(r, ROOM.load(Ordering::Relaxed)) | same_start(r, compacting) {
+        if tidy(r) | mark_read(r) | pass_on(r, compacting) | forget_pictures(r, ROOM.load(Ordering::Relaxed)) | same_start(r, compacting) {
             body = serde_json::to_vec(r)?;
         }
     }
@@ -126,6 +126,26 @@ fn pass(client: &TcpStream) -> io::Result<()> {
     let _ = io::copy(&mut basalt, &mut to);
     let _ = client.shutdown(Shutdown::Both);
     Ok(())
+}
+
+/// How the summary begins that Codex puts after a compaction.
+const SUMMARY: &str = "Another language model started to solve this problem and produced a summary";
+const READ: &str = "[Older than the summary below, and already acted on then. The summary tells what was done since. Wishes for the whole of the work still hold.]";
+
+/// After a compaction the user's messages are still there word for word, the last one right before the summary, where it looks
+/// new. A model then did again what had long been done, and threw a running game away for it. So each says that it was read.
+/// The user's own words stay as they are. True if the request was changed.
+fn mark_read(request: &mut Value) -> bool {
+    let Some(items) = request["input"].as_array_mut() else { return false };
+    let words = |i: &Value| (i["type"] == "message" && i["role"] == "user").then(|| i["content"].as_array().into_iter().flatten().filter_map(|p| p["text"].as_str()).collect::<String>());
+    let Some(summary) = items.iter().rposition(|i| words(i).is_some_and(|w| w.trim_start().starts_with(SUMMARY))) else { return false };
+    let mut changed = false;
+    for item in &mut items[..summary] {
+        // What Codex itself says in the user's name stands in angle brackets, and older summaries speak for themselves.
+        if words(item).is_none_or(|w| w.trim_start().starts_with('<') || w.trim_start().starts_with(SUMMARY) || w.contains(READ)) { continue; }
+        if let Some(parts) = item["content"].as_array_mut() { parts.push(json!({"type": "input_text", "text": READ})); changed = true; }
+    }
+    changed
 }
 
 /// The size at which Codex compacts a session, in tokens.
@@ -392,6 +412,25 @@ fn tidy(request: &mut Value) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn messages_from_before_a_summary_are_marked() {
+        let said = |role: &str, t: &str| json!({"type": "message", "role": role, "content": [{"type": "input_text", "text": t}]});
+        let summary = said("user", &format!("{SUMMARY} of its thinking process. Ante 5, the run goes on."));
+        let picture = json!({"type": "message", "role": "user", "content": [{"type": "input_image", "image_url": "x"}]});
+        let start = [said("user", "Keep playing until I stop you."), picture, said("developer", "Rules"), said("user", "<environment_context>x"), said("user", "Continue on a New Run!")];
+        // Nothing is touched before the first compaction.
+        let mut r = json!({"input": start});
+        let before = r.clone();
+        assert!(!mark_read(&mut r) && r == before);
+        let mut r = json!({"input": start.iter().cloned().chain([summary.clone(), said("assistant", "On it."), said("user", "Stop now.")]).collect::<Vec<_>>()});
+        assert!(mark_read(&mut r));
+        let last = |n: usize| r["input"][n]["content"].as_array().unwrap().last().unwrap()["text"].clone();
+        for n in [0, 1, 4] { assert_eq!(last(n), READ, "{n}"); }
+        assert_eq!((&r["input"][4]["content"][0], &r["input"][2], &r["input"][3]), (&start[4]["content"][0], &start[2], &start[3]), "the user's words and Codex's own stay");
+        assert_eq!((&r["input"][5], &r["input"][7]), (&summary, &said("user", "Stop now.")), "what comes after the summary is new");
+        assert!(!mark_read(&mut r), "once is enough");
+    }
 
     #[test]
     fn compaction_starts_like_its_session() {
