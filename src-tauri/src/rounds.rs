@@ -87,7 +87,8 @@ impl Rounds {
             .map(|p| p.iter().zip(alone).filter(|(d, a)| **d && !**a).count())
             .collect();
         counts.sort_unstable();
-        (counts[counts.len() * 3 / 4] * 3 / 2).min(18)
+        let base = counts[counts.len() * 3 / 4];
+        if base < 3 { 0 } else { (base * 3 / 2).min(18) }
     }
     fn matches(a: &[u8], b: &[u8], alone: &[bool], roam: usize) -> bool {
         differ(a, b).iter().zip(alone).filter(|(d, a)| **d && !**a).count() <= roam
@@ -287,5 +288,33 @@ mod tests {
             let w = s.words(true);
             w.contains("exactly this state") || w.contains("undoing")
         }), "{seen:?}");
+    }
+    #[test]
+    fn single_patch_toggle_not_swallowed_by_small_drift() {
+        let pic = |marks: &[usize], tick: usize| {
+            let mut p = vec![40u8; WIDE * HIGH * 4];
+            let mut square = |n: usize, light: u8| for y in 0..20 { for x in 0..20 { let i = ((n / ACROSS * SIDE + y) * WIDE + n % ACROSS * SIDE + x) * 4; p[i..i + 4].fill(light); } };
+            for m in marks { square(*m, 250); }
+            square(10 + tick % 60, 220);
+            p
+        };
+        let mut r = Rounds::default();
+        let a = act("press space", 0.5, 0.5);
+        for i in 0..3 {
+            r.before(&a, 1, &pic(&[], i * 2));
+            r.after(1, &pic(&[], i * 2 + 1));
+        }
+        assert!(r.warm());
+        assert_eq!(r.roam(&r.alone()), 0);
+        assert!(!r.unchanged(&(1, pic(&[200], 20)), &(1, pic(&[], 20))));
+        // Alternating Play/Pause toggle of a single patch must not trigger "changed nothing".
+        let mut r2 = Rounds::default();
+        for i in 0..6 {
+            let pre = if i % 2 == 0 { &[][..] } else { &[200][..] };
+            let post = if i % 2 == 0 { &[200][..] } else { &[][..] };
+            let seen = r2.before(&a, 1, &pic(pre, 0));
+            assert!(!seen.words(false).contains("changed nothing"), "step {i}: {seen:?}");
+            r2.after(1, &pic(post, 0));
+        }
     }
 }

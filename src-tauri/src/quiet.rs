@@ -225,6 +225,106 @@ pub fn wheel(window: usize, way: Way, at: (i32, i32), direction: &str, steps: i3
     Ok(())
 }
 
+/// Tick timestamp of the most recent mouse or keyboard input reported by Windows.
+pub fn last_input_time() -> Option<u32> {
+    let mut info = LASTINPUTINFO { cbSize: std::mem::size_of::<LASTINPUTINFO>() as u32, dwTime: 0 };
+    (unsafe { GetLastInputInfo(&mut info) } != 0).then_some(info.dwTime)
+}
+fn cursor_pos() -> Option<(i32, i32)> {
+    let mut p = POINT { x: 0, y: 0 };
+    (unsafe { GetCursorPos(&mut p) } != 0).then_some((p.x, p.y))
+}
+fn should_restore(cur: (i32, i32), placed: (i32, i32)) -> bool {
+    (cur.0 - placed.0).abs() <= 16 && (cur.1 - placed.1).abs() <= 16
+}
+/// Restores the real cursor only if it is still near where Tephra placed it, so user motion is never overridden.
+pub fn restore_cursor(orig: (i32, i32), placed: (i32, i32)) {
+    if cursor_pos().is_some_and(|cur| should_restore(cur, placed)) {
+        unsafe { SetCursorPos(orig.0, orig.1); }
+    }
+}
+fn send_mouse(flags: u32, data: u32) -> Result<Option<u32>, String> {
+    let mut input: INPUT = unsafe { std::mem::zeroed() };
+    input.r#type = INPUT_MOUSE;
+    input.Anonymous.mi = MOUSEINPUT { dx: 0, dy: 0, mouseData: data, dwFlags: flags, time: 0, dwExtraInfo: 0 };
+    if unsafe { SendInput(1, &input, std::mem::size_of::<INPUT>() as i32) } == 0 {
+        return Err(DENIED.into());
+    }
+    Ok(last_input_time())
+}
+/// Fast foreground click using SetCursorPos + SendInput (multi-monitor exact pixels, zero focus steal).
+pub fn front_click(at: (i32, i32), button: &str, count: usize, hold: Duration) -> Result<Option<u32>, String> {
+    let (down, up) = match button {
+        "right" => (MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP),
+        "middle" => (MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP),
+        _ => (MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP),
+    };
+    let orig = cursor_pos();
+    unsafe { SetCursorPos(at.0, at.1); }
+    let mut tick = send_mouse(MOUSEEVENTF_MOVE, 0)?;
+    sleep(Duration::from_millis(35));
+    if cursor_pos().is_some_and(|c| !should_restore(c, at)) { return Err("the user moved the mouse.".into()); }
+    for n in 0..count.max(1) {
+        if n > 0 { sleep(Duration::from_millis(40)); }
+        send_mouse(down, 0)?;
+        sleep(hold);
+        tick = send_mouse(up, 0)?;
+    }
+    sleep(Duration::from_millis(30));
+    if let Some(o) = orig { restore_cursor(o, at); }
+    Ok(tick)
+}
+/// Fast foreground drag using SetCursorPos + SendInput.
+pub fn front_drag(from: (i32, i32), to: (i32, i32), time: Duration) -> Result<Option<u32>, String> {
+    let orig = cursor_pos();
+    unsafe { SetCursorPos(from.0, from.1); }
+    send_mouse(MOUSEEVENTF_MOVE, 0)?;
+    sleep(Duration::from_millis(35));
+    if cursor_pos().is_some_and(|c| !should_restore(c, from)) { return Err("the user moved the mouse.".into()); }
+    let tick = send_mouse(MOUSEEVENTF_LEFTDOWN, 0)?;
+    let steps = 24;
+    let each = (time / steps as u32).max(Duration::from_millis(5));
+    for n in 1..=steps {
+        let along = |a: i32, b: i32| a + ((b - a) as i64 * n as i64 / steps as i64) as i32;
+        let p = (along(from.0, to.0), along(from.1, to.1));
+        unsafe { SetCursorPos(p.0, p.1); }
+        let _ = send_mouse(MOUSEEVENTF_MOVE, 0);
+        sleep(each);
+    }
+    let up = send_mouse(MOUSEEVENTF_LEFTUP, 0);
+    sleep(Duration::from_millis(30));
+    if let Some(o) = orig { restore_cursor(o, to); }
+    up.map(|t| t.or(tick))
+}
+/// Moves the real cursor to `at` for hover tooltips; returns `(orig, placed)` to restore after capture.
+pub fn front_hover(at: (i32, i32)) -> Result<(Option<((i32, i32), (i32, i32))>, Option<u32>), String> {
+    let orig = cursor_pos();
+    unsafe { SetCursorPos(at.0, at.1); }
+    let tick = send_mouse(MOUSEEVENTF_MOVE, 0)?;
+    Ok((orig.map(|o| (o, at)), tick))
+}
+/// Fast foreground scroll using SetCursorPos + SendInput.
+pub fn front_wheel(at: (i32, i32), direction: &str, steps: i32) -> Result<Option<u32>, String> {
+    let (flag, by) = match direction {
+        "up" => (MOUSEEVENTF_WHEEL, 120i32),
+        "down" => (MOUSEEVENTF_WHEEL, -120i32),
+        "left" => (MOUSEEVENTF_HWHEEL, -120i32),
+        _ => (MOUSEEVENTF_HWHEEL, 120i32),
+    };
+    let orig = cursor_pos();
+    unsafe { SetCursorPos(at.0, at.1); }
+    let mut tick = send_mouse(MOUSEEVENTF_MOVE, 0)?;
+    sleep(Duration::from_millis(25));
+    if cursor_pos().is_some_and(|c| !should_restore(c, at)) { return Err("the user moved the mouse.".into()); }
+    for _ in 0..steps.max(1) {
+        tick = send_mouse(flag, by as u32)?;
+        sleep(Duration::from_millis(15));
+    }
+    sleep(Duration::from_millis(20));
+    if let Some(o) = orig { restore_cursor(o, at); }
+    Ok(tick)
+}
+
 /// Types text into the part that was used last.
 pub fn text(target: usize, words: &str, gap: Duration) -> Result<(), String> {
     for c in words.encode_utf16() {
@@ -336,5 +436,12 @@ mod tests {
     fn each_way_has_a_name_and_a_next() {
         for w in [Way::Plain, Way::Held, Way::Real] { assert_eq!(Way::named(w.name()), Some(w)); }
         assert_eq!((Way::Plain.next(), Way::Held.next(), Way::Real.next()), (Some(Way::Held), Some(Way::Real), None));
+    }
+    #[test]
+    fn restore_cursor_skips_if_user_moved() {
+        assert!(should_restore((500, 300), (500, 300)));
+        assert!(should_restore((512, 290), (500, 300)));
+        assert!(!should_restore((530, 300), (500, 300)));
+        assert!(!should_restore((500, 320), (500, 300)));
     }
 }
