@@ -110,7 +110,7 @@ Each request lists the files it changed. Pages that you are building open in a p
 
 Turn on **On-screen numbers** in Settings, and Basalt's numbers stand on the left or right of the screen, at the top, in the middle or at the
 bottom, over games and other programs.
-Drag them into the order you want, choose which ones show, GPU memory included, and set how many stand side by side.
+Drag them into the order you want, choose which ones show—including GPU memory, prefill time and drafts taken—pick percentage precision (`99%`, `99.9%` or `99.95%`), and set how many stand side by side. The status clock resets for each phase (`Prefilling`, `Thinking`, or a tool step), so a slow step stands out at once.
 
 Turn on **Chat on the screen** there too, and the chat stands next to them on a see-through ground: above, below, left or right of the numbers. It shows what you say, what the model thinks and what it answers. Hands-free, your words appear while you speak. Width, height, text size and background have sliders, and the screen follows as you move them.
 
@@ -130,9 +130,9 @@ Pin the chats you come back to, and archive the ones you are done with. They fol
 Press Ctrl+M or Ctrl+D, or the mic, to start, and again to stop. The words appear as you speak, and nothing is sent until you send
 it. Esc throws them away.
 
-Press Ctrl+H, or the button beside the mic, to talk hands-free: the mic stays on and each message is sent when you pause, a little later if you stop in the middle of a sentence. Press Ctrl+H again, or End, to stop. The voice model is
-[Cohere Transcribe 2 Nano](https://huggingface.co/CohereLabs/cohere-transcribe-2.0-nano), which Tephra downloads once
-(528 MB). It writes 14 languages and uses the one Windows is set to.
+Press Ctrl+H, or the button beside the mic, to talk hands-free: the mic stays on and each message is sent when you pause, a little later if you stop in the middle of a sentence. Press Ctrl+H again, or End, to stop.
+
+By default Tephra downloads [Cohere Transcribe 2](https://huggingface.co/CohereLabs/cohere-transcribe-2.0) (`Q8_0`, 2.35 GB) once, with `Q5_K_M` (1.66 GB), [Cohere Transcribe 2 Nano](https://huggingface.co/CohereLabs/cohere-transcribe-2.0-nano) (528 MB, fastest), or any local [transcribe.cpp](https://github.com/handy-computer/transcribe.cpp) `.gguf` or `whisper.cpp` `.bin` model selectable right when you first click the mic or under **Settings → Voice**. It writes 14 languages (using the one Windows is set to), stays warm while you talk, and unloads when you stop so the GPU stays free for Basalt.
 
 ## Two mice, one PC
 
@@ -232,7 +232,7 @@ com.summonlabs.tephra\
 com.summonlabs.tephra\
 ├─ EBWebView\                the window's browser data, with your Tephra settings
 ├─ engines\<version>\        Codex versions that Tephra downloaded
-├─ voice\                    the voice model, after you first turn on the mic
+├─ voice\                    downloaded voice models and choice.json, after you first turn on the mic
 └─ computer\                 after you first turn on Use this PC
    ├─ on, spoke              whether it is on, and a note that you sent a message
    ├─ buttons.json           buttons the model was told to remember
