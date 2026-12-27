@@ -19,6 +19,7 @@ export const BAR = [
 export const NUMBERS: Record<string, string> = { doing: "What it is doing", speed: "Writing speed", cache: "Cache", context: "Context", prefill: "Prefill speed", gpu: "GPU memory" };
 export const CORNERS = [
   { value: "top-left", label: "Top left" }, { value: "top-right", label: "Top right" },
+  { value: "middle-left", label: "Middle left" }, { value: "middle-right", label: "Middle right" },
   { value: "bottom-left", label: "Bottom left" }, { value: "bottom-right", label: "Bottom right" },
 ];
 
@@ -31,7 +32,7 @@ export const DEFAULTS = {
   /** The numbers in a corner of the screen, over other programs. `screen` is "used", "all" or a number. */
   readout: { on: false, corner: "top-right", screen: "used", aside: false, order: ["doing", "speed", "cache", "context", "prefill", "gpu"], off: [] as string[], columns: 1,
     /** The chat beside the numbers. Its size is in pixels on a screen 1080 high, its letters and its ground in percent. */
-    feed: false, beside: false, wide: 420, high: 260, size: 100, shade: 60,
+    feed: false, place: "" as "" | "above" | "below" | "left" | "right", wide: 420, high: 260, size: 100, shade: 60,
     /** Whether recordings show both, for a demo. The model then sees them as well. */
     recorded: false },
   checker: false,
@@ -70,8 +71,10 @@ export const DEFAULTS = {
   moved: {} as Record<string, string>,
   ids: {} as Record<string, string>,
 };
+/** Up to 2.4.12 the chat was either beside the numbers or not. */
+const besides = (r: any) => (r?.beside && !r.place ? { ...r, place: r.corner?.endsWith("left") ? "right" : "left" } : r);
 const saved = JSON.parse(localStorage.settings ?? "{}");
-export const [settings, put] = createStore({ ...DEFAULTS, ...saved, bar: { ...DEFAULTS.bar, ...saved.bar }, readout: { ...DEFAULTS.readout, ...saved.readout }, pointer: { ...DEFAULTS.pointer, ...saved.pointer } });
+export const [settings, put] = createStore({ ...DEFAULTS, ...saved, bar: { ...DEFAULTS.bar, ...saved.bar }, readout: { ...DEFAULTS.readout, ...besides(saved.readout) }, pointer: { ...DEFAULTS.pointer, ...saved.pointer } });
 
 /** What each device keeps for itself: how the chat looks there. */
 export const OWN = ["view", "zoom", "brightness", "sidebar", "bare", "panel"] as const;

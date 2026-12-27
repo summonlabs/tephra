@@ -13,8 +13,9 @@ pub struct Choice {
     on: bool, corner: String, screen: String, aside: bool,
     /// Which numbers, in their order, and how many stand side by side.
     order: Vec<String>, off: Vec<String>, columns: usize,
-    /// The chat: whether it shows, beside the numbers or over and under them, and its size on a screen 1080 pixels high.
-    feed: bool, beside: bool, wide: u32, high: u32,
+    /// The chat: whether it shows, on which side of the numbers ("above", "below", "left" or "right"; left empty, away from the
+    /// corner), and its size on a screen 1080 pixels high.
+    feed: bool, place: String, wide: u32, high: u32,
     /// Its letters and how dark it is behind them, in percent.
     size: u32, shade: u32,
     /// Whether recordings show it. Every picture of the screen does then, so the model sees it as well.
@@ -58,15 +59,32 @@ fn clock(s: u64) -> String { if s < 3600 { format!("{}:{:02}", s / 60, s % 60) }
 #[tauri::command]
 pub fn readout_feed(lines: Vec<(String, String)>) { *FEED.lock().unwrap() = lines; }
 
-/// Where the chat goes: away from the corner, and never off the screen. Left, top, width and height.
-fn beside(numbers: (i32, i32), [x, y, w, h]: [i32; 4], edge: i32, c: &Choice) -> [i32; 4] {
-    let (right, low) = (c.corner.ends_with("right"), c.corner.starts_with("bottom"));
+/// Where the numbers and the chat go, each as left, top, width and height. Together they stand in a corner or halfway down a side,
+/// the chat on whichever side of the numbers is chosen, and never off the screen.
+fn layout(numbers: (i32, i32), [x, y, w, h]: [i32; 4], edge: i32, c: &Choice) -> ([i32; 4], [i32; 4]) {
+    let (right, low, middle) = (c.corner.ends_with("right"), c.corner.starts_with("bottom"), c.corner.starts_with("middle"));
+    let place = if c.place.is_empty() { if low { "above" } else { "below" } } else { &c.place };
+    let side = place == "left" || place == "right";
     let own = |n: u32| (n.min(8000) as i64 * h as i64 / 1080) as i32;
-    // Without numbers it takes their place.
-    let (nw, nh) = (if numbers.0 > 0 { numbers.0 + edge } else { 0 }, if numbers.1 > 0 { numbers.1 + edge } else { 0 });
-    let (dx, dy) = if c.beside { (nw, 0) } else { (0, nh) };
-    let (wide, high) = (own(c.wide).min(w - 2 * edge - dx).max(0), own(c.high).min(h - 2 * edge - dy).max(0));
-    [if right { x + w - edge - dx - wide } else { x + edge + dx }, if low { y + h - edge - dy - high } else { y + edge + dy }, wide, high]
+    let (nw, nh) = numbers;
+    let gap = if c.feed && nw > 0 && nh > 0 { edge } else { 0 };
+    // What the numbers leave of the screen.
+    let (dx, dy) = if side { (nw + gap, 0) } else { (0, nh + gap) };
+    let (fw, fh) = if c.feed { (own(c.wide).min(w - 2 * edge - dx).max(0), own(c.high).min(h - 2 * edge - dy).max(0)) } else { (0, 0) };
+    let (both_w, both_h) = if side { (nw + gap + fw, nh.max(fh)) } else { (nw.max(fw), nh + gap + fh) };
+    let along = |start: i32, all: i32, takes: i32, end: bool, half: bool| if half { start + (all - takes) / 2 } else if end { start + all - takes } else { start };
+    let left = along(x + edge, w - 2 * edge, both_w, right, false);
+    let top = along(y + edge, h - 2 * edge, both_h, low, middle);
+    // Within what both take, each keeps to the side of the screen they stand at.
+    let across = |takes: i32| along(left, both_w, takes, right, false);
+    let down = |takes: i32| along(top, both_h, takes, low, middle);
+    let (n, f) = match place {
+        "above" => ((across(nw), top + fh + gap), (across(fw), top)),
+        "left" => ((left + fw + gap, down(nh)), (left, down(fh))),
+        "right" => ((left, down(nh)), (left + nw + gap, down(fh))),
+        _ => ((across(nw), top), (across(fw), top + nh + gap)),
+    };
+    ([n.0, n.1, nw, nh], [f.0, f.1, fw, fh])
 }
 
 #[derive(Clone, Default, PartialEq, Debug)]
@@ -337,7 +355,7 @@ pub(crate) mod show {
     }
 
     /// What stands on one screen: each window with what it shows now, how large the numbers are and the widest they were.
-    struct Spot { numbers: (isize, String), feed: (isize, String), size: (i32, i32), broad: i32, fresh: bool }
+    struct Spot { numbers: (isize, String), feed: (isize, String), size: (i32, i32), broad: i32, fresh: bool, drawn: String }
     fn hide((w, was): &mut (isize, String)) { if !was.is_empty() { unsafe { ShowWindow(*w as _, SW_HIDE); } was.clear(); } }
     fn show((w, was): &mut (isize, String), now: String, picture: &(Vec<u8>, i32, i32), x: i32, y: i32) {
         put(*w, picture, x, y);
@@ -371,33 +389,34 @@ pub(crate) mod show {
                 let rows = numbers.rows(&word, since.map(|s| s.elapsed().as_secs()), &choice);
                 let said = if choice.feed { FEED.lock().unwrap().clone() } else { vec![] };
                 let places = places(&choice.screen, choice.aside, &mut last);
-                let (right, low) = (choice.corner.ends_with("right"), choice.corner.starts_with("bottom"));
+                let right = choice.corner.ends_with("right");
                 let anew = before != choice;
                 if anew { before = choice.clone(); }
                 while spots.len() < places.len() {
                     let (a, b) = (window(), window());
                     if a == 0 || b == 0 { return; }
-                    spots.push(Spot { numbers: (a, String::new()), feed: (b, String::new()), size: (0, 0), broad: 0, fresh: true });
+                    spots.push(Spot { numbers: (a, String::new()), feed: (b, String::new()), size: (0, 0), broad: 0, fresh: true, drawn: String::new() });
                 }
                 for (n, spot) in spots.iter_mut().enumerate() {
                     if anew || spot.fresh {
                         (spot.broad, spot.fresh) = (0, false);
+                        spot.drawn.clear();
                         let how = if choice.recorded { WDA_NONE } else { WDA_EXCLUDEFROMCAPTURE };
                         for w in [spot.numbers.0, spot.feed.0] { if unsafe { SetWindowDisplayAffinity(w as _, how) } == 0 { return; } }
                     }
                     let Some(area) = places.get(n).copied() else { hide(&mut spot.numbers); hide(&mut spot.feed); continue };
-                    let [x, y, wide, high] = area;
-                    let (height, edge) = ((high / 90).max(15), (high / 90).max(15) / 2);
-                    let now = format!("{rows:?}{area:?}{}", choice.corner);
-                    if rows.is_empty() { hide(&mut spot.numbers); spot.size = (0, 0); }
-                    else if now != spot.numbers.1 {
-                        let picture = draw(&rows, height, right);
-                        spot.size = (picture.1, picture.2);
-                        show(&mut spot.numbers, now, &picture, if right { x + wide - picture.1 - edge } else { x + edge }, if low { y + high - picture.2 - edge } else { y + edge });
+                    let (height, edge) = ((area[3] / 90).max(15), (area[3] / 90).max(15) / 2);
+                    let now = format!("{rows:?}{area:?}");
+                    let new = if rows.is_empty() { hide(&mut spot.numbers); spot.size = (0, 0); None }
+                    else if now != spot.drawn { let p = draw(&rows, height, right); spot.size = (p.1, p.2); Some(p) }
+                    else { None };
+                    // The numbers get wider and narrower all the time. The chat beside them stays where the widest left it.
+                    spot.broad = if rows.is_empty() { 0 } else { spot.broad.max(spot.size.0) };
+                    let ([nx, ny, ..], [fx, fy, fw, fh]) = layout((spot.broad, spot.size.1), area, edge, &choice);
+                    if let Some(picture) = new {
+                        spot.drawn = now.clone();
+                        show(&mut spot.numbers, now, &picture, if right { nx + spot.broad - picture.1 } else { nx }, ny);
                     }
-                    // The numbers get wider and narrower all the time. The feed beside them stays where the widest left it.
-                    spot.broad = spot.broad.max(spot.size.0);
-                    let [fx, fy, fw, fh] = beside((spot.broad, spot.size.1), area, edge, &choice);
                     let now = format!("{said:?}{:?}{}{}", [fx, fy, fw, fh], choice.size, choice.shade);
                     if said.is_empty() || fw < 40 || fh < 20 { hide(&mut spot.feed); }
                     else if now != spot.feed.1 {
@@ -475,17 +494,30 @@ mod tests {
     }
 
     #[test]
-    fn the_chat_grows_away_from_the_corner() {
+    fn numbers_and_chat_stand_as_chosen() {
         let screen = [100, 0, 1920, 1080];
-        let c = |corner: &str, beside, wide, high| Choice { corner: corner.into(), beside, wide, high, ..Default::default() };
-        assert_eq!(beside((90, 120), screen, 8, &c("bottom-left", false, 420, 260)), [108, 684, 420, 260]);
-        assert_eq!(beside((90, 120), screen, 8, &c("bottom-left", true, 420, 260)), [206, 812, 420, 260]);
-        assert_eq!(beside((90, 120), screen, 8, &c("top-right", true, 420, 260)), [1494, 8, 420, 260]);
-        assert_eq!(beside((90, 120), screen, 8, &c("top-right", false, 420, 260)), [1592, 136, 420, 260]);
-        assert_eq!(beside((0, 0), screen, 8, &c("top-left", true, 420, 260)), [108, 8, 420, 260]);
-        // It takes what room there is, and twice the pixels on a screen twice as high.
-        assert_eq!(beside((90, 120), screen, 8, &c("top-left", false, 9000, 9000)), [108, 136, 1904, 936]);
-        assert_eq!(beside((0, 0), [0, 0, 3840, 2160], 16, &c("top-left", false, 420, 260))[2..], [840, 520]);
+        let at = |corner: &str, place: &str| layout((90, 120), screen, 8, &Choice { corner: corner.into(), place: place.into(), feed: true, wide: 420, high: 260, ..Default::default() });
+        // Left to itself the chat grows away from the corner.
+        assert_eq!(at("bottom-left", ""), ([108, 952, 90, 120], [108, 684, 420, 260]));
+        assert_eq!(at("top-right", ""), ([1922, 8, 90, 120], [1592, 136, 420, 260]));
+        // The chat over the numbers, also at the top and halfway.
+        assert_eq!(at("top-right", "above"), ([1922, 276, 90, 120], [1592, 8, 420, 260]));
+        assert_eq!(at("middle-right", "above"), ([1922, 614, 90, 120], [1592, 346, 420, 260]));
+        assert_eq!(at("middle-left", "below"), ([108, 346, 90, 120], [108, 474, 420, 260]));
+        // Beside them on either side.
+        assert_eq!(at("bottom-left", "right"), ([108, 952, 90, 120], [206, 812, 420, 260]));
+        assert_eq!(at("top-right", "left"), ([1922, 8, 90, 120], [1494, 8, 420, 260]));
+        assert_eq!(at("top-right", "right"), ([1494, 8, 90, 120], [1592, 8, 420, 260]));
+        // In every position nothing leaves the screen or lies over the other, however large the chat is.
+        for corner in ["top-left", "top-right", "middle-left", "middle-right", "bottom-left", "bottom-right"] { for place in ["above", "below", "left", "right"] { for size in [260, 9000] {
+            let (n, f) = layout((90, 120), screen, 8, &Choice { corner: corner.into(), place: place.into(), feed: true, wide: size, high: size, ..Default::default() });
+            for r in [n, f] { assert!(r[0] >= 108 && r[1] >= 8 && r[0] + r[2] <= 2012 && r[1] + r[3] <= 1072, "{corner} {place} {r:?}"); }
+            assert!(n[0] + n[2] <= f[0] || f[0] + f[2] <= n[0] || n[1] + n[3] <= f[1] || f[1] + f[3] <= n[1], "{corner} {place}: {n:?} {f:?}");
+        } } }
+        // Alone, each takes the place itself, and a screen twice as high gets twice the pixels.
+        let c = |feed| Choice { corner: "middle-right".into(), feed, wide: 420, high: 260, ..Default::default() };
+        assert_eq!(layout((90, 120), screen, 8, &c(false)).0, [1922, 480, 90, 120]);
+        assert_eq!(layout((0, 0), [0, 0, 3840, 2160], 16, &c(true)).1, [2984, 820, 840, 520]);
     }
 
     /// Writes what the overlay looks like over a bright and a dark ground, to be looked at.
@@ -498,12 +530,12 @@ mod tests {
         let said = [("user", "Continue playing the game!"), ("said", "Market drifted down. Tomota ¥8,126, Hardbank ¥21,074. I'll buy 1 Tomota on Monday after tax."), ("user", "Finish up your move, save, then break."), ("said", "Finishing up: dismissing the news, pausing, then saving."), ("did", "The save list is open. The oldest row is at the bottom, so I press Down until it is marked.")].map(|(a, b)| (a.to_string(), b.to_string()));
         let (w, h) = (1920, 1080);
         let mut img = image::RgbImage::from_fn(w, h, |x, y| if x < w / 2 { image::Rgb([20, 60 + (y / 12) as u8, 40]) } else { image::Rgb([235, 235, 225 - (y / 12) as u8]) });
-        for (corner, by, columns) in [("bottom-left", false, 2), ("top-right", true, 1), ("top-left", true, 3), ("bottom-right", false, 1)] {
-            let c = Choice { corner: corner.into(), beside: by, wide: 420, high: 260, columns, order: order.clone(), ..Default::default() };
-            let (right, low, edge) = (corner.ends_with("right"), corner.starts_with("bottom"), 7);
+        for (corner, by, columns) in [("bottom-left", "above", 2), ("top-right", "left", 1), ("top-left", "right", 3), ("middle-right", "above", 1)] {
+            let c = Choice { corner: corner.into(), place: by.into(), feed: true, wide: 420, high: 260, columns, order: order.clone(), ..Default::default() };
+            let (right, edge) = (corner.ends_with("right"), 7);
             let a = show::draw(&n.rows("Thinking", Some(83), &c), 15, right);
-            let [x, y, fw, fh] = beside((a.1, a.2), [0, 0, w as i32, h as i32], edge, &c);
-            let at = (if right { w as i32 - a.1 - edge } else { edge }, if low { h as i32 - a.2 - edge } else { edge });
+            let ([nx, ny, ..], [x, y, fw, fh]) = layout((a.1, a.2), [0, 0, w as i32, h as i32], edge, &c);
+            let at = (nx, ny);
             for ((p, pw, ph), (x, y)) in [(show::feed(&said, fw, fh, 15, 60), (x, y)), (a, at)] {
                 for j in 0..ph { for i in 0..pw {
                     let k = ((j * pw + i) * 4) as usize; let to = img.get_pixel_mut((x + i) as u32, (y + j) as u32);

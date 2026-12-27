@@ -108,11 +108,11 @@ Each request lists the files it changed. Pages that you are building open in a p
 
 ## Watch it over a game
 
-Turn on **On-screen numbers** in Settings, and Basalt's numbers stand in a corner of the screen, over games and other programs.
+Turn on **On-screen numbers** in Settings, and Basalt's numbers stand on the left or right of the screen, at the top, in the middle or at the
+bottom, over games and other programs.
 Drag them into the order you want, choose which ones show, GPU memory included, and set how many stand side by side.
 
-Turn on **Chat on the screen** there too, and the chat stands next to them on a see-through ground: above or below the numbers, or
-beside them. It shows what you say, what the model thinks and what it answers. Hands-free, your words appear while you speak. Width, height, text size and background have sliders, and the screen follows as you move them.
+Turn on **Chat on the screen** there too, and the chat stands next to them on a see-through ground: above, below, left or right of the numbers. It shows what you say, what the model thinks and what it answers. Hands-free, your words appear while you speak. Width, height, text size and background have sliders, and the screen follows as you move them.
 
 Clicks go through both. The model does not see them, and screenshots and recordings leave them out. For a demo, turn on **Show in
 recordings**; the model then sees them too.

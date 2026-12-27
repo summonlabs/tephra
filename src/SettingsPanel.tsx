@@ -222,7 +222,7 @@ function OnScreen() {
       <div class="card">
         <Toggle name="Show over other programs" hint="What Basalt is doing, its speed, cache, context and prefill in a corner, like a frame counter. Clicks go through it." on={settings.readout.on} set={(v) => change("readout", "on", v)} />
         <Show when={settings.readout.on}>
-          <Row name="Corner"><Pick label="Corner" value={settings.readout.corner} choices={CORNERS} onPick={(v) => change("readout", "corner", v)} /></Row>
+          <Row name="Position"><Pick label="Position" value={settings.readout.corner} choices={CORNERS} onPick={(v) => change("readout", "corner", v)} /></Row>
           <Row name="Screen"><Pick label="Screen" value={settings.readout.screen} choices={choices()} onPick={(v) => change("readout", "screen", v)} /></Row>
           <Toggle name="Hide while Tephra is in front" hint="Tephra shows these numbers at the bottom left itself." on={settings.readout.aside} set={(v) => change("readout", "aside", v)} />
           <Toggle name="Show in recordings" hint="For demos: recordings and screenshots then show the numbers and the chat. The model sees them too while it uses this PC." on={settings.readout.recorded} set={(v) => change("readout", "recorded", v)} />
@@ -243,7 +243,8 @@ function OnScreen() {
         <div class="card">
           <Toggle name="Chat on the screen" hint="What you say and what the model does, in as much detail as the chat, see-through, next to the numbers. Clicks go through it." on={settings.readout.feed} set={(v) => change("readout", "feed", v)} />
           <Show when={settings.readout.feed}>
-            <Row name="Place"><Pick label="Place of the chat" value={settings.readout.beside ? "beside" : "stack"} choices={[{ value: "stack", label: settings.readout.corner.startsWith("bottom") ? "Above the numbers" : "Below the numbers" }, { value: "beside", label: settings.readout.corner.endsWith("right") ? "Left of the numbers" : "Right of the numbers" }]} onPick={(v) => change("readout", "beside", v === "beside")} /></Row>
+            <Row name="Place"><Pick label="Place of the chat" value={settings.readout.place || (settings.readout.corner.startsWith("bottom") ? "above" : "below")}
+              choices={["above", "below", "left", "right"].map((v) => ({ value: v, label: { above: "Above the numbers", below: "Below the numbers", left: "Left of the numbers", right: "Right of the numbers" }[v]! }))} onPick={(v) => change("readout", "place", v as any)} /></Row>
             <Slide name="Chat width" value={settings.readout.wide} unit="px" min={160} max={1600} step={10} set={(n) => change("readout", "wide", n)} />
             <Slide name="Chat height" value={settings.readout.high} unit="px" min={60} max={1040} step={10} set={(n) => change("readout", "high", n)} />
             <Slide name="Chat text size" value={settings.readout.size} unit="%" min={50} max={200} step={5} set={(n) => change("readout", "size", n)} />
