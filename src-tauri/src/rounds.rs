@@ -33,6 +33,11 @@ impl Act {
         let high = if self.at.len() == 1 { 0.12 } else { 0.035 };
         self.name == other.name && self.at.len() == other.at.len() && self.at.iter().zip(&other.at).all(|(a, b)| (a.0 - b.0).abs() < 0.035 && (a.1 - b.1).abs() < high)
     }
+    /// Wider box for detecting 2-click toggle loops, where visual oscillation is already proven.
+    fn near(&self, other: &Act) -> bool {
+        let (wide, high) = if self.at.len() == 1 { (0.06, 0.18) } else { (0.035, 0.035) };
+        self.name == other.name && self.at.len() == other.at.len() && self.at.iter().zip(&other.at).all(|(a, b)| (a.0 - b.0).abs() < wide && (a.1 - b.1).abs() < high)
+    }
 }
 
 /// The brightness of every point is enough to compare, and takes a quarter of the room.
@@ -42,7 +47,7 @@ fn differ(a: &[u8], b: &[u8]) -> Vec<bool> {
     if a.len() != WIDE * HIGH || b.len() != a.len() { return vec![true; ACROSS * DOWN]; }
     let mut other = vec![0usize; ACROSS * DOWN];
     for (n, (a, b)) in a.iter().zip(b).enumerate() { if a.abs_diff(*b) > 16 { other[n / WIDE / SIDE * ACROSS + n % WIDE / SIDE] += 1; } }
-    other.into_iter().map(|n| n * 100 > SIDE * SIDE).collect()
+    other.into_iter().map(|n| n * 25 > SIDE * SIDE).collect()
 }
 
 struct Step { window: usize, act: Act, state: Vec<u8>, at: Instant }
@@ -74,6 +79,28 @@ pub struct Rounds {
 }
 impl Rounds {
     fn alone(&self) -> Vec<bool> { (0..ACROSS * DOWN).map(|n| self.pauses.iter().filter(|p| p[n]).count() >= 2).collect() }
+    /// How many patches outside `alone` still drifted during recent idle pauses (roaming particles/shaders).
+    /// Zero in any static window or one whose movement stays in fixed spots.
+    fn roam(&self, alone: &[bool]) -> usize {
+        if self.pauses.len() < 2 { return 0; }
+        let mut counts: Vec<usize> = self.pauses.iter()
+            .map(|p| p.iter().zip(alone).filter(|(d, a)| **d && !**a).count())
+            .collect();
+        counts.sort_unstable();
+        (counts[counts.len() * 3 / 4] * 3 / 2).min(18)
+    }
+    fn matches(a: &[u8], b: &[u8], alone: &[bool], roam: usize) -> bool {
+        differ(a, b).iter().zip(alone).filter(|(d, a)| **d && !**a).count() <= roam
+    }
+    /// Whether enough pauses have been observed to mask drifting scenery.
+    pub fn warm(&self) -> bool { self.pauses.len() >= 2 }
+    /// Whether two 960x540 BGRA glances show the same window state, ignoring patches that move by themselves.
+    pub fn unchanged(&self, before: &(usize, Vec<u8>), after: &(usize, Vec<u8>)) -> bool {
+        if before.0 != after.0 { return false; }
+        let (a, b) = (grey(&before.1), grey(&after.1));
+        let alone = self.alone();
+        Self::matches(&a, &b, &alone, self.roam(&alone))
+    }
     /// Looks at what a window shows right before an action, and tells what is known of doing it there.
     pub fn before(&mut self, act: &Act, window: usize, picture: &[u8]) -> Seen {
         let now = grey(picture);
@@ -86,7 +113,8 @@ impl Rounds {
         }
         // Once may be the end of what the last action did. What moves again and again moves by itself.
         let alone = self.alone();
-        let same: Vec<bool> = self.past.iter().map(|s| s.window == window && !differ(&s.state, &now).iter().zip(&alone).any(|(d, a)| *d && !a)).collect();
+        let roam = self.roam(&alone);
+        let same: Vec<bool> = self.past.iter().map(|s| s.window == window && Self::matches(&s.state, &now, &alone, roam)).collect();
         let tried = |n: usize| same[n] && self.past[n].act.like(act);
         let fresh = (0..same.len()).rev().find(|n| tried(*n)).is_some_and(|n| self.past[n].at.elapsed() < LONG_AGO);
         let nothing = same.iter().rev().take_while(|s| **s).count();
@@ -110,10 +138,11 @@ impl Rounds {
             let n = self.past.len();
             let (s1, s2, s3) = (&self.past[n - 3], &self.past[n - 2], &self.past[n - 1]);
             let alone = self.alone();
-            let same = |a: &[u8], b: &[u8]| !differ(a, b).iter().zip(&alone).any(|(d, a)| *d && !a);
+            let roam = self.roam(&alone);
+            let same = |a: &[u8], b: &[u8]| Self::matches(a, b, &alone, roam);
             s1.window == window && s2.window == window && s3.window == window
                 && s3.act.name != "move" && s1.at.elapsed() < LONG_AGO
-                && s1.act.like(&s2.act) && s2.act.like(&s3.act)
+                && s1.act.near(&s2.act) && s2.act.near(&s3.act)
                 && !same(&s2.state, &s3.state) && same(&s2.state, &now)
         } else { false };
         self.after = Some((window, now));
@@ -200,6 +229,9 @@ mod tests {
         // S0 -> S1 -> S2 (hover changed from S0!) -> S1 on the same spot.
         let toggle = [act("click", 0.40, 0.70), act("click", 0.41, 0.71), act("click", 0.40, 0.65)];
         assert_eq!(run(&toggle, &[vec![50], vec![100], vec![101], vec![100]]), [false, false, true]);
+        // Wider vertical/horizontal probe on the same control still catches the toggle loop.
+        let wider = [act("click", 0.388, 0.767), act("click", 0.388, 0.600), act("click", 0.406, 0.678)];
+        assert_eq!(run(&wider, &[vec![50], vec![100], vec![101], vec![100]]), [false, false, true]);
         // Different preceding action does not trigger on two clicks.
         let mixed = [act("click", 0.10, 0.20), act("click", 0.40, 0.70), act("click", 0.40, 0.70)];
         assert_eq!(run(&mixed, &[vec![50], vec![100], vec![101], vec![100]]), [false, false, false]);
@@ -208,5 +240,52 @@ mod tests {
         assert_eq!(run(&same, &[vec![50], vec![51], vec![52], vec![53]]), [false, false, false]);
         // Dead clicks are handled by dull/again, not toggle.
         assert_eq!(run(&same, &[vec![50], vec![50], vec![50], vec![50]]), [false, false, false]);
+    }
+    #[test]
+    fn unchanged_ignores_animated_scenery() {
+        let mut r = Rounds::default();
+        assert!(!r.warm());
+        let a = act("click", 0.5, 0.5);
+        for tick in 0..3 {
+            r.before(&a, 1, &shows(&[100], tick * 2));
+            r.after(1, &shows(&[100], tick * 2 + 1));
+        }
+        assert!(r.warm());
+        assert!(r.unchanged(&(1, shows(&[100], 10)), &(1, shows(&[100], 11))));
+        assert!(!r.unchanged(&(1, shows(&[100], 10)), &(1, shows(&[100, 200], 11))));
+        assert!(!r.unchanged(&(1, shows(&[100], 10)), &(2, shows(&[100], 10))));
+    }
+    #[test]
+    fn roaming_particles_do_not_hide_a_cycle() {
+        let with_roam = |marks: &[usize], tick: usize| {
+            let mut p = vec![40u8; WIDE * HIGH * 4];
+            let mut square = |n: usize, light: u8| for y in 0..20 { for x in 0..20 { let i = ((n / ACROSS * SIDE + y) * WIDE + n % ACROSS * SIDE + x) * 4; p[i..i + 4].fill(light); } };
+            for m in marks { square(*m, 250); }
+            for k in 0..4 { square(10 + (tick * 4 + k) % 80, 220); }
+            p
+        };
+        let state_a: Vec<usize> = (100..130).collect();
+        let state_b: Vec<usize> = (200..230).collect();
+        let mut r = Rounds::default();
+        let mut tick = 0;
+        let acts = [
+            act("click", 0.86, 0.79), act("click", 0.50, 0.87),
+            act("click", 0.86, 0.79), act("click", 0.50, 0.87),
+            act("click", 0.86, 0.79), act("click", 0.50, 0.87),
+            act("click", 0.86, 0.79), act("click", 0.50, 0.87),
+        ];
+        let mut seen = Vec::new();
+        for (i, a) in acts.iter().enumerate() {
+            tick += 1;
+            let pre = if i % 2 == 0 { &state_a } else { &state_b };
+            let post = if i % 2 == 0 { &state_b } else { &state_a };
+            seen.push(r.before(a, 1, &with_roam(pre, tick)));
+            tick += 1;
+            r.after(1, &with_roam(post, tick));
+        }
+        assert!(seen.iter().any(|s| {
+            let w = s.words(true);
+            w.contains("exactly this state") || w.contains("undoing")
+        }), "{seen:?}");
     }
 }

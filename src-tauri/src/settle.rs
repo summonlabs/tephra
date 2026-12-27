@@ -58,8 +58,11 @@ impl Settle {
 
     pub fn look(&mut self, window: usize, now: Vec<u8>, at: Instant) {
         self.at = Some(at);
+        if self.last.is_empty() {
+            (self.last, self.window) = (now, window);
+            return;
+        }
         if self.last.len() == now.len() && now != self.last {
-            self.changed = Some(at);
             let (w, h) = (self.wide / ACROSS, now.len() / 4 / self.wide / DOWN);
             let mut fresh = 0;
             for (n, moved) in self.moved.iter_mut().enumerate() {
@@ -78,6 +81,10 @@ impl Settle {
             self.lately.rotate_left(1); self.lately[7] = fresh;
             // How restless the window is by itself is known from the time before, unless it now shows something else altogether.
             let by_itself = if self.most >= OTHER { SPARKS } else { (self.idle * 2).min(SPARKS) };
+            let quiet_window = self.idle == 0 && !self.moved.iter().any(|m| m.count_ones() >= 6);
+            if quiet_window || fresh > by_itself {
+                self.changed = Some(at);
+            }
             if fresh > LITTLE.max(by_itself) {
                 self.news = Some((self.news.map_or(at, |n| n.0), at));
             }
@@ -104,5 +111,57 @@ impl Settle {
             None => {}
         }
         (since >= limit).then_some(End::Moving)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn frame(patch: Option<usize>, val: u8) -> Vec<u8> {
+        let (wide, high) = (ACROSS * 2, DOWN * 2);
+        let mut p = vec![40u8; wide * high * 4];
+        if let Some(n) = patch {
+            let (left, top) = (n % ACROSS * 2, n / ACROSS * 2);
+            for y in top..top + 2 {
+                for x in left..left + 2 {
+                    let i = (y * wide + x) * 4;
+                    p[i..i + 4].fill(val);
+                }
+            }
+        }
+        p
+    }
+
+    #[test]
+    fn pre_action_baseline_and_scenery_changed() {
+        let wide = ACROSS * 2;
+        let t0 = Instant::now();
+        // Static window: pre-action seed frame + small change completes at LEAST (300ms).
+        let mut s = Settle::new(wide);
+        s.look(1, frame(None, 0), t0);
+        s.look(1, frame(Some(10), 220), t0 + Duration::from_millis(100));
+        assert_eq!(s.done(t0, t0 + Duration::from_millis(300), Duration::from_secs(8)), Some(End::Still));
+
+        // Static window: pre-action seed frame + no change waits until NONE (700ms).
+        let mut s = Settle::new(wide);
+        s.look(1, frame(None, 0), t0);
+        s.look(1, frame(None, 0), t0 + Duration::from_millis(100));
+        assert_eq!(s.done(t0, t0 + Duration::from_millis(300), Duration::from_secs(8)), None);
+        assert_eq!(s.done(t0, t0 + Duration::from_millis(700), Duration::from_secs(8)), Some(End::Still));
+
+        // Animated window: scenery-only change does not trigger the 150ms quiet shortcut.
+        let mut s = Settle::new(wide);
+        s.look(1, frame(Some(0), 60), t0);
+        for i in 1..=8 {
+            let v = if i % 2 == 0 { 60 } else { 220 };
+            s.look(1, frame(Some(0), v), t0 + Duration::from_millis(i * 100));
+        }
+        let mut s = s.next();
+        let t1 = t0 + Duration::from_secs(1);
+        s.look(1, frame(Some(0), 60), t1);
+        s.look(1, frame(Some(0), 220), t1 + Duration::from_millis(100));
+        assert_eq!(s.done(t1, t1 + Duration::from_millis(300), Duration::from_secs(8)), None);
+        assert_eq!(s.done(t1, t1 + Duration::from_millis(700), Duration::from_secs(8)), Some(End::Still));
     }
 }

@@ -16,7 +16,7 @@ use windows_sys::Win32::{
     System::{JobObjects::*, Threading::{OpenProcess, QueryFullProcessImageNameW, PROCESS_QUERY_LIMITED_INFORMATION}},
     UI::{
         HiDpi::{SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2},
-        Input::KeyboardAndMouse::{GetAsyncKeyState, SendInput, INPUT, INPUT_KEYBOARD, INPUT_MOUSE, KEYEVENTF_KEYUP, MOUSEEVENTF_LEFTUP, VK_CONTROL, VK_LBUTTON, VK_LWIN, VK_MBUTTON, VK_MENU, VK_RBUTTON, VK_SHIFT},
+        Input::KeyboardAndMouse::{GetAsyncKeyState, GetLastInputInfo, SendInput, INPUT, INPUT_KEYBOARD, INPUT_MOUSE, KEYEVENTF_KEYUP, LASTINPUTINFO, MOUSEEVENTF_LEFTUP, VK_CONTROL, VK_LBUTTON, VK_LWIN, VK_MBUTTON, VK_MENU, VK_RBUTTON, VK_SHIFT},
         WindowsAndMessaging::{AllowSetForegroundWindow, GetWindow, GW_OWNER, GetGUIThreadInfo, GUITHREADINFO, GUI_INMOVESIZE, EnumWindows, IsIconic, IsWindowVisible, ShowWindowAsync, SW_RESTORE, GetAncestor, GetClientRect, GA_ROOT, DrawIconEx, GetCursorInfo, GetCursorPos, SetCursorPos, GetForegroundWindow, GetIconInfo, CURSORINFO, CURSOR_SHOWING, DI_NORMAL, ICONINFO, MONITORINFOF_PRIMARY, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, IsWindow, SetForegroundWindow, WindowFromPoint, ASFW_ANY},
     },
 };
@@ -202,6 +202,10 @@ struct Computer {
     rounds: Rounds,
     /// Holds the model's mouse still after a move, until the picture is taken.
     resting: Option<quiet::Resting>,
+    /// Single pre-action glance shared across rounds, carry_out, and settle.
+    pre_glance: Option<(usize, Vec<u8>)>,
+    /// Single post-action 960x540 glance captured by see_own and reused across answered, dulled, and rounds.after.
+    after: Option<(usize, Vec<u8>)>,
 }
 
 /// The controller's job, so that Stop can end it in the middle of an action.
@@ -313,6 +317,20 @@ impl Frame {
     }
 }
 const RESIZED: &str = "Nothing was done yet: the window was moved or has another size since your last picture, so its points no longer fit. Use the points of this picture. ";
+#[link(name = "kernel32")]
+extern "system" { fn GetTickCount() -> u32; }
+/// How long after the user's own mouse or keyboard input in the model's window Tephra pauses before acting.
+const USER_IDLE_MS: u32 = 2500;
+fn user_active(is_front: bool, p: (i32, i32), r: [i32; 4], idle_ms: u32) -> bool {
+    is_front && idle_ms < USER_IDLE_MS && p.0 >= r[0] && p.1 >= r[1] && p.0 < r[0] + r[2] && p.1 < r[1] + r[3]
+}
+fn user_using(window: usize) -> bool {
+    if front() != window { return false; }
+    let (mut p, mut info) = (POINT { x: 0, y: 0 }, LASTINPUTINFO { cbSize: std::mem::size_of::<LASTINPUTINFO>() as u32, dwTime: 0 });
+    if unsafe { GetCursorPos(&mut p) == 0 || GetLastInputInfo(&mut info) == 0 } { return false; }
+    let idle = unsafe { GetTickCount() }.wrapping_sub(info.dwTime);
+    user_active(true, (p.x, p.y), place(window), idle)
+}
 /// Whether the user holds a window by its title bar or its edge.
 fn dragged(window: usize) -> bool {
     unsafe {
@@ -814,7 +832,14 @@ impl Computer {
     }
 
     /// Carries actions out in the model's window with messages, so that the user's mouse and front window stay as they are.
-    fn quietly(&mut self, actions: &[Value]) -> Result<String, String> {
+    fn quietly(&mut self, actions: &[Value], wait: bool) -> Result<String, String> {
+        if self.work.is_none() { return Ok(String::new()); }
+        let pre = self.pre_glance.take();
+        if wait {
+            self.settle = self.settle.next();
+            let (gw, gp) = pre.unwrap_or_else(|| self.glance());
+            self.settle.look(gw, gp, Instant::now());
+        }
         let Some(w) = self.work.as_mut() else { return Ok(String::new()) };
         let (window, way) = (w.window, w.way);
         let spot = |a: &Value| Some((a["point"]["x"].as_f64()? as i32, a["point"]["y"].as_f64()? as i32));
@@ -824,7 +849,6 @@ impl Computer {
             let mut p = pointer.lock().unwrap_or_else(|e| e.into_inner());
             *p = pointer::Place { window, at, game, moved: Some(Instant::now()), pressed: if press { Some(Instant::now() + Duration::from_millis(60)) } else { p.pressed } };
         };
-        self.settle = self.settle.next();
         let asked = SystemTime::now();
         let mut n = 0;
         while n < actions.len() {
@@ -854,9 +878,17 @@ impl Computer {
             n += 1;
             if n < actions.len() { sleep(GAP); }
         }
-        if self.resting.is_some() { sleep(quiet::SHOWS); }
+        if !wait {
+            sleep(GAP);
+            return Ok(String::new());
+        }
         let end = Instant::now();
-        while !self.settled(end, asked) { sleep(Duration::from_millis(20)); }
+        let least = if self.resting.is_some() { quiet::SHOWS } else { Duration::ZERO };
+        loop {
+            let done = self.settled(end, asked);
+            if done && (end.elapsed() >= least || self.stopped.load(Ordering::Relaxed) || spoke(&self.folder).is_some_and(|at| at > asked)) { break; }
+            sleep(Duration::from_millis(20));
+        }
         Ok(String::new())
     }
 
@@ -874,10 +906,10 @@ impl Computer {
     }
 
     /// Learns from a click how the program in the model's window takes them. Says so when Tephra goes over to another way.
-    fn learn(&mut self) -> &'static str {
+    fn learn(&mut self, answered: bool) -> &'static str {
         let Some(w) = self.work.as_mut() else { return "" };
         if self.dull.2 == 0 {
-            if self.ways.insert(w.program.clone(), w.way) != Some(w.way) { save_ways(&self.folder, &self.ways); }
+            if (answered || self.rounds.warm()) && self.ways.insert(w.program.clone(), w.way) != Some(w.way) { save_ways(&self.folder, &self.ways); }
             return "";
         }
         // Once a click has worked in a program, one that changes nothing is a miss and not the wrong way.
@@ -922,6 +954,7 @@ impl Computer {
 
     /// Screens count from 1, the main one first.
     fn see(&mut self, screen: Option<u64>) -> Result<Value, String> {
+        self.after = None;
         // Naming a screen ends the work in one window.
         if screen.is_some() { self.work = None; *self.pointer.lock().unwrap_or_else(|e| e.into_inner()) = Default::default(); }
         if self.work.as_ref().is_some_and(|w| unsafe { IsWindow(w.window as _) } == 0) {
@@ -976,8 +1009,16 @@ impl Computer {
             sleep(Duration::from_millis(400));
         }
         let area = place(window);
-        let f = Frame::around(area);
-        let small = self.framed(area, f)?;
+        let (raw, rw, rh) = shown(window)?;
+        let f = Frame::around([area[0], area[1], rw.max(1), rh.max(1)]);
+        let rgb = raw.chunks_exact(4).flat_map(|p| [p[2], p[1], p[0]]).collect();
+        let whole_img = image::RgbImage::from_raw(rw as u32, rh as u32, rgb).ok_or("the picture has the wrong size")?;
+        let size = |n: i32| ((n as f64 / f.scale).round() as u32).max(1);
+        let shown_img = image::imageops::resize(&whole_img, size(rw), size(rh), image::imageops::FilterType::Triangle);
+        let mut small = image::RgbImage::new(f.wide, f.high);
+        let (left, top) = ((area[0] as f64 - f.x) / f.scale, (area[1] as f64 - f.y) / f.scale);
+        image::imageops::replace(&mut small, &shown_img, left.round() as i64, top.round() as i64);
+        self.after = Some((window, thin(&raw, rw as usize, rh as usize, 960, 540)));
         let (width, height) = small.dimensions();
         let mut jpeg = Vec::new();
         JpegEncoder::new_with_quality(&mut jpeg, 85).encode_image(&small).map_err(text)?;
@@ -1004,6 +1045,19 @@ impl Computer {
         // The program draws itself in its new size first.
         sleep(Duration::from_millis(500));
         Ok(())
+    }
+    /// Waits while the user is actively clicking or typing in the model's window. Only applies to posted messages,
+    /// since the real controller's SendInput updates GetLastInputInfo itself.
+    fn yield_to_user(&self, window: usize) -> Result<bool, String> {
+        if !self.work.as_ref().is_some_and(|w| w.way != Way::Real) || !user_using(window) { return Ok(false); }
+        let (began, asked) = (Instant::now(), SystemTime::now());
+        while user_using(window) {
+            if self.stopped.load(Ordering::Relaxed) { return Err("Stopped.".into()); }
+            if spoke(&self.folder).is_some_and(|at| at > asked) { return Ok(true); }
+            if began.elapsed() > Duration::from_secs(60) { return Err("Nothing was done: the user is using that window. Look again in a while.".into()); }
+            sleep(Duration::from_millis(50));
+        }
+        Ok(true)
     }
     /// Keeps the points of the last picture right when the window has moved since. True if they cannot be, because it has
     /// another size now, or because they belong to a picture of the whole screen.
@@ -1094,8 +1148,9 @@ impl Computer {
     fn carry(&mut self, action: Value, times: usize) -> Result<String, String> { self.carry_all(&vec![action; times]) }
 
     /// Several at once cost the controller a single picture of the desktop, which takes it longer than most actions.
-    fn carry_all(&mut self, actions: &[Value]) -> Result<String, String> {
-        match self.work.as_ref().map(|w| w.way) { None => self.really(actions), Some(Way::Real) => self.borrowing(actions), Some(_) => self.quietly(actions) }
+    fn carry_all(&mut self, actions: &[Value]) -> Result<String, String> { self.carry_all_wait(actions, true) }
+    fn carry_all_wait(&mut self, actions: &[Value], wait: bool) -> Result<String, String> {
+        match self.work.as_ref().map(|w| w.way) { None => self.really(actions), Some(Way::Real) => self.borrowing(actions), Some(_) => self.quietly(actions, wait) }
     }
     /// With the real mouse and keyboard, through the controller.
     fn really(&mut self, actions: &[Value]) -> Result<String, String> {
@@ -1341,12 +1396,15 @@ impl Computer {
         let mut last: Option<(f64, f64)> = None;
         let mut why = String::new();
         // Whether a step that went wrong was carried out is not known, so only the ones after it are named as not done.
-        let (mut done, mut unsure) = (0, 0);
+        let (mut done, mut unsure, mut settled) = (0, 0, true);
         // Steps that belong together go to the controller at once: a click and what is typed there, or many clicks on one spot.
         while done < list.len() && why.is_empty() {
             if self.stopped.load(Ordering::Relaxed) { return Err("Stopped.".into()); }
             if !switch(&self.folder).exists() { return Err(OFF.into()); }
             if self.strayed(true)? { why = "the window was moved or has another size now. ".into(); break; }
+            if let Some(window) = self.work.as_ref().filter(|w| w.way != Way::Real).map(|w| w.window) {
+                if self.yield_to_user(window)? { why = "the user was using this window. ".into(); break; }
+            }
             let (mut group, mut size, mut note) = (vec![], 0, String::new());
             for a in &list[done..] {
                 let at = a["x"].as_f64().zip(a["y"].as_f64());
@@ -1365,11 +1423,19 @@ impl Computer {
                 last = at.or(last);
             }
             if size == 0 { break; }
-            match self.carry_all(&group) {
-                Ok(fault) if fault.is_empty() => done += size,
-                Ok(fault) => (why, unsure) = (fault, size),
+            let wait_now = settle_after_chunk(list, done + size);
+            match self.carry_all_wait(&group, wait_now) {
+                Ok(fault) if fault.is_empty() => { done += size; settled = wait_now; }
+                Ok(fault) => { (why, unsure) = (fault, size); settled = wait_now; }
                 Err(e) => why = format!("{e} "),
             }
+        }
+        if !settled && done > 0 && self.work.as_ref().is_some_and(|w| w.way != Way::Real) {
+            self.settle = self.settle.next();
+            let (gw, gp) = self.glance();
+            self.settle.look(gw, gp, Instant::now());
+            let (end, asked) = (Instant::now(), SystemTime::now());
+            while !self.settled(end, asked) { sleep(Duration::from_millis(20)); }
         }
         let note = if done == list.len() { format!("All {done} steps done. ") } else { format!("Did {done} of {} steps, then stopped at step {}: {why}{}", list.len(), done + 1, not_done(&list[done + unsure..])) };
         let mut now = self.show(&note)?;
@@ -1385,18 +1451,18 @@ impl Computer {
     }
 
     /// Two clicks on one spot that change nothing are enough to say so. Keys often do what a click there does not.
-    fn dulled(&mut self, a: &Value, before: &(usize, Vec<u8>)) -> &'static str {
+    fn dulled(&mut self, a: &Value, before: &(usize, Vec<u8>), after: &(usize, Vec<u8>), answered: bool) -> &'static str {
         let (x, y) = (a["x"].as_f64().unwrap_or(0.0), a["y"].as_f64().unwrap_or(0.0));
-        let now = self.glance();
-        let same = now.0 == before.0 && change(&before.1, &now.1) < 0.01;
+        let same = after.0 == before.0
+            && (change(&before.1, &after.1) < 0.01 || (!answered && self.rounds.unchanged(before, after)));
         let near = (x - self.dull.0).abs() < 60.0 && (y - self.dull.1).abs() < 40.0;
         self.dull = (x, y, if !same { 0 } else if near { self.dull.2 + 1 } else { 1 });
         if self.dull.2 < 2 { "" } else { "Clicking here has changed almost nothing, more than once. " }
     }
 
-    fn answered(&self, a: &Value, before: &(usize, Vec<u8>)) -> bool {
+    fn answered(&self, a: &Value, before: &(usize, Vec<u8>), now: &(usize, Vec<u8>)) -> bool {
         let Some((x, y)) = a["x"].as_f64().zip(a["y"].as_f64()) else { return true };
-        let ((window, then), now, r) = (before, self.glance(), place(before.0));
+        let ((window, then), r) = (before, place(before.0));
         let at = self.seen.as_ref().map(|s| ((s.x + x * s.scale - r[0] as f64) / r[2] as f64, (s.y + y * s.scale - r[1] as f64) / r[3] as f64));
         now.0 != *window || at.is_none_or(|at| closeup::answered(then, &now.1, 960, at))
     }
@@ -1416,7 +1482,7 @@ impl Computer {
         JpegEncoder::new_with_quality(&mut jpeg, 88).encode_image(&near).map_err(text)?;
         let list = done.as_array_mut().ok_or("the picture is missing")?;
         list.push(json!({ "type": "image", "mimeType": "image/jpeg", "data": BASE64_STANDARD.encode(jpeg) }));
-        list.push(json!({ "type": "text", "text": format!("The second picture is a close-up of the same screen around your last click, {} times as large. The cross marks the point that was clicked. The numbers on its edges are the ones of the first picture, so the right place of a thing can be read from them.", closeup::LARGER) }));
+        list.push(json!({ "type": "text", "text": format!("The second picture is a close-up of the same screen around your last click, {} times as large. The cross marks the point that was clicked. The numbers on its edges are the ones of the first picture, so the right place of a thing can be read from them. If the cross is already on what you meant to click, something else is stopping it, such as a limit, a prerequisite, or another control being needed.", closeup::LARGER) }));
         Ok(done)
     }
 
@@ -1429,8 +1495,13 @@ impl Computer {
     }
     fn keep_watch(&self) { *self.watched.lock().unwrap_or_else(|e| e.into_inner()) = (self.work.as_ref().map_or(0, |w| w.window), Some(Instant::now())); }
     fn run_it(&mut self, name: &str, a: &Value) -> Result<Value, String> {
-        if ["see", "work_in", "window", "wait", "wait_and_press"].contains(&name) { return self.carry_out(name, a); }
+        if ["see", "work_in", "window", "wait", "wait_and_press"].contains(&name) { return self.carry_out(name, a, None); }
         if self.strayed(aim(name, a).is_some_and(|m| matches!(m, Aim::At(_))))? { return self.show(RESIZED); }
+        if let Some(window) = self.work.as_ref().filter(|w| w.way != Way::Real).map(|w| w.window) {
+            if self.yield_to_user(window)? {
+                return self.show("Nothing was done yet: the user was using this window, so look at what it shows now. ");
+            }
+        }
         let mut act = act(name, a);
         if let Some(s) = &self.seen { for p in &mut act.at { *p = (p.0 / s.width, p.1 / s.height); } }
         let (window, shows) = self.glance();
@@ -1446,22 +1517,27 @@ impl Computer {
             let now = self.show(&format!("Nothing was done. {}{words}Do something else first. ", there(self)))?;
             return self.closer(now, name == "click", a);
         }
-        let mut done = self.carry_out(name, a)?;
+        let before = (window, shows);
+        self.pre_glance = Some(before.clone());
+        self.after = None;
+        let done_res = self.carry_out(name, a, Some(&before));
+        self.pre_glance = None;
+        let mut done = done_res?;
         let already = done[1]["text"].as_str().unwrap_or_default().contains("At that point is:");
         let there = if already { String::new() } else { there(self) };
-        let (window, shows) = self.glance();
+        let (window, shows) = self.after.take().unwrap_or_else(|| self.glance());
         let toggled = self.rounds.after(window, &shows);
         let toggle = if toggled && words.is_empty() {
             if name == "click" { "Clicking here is toggling this back and forth: the window now looks just as it did 2 clicks ago. " }
             else { "Repeating this is toggling it back and forth: the window now looks just as it did 2 actions ago. " }
         } else { "" };
         // One close-up may be there already.
-        if name == "click" && !words.is_empty() && done.as_array().is_some_and(|d| d.len() < 3) { done = self.closer(done, true, a)?; }
+        if name == "click" && (!words.is_empty() || toggled) && done.as_array().is_some_and(|d| d.len() < 3) { done = self.closer(done, true, a)?; }
         if !words.is_empty() || !there.is_empty() || !toggle.is_empty() { done[1]["text"] = json!(there + &words + toggle + done[1]["text"].as_str().unwrap_or_default()); }
         Ok(done)
     }
 
-    fn carry_out(&mut self, name: &str, a: &Value) -> Result<Value, String> {
+    fn carry_out(&mut self, name: &str, a: &Value, pre: Option<&(usize, Vec<u8>)>) -> Result<Value, String> {
         if name != "see" && name != "wait" { self.step_back(); }
         if name != "window" { if let Some(window) = self.unasked(name, a)? { return self.take(window, TAKEN); } }
         match name {
@@ -1484,12 +1560,13 @@ impl Computer {
             }
             _ => {
                 if self.fetch(name, a) { return self.show(FETCHED); }
-                let before = (name == "click").then(|| self.glance());
+                let before = (name == "click").then(|| pre.cloned().unwrap_or_else(|| self.glance()));
                 let before_look = (name == "click").then(|| self.seen.as_ref().map(|s| (s.width as usize, s.look.clone()))).flatten();
                 let (action, times, mut note) = self.plan(name, a)?;
                 let click_px = (name == "click").then(|| action["from"]["point"]["x"].as_f64().zip(action["from"]["point"]["y"].as_f64()).map(|(x, y)| (x as i32, y as i32))).flatten();
                 let mut done = self.act(action, times)?;
-                let answered = before.as_ref().is_none_or(|b| self.answered(a, b));
+                let after = before.as_ref().map(|_| self.after.take().unwrap_or_else(|| self.glance()));
+                let answered = before.as_ref().zip(after.as_ref()).is_none_or(|(b, n)| self.answered(a, b, n));
                 let greyed = before_look.as_ref().zip(self.seen.as_ref()).zip(a["x"].as_f64().zip(a["y"].as_f64()))
                     .is_some_and(|(((w, pre), s), at)| *w == s.width as usize && closeup::greyed(pre, &s.look, *w, at));
                 if name == "click" && (!answered || greyed) {
@@ -1499,9 +1576,10 @@ impl Computer {
                         note += "What you clicked looks greyed out (disabled). ";
                     }
                 }
-                if let Some(before) = &before { note += self.dulled(a, before); note += self.learn(); } else { self.dull.2 = 0; }
+                if let (Some(before), Some(after)) = (&before, &after) { note += self.dulled(a, before, after, answered); note += self.learn(answered); } else { self.dull.2 = 0; }
+                self.after = after;
                 done[1]["text"] = json!(note + done[1]["text"].as_str().unwrap_or_default());
-                let stuck = before.is_some() && self.tried(a, answered);
+                let stuck = before.is_some() && (self.tried(a, answered) || self.dull.2 == 3);
                 self.closer(done, stuck, a)
             }
         }
@@ -1543,6 +1621,10 @@ impl Computer {
 /// Whether a step's point should be compared against the last picture before carrying it out.
 fn check_step(index: usize, step: &Value, near: bool) -> bool {
     index > 0 && step["later"] != true && !near && step["do"] != "move"
+}
+/// Whether `steps` should wait for the window to settle after a chunk ending before `next`.
+fn settle_after_chunk(list: &[Value], next: usize) -> bool {
+    next >= list.len() || list[next]["later"] == true || matches!(list[next]["do"].as_str(), Some("type" | "press"))
 }
 
 fn tools() -> Value {
@@ -1592,7 +1674,7 @@ pub fn serve(folder: PathBuf) {
         std::thread::spawn(move || { let of = folder.clone(); veil::serve(folder, watched, over, move || pointer::choice(&of).unseen) })
     };
     let (buttons, ways) = (load_buttons(&folder), load_ways(&folder));
-    let mut computer = Computer { folder, controller: None, work: None, ways, pointer: place.clone(), watched: watched.clone(), starting: None, seen: None, used: None, state: None, pending: None, running: running.clone(), stopped: Arc::default(), dull: (0.0, 0.0, 0), tries: Tries::default(), rounds: Rounds::default(), resting: None, settle: Settle::new(960), restless: 0, moving: false, buttons };
+    let mut computer = Computer { folder, controller: None, work: None, ways, pointer: place.clone(), watched: watched.clone(), starting: None, seen: None, used: None, state: None, pending: None, running: running.clone(), stopped: Arc::default(), dull: (0.0, 0.0, 0), tries: Tries::default(), rounds: Rounds::default(), resting: None, pre_glance: None, after: None, settle: Settle::new(960), restless: 0, moving: false, buttons };
     let stop = computer.stopped.clone();
     let answer_file = computer.folder.join(format!("{ANSWER}{}.json", std::process::id()));
     // Requests are read here while one is carried out, so that Stop reaches it at once.
@@ -1688,6 +1770,29 @@ mod tests {
         assert!(!check_step(1, &click, true));
         assert!(!check_step(1, &mv, false));
         assert!(check_step(1, &click, false));
+    }
+    #[test]
+    fn steps_settles_only_when_needed() {
+        use super::{json, settle_after_chunk};
+        let click = json!({ "do": "click", "x": 1, "y": 2 });
+        let later = json!({ "do": "click", "x": 3, "y": 4, "later": true });
+        let ty = json!({ "do": "type", "text": "hi" });
+        let pr = json!({ "do": "press", "keys": "enter" });
+        assert!(!settle_after_chunk(&[click.clone(), click.clone()], 1));
+        assert!(settle_after_chunk(&[click.clone(), later], 1));
+        assert!(settle_after_chunk(&[click.clone(), ty], 1));
+        assert!(settle_after_chunk(&[click.clone(), pr], 1));
+        assert!(settle_after_chunk(&[click], 1));
+    }
+    #[test]
+    fn user_active_only_when_front_inside_and_recent() {
+        use super::{user_active, USER_IDLE_MS};
+        let r = [100, 200, 800, 600];
+        assert!(user_active(true, (200, 300), r, 500));
+        assert!(!user_active(false, (200, 300), r, 500));
+        assert!(!user_active(true, (50, 300), r, 500));
+        assert!(!user_active(true, (200, 300), r, USER_IDLE_MS));
+        assert_eq!(5u32.wrapping_sub(u32::MAX - 10), 16);
     }
 
     use super::*;
