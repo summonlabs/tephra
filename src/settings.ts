@@ -47,6 +47,8 @@ export const DEFAULTS = {
   zoom: 100,
   /** Widths the panels were dragged to, or 0 for their own. */
   sidebar: 0,
+  /** The list of chats is out of the way. */
+  bare: false,
   panel: 0,
   address: "",
   /** Whether closing the window leaves Tephra running beside the clock. */
@@ -72,7 +74,7 @@ const saved = JSON.parse(localStorage.settings ?? "{}");
 export const [settings, put] = createStore({ ...DEFAULTS, ...saved, bar: { ...DEFAULTS.bar, ...saved.bar }, readout: { ...DEFAULTS.readout, ...saved.readout }, pointer: { ...DEFAULTS.pointer, ...saved.pointer } });
 
 /** What each device keeps for itself: how the chat looks there. */
-export const OWN = ["view", "zoom", "brightness", "sidebar", "panel"] as const;
+export const OWN = ["view", "zoom", "brightness", "sidebar", "bare", "panel"] as const;
 /** What another device may not change. */
 const LOCKED = ["moved", "ids", "readout", "pointer", "tray", "remote", "phone", "devices"];
 const keep = (...args: any[]) => {

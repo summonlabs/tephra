@@ -1,5 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod ask;
 mod admin;
 mod basalt;
 mod chats;
@@ -25,6 +26,7 @@ mod tray;
 mod notify;
 mod patch;
 mod veil;
+mod windows;
 mod voice;
 
 use tauri::{Manager, RunEvent};
@@ -75,7 +77,7 @@ fn main() {
             computer::computer_step_back,
             computer::computer_pointer,
             computer::computer_hidden,
-            context::basalt_context,
+            context::basalt_contexts,
             context::set_basalt_context,
             chats::chats_root,
             chats::chat_open,

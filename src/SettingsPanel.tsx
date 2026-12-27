@@ -14,8 +14,9 @@ import { forget, remote, switchPhone, switchRemote } from "./remote";
 import { goBack, runUpdate, update } from "./update";
 import { Copy } from "./chat";
 
-const Row = (p: { name: string; hint?: string; children: JSX.Element }) => (
-  <div class="setting"><div><div>{p.name}</div><Show when={p.hint}><small>{p.hint}</small></Show></div><div class="control">{p.children}</div></div>
+/** `line` keeps what is set on the right, also beside a long name. */
+const Row = (p: { name: string; hint?: string; line?: boolean; children: JSX.Element }) => (
+  <div class="setting" classList={{ line: p.line }}><div><div>{p.name}</div><Show when={p.hint}><small>{p.hint}</small></Show></div><div class="control">{p.children}</div></div>
 );
 const Toggle = (p: { name: string; hint?: string; on: boolean; set: (on: boolean) => void }) => (
   <Row name={p.name} hint={p.hint}><Switch checked={p.on} onChange={p.set} hideLabel>{p.name}</Switch></Row>
@@ -83,29 +84,37 @@ function Compaction() {
   );
 }
 
-/** Basalt reads its context length only when it starts, so a new one waits in its config until then. */
+/** Each model has its own length in its own config. Basalt reads it only when that model starts, so a new one waits until then. */
 function ContextLength() {
+  type Length = { id: string; tokens: number | null; runs: boolean };
   const id = () => currentModel()?.id;
-  const [saved, { mutate }] = createResource(id, (id) => invoke<number | null>("basalt_context", { id }));
+  const [all, { mutate }] = createResource(id, (id) => invoke<Length[]>("basalt_contexts", { id }));
   const [wrong, setWrong] = createSignal("");
   const now = () => currentModel()!.context_length ?? 0;
-  const value = () => (saved.error ? now() : saved() ?? now());
-  const set = async (tokens: number) => {
+  const list = () => (all.error ? [] : all() ?? []);
+  const set = async (id: string, tokens: number) => {
     setWrong("");
     // Lengths Basalt could not use are not taken; the box goes back to the one it had.
     if (tokens < 8192 || tokens > 1_048_576) return;
     try {
-      await invoke("set_basalt_context", { id: id(), tokens: Math.round(tokens) });
-      mutate(Math.round(tokens));
+      await invoke("set_basalt_context", { id, tokens: Math.round(tokens) });
+      mutate(list().map((m) => (m.id === id ? { ...m, tokens: Math.round(tokens) } : m)));
     } catch (e) {
       setWrong(sentence(e));
     }
   };
+  const hint = (m: Length) => m.runs
+    ? m.tokens && m.tokens !== now() ? `Running with ${now().toLocaleString("en-US")} until Basalt restarts` : "Running now"
+    : m.tokens ? undefined : "Basalt chooses";
   return (
     <Show when={id()}>
-      <Row name="Context length" hint={saved.error ? sentence(saved.error) : value() !== now() ? `Current: ${now().toLocaleString("en-US")}; changes to ${value().toLocaleString("en-US")} on Basalt restart.` : "Used each time Basalt starts."}>
-        <Show when={!saved.error} fallback={<span>{now().toLocaleString("en-US")} tokens</span>}><NumberBox label="Context length" value={value()} unit="tokens" set={set} typing={() => setWrong("")} /></Show>
+      <Row name="Context length" hint={all.error ? sentence(all.error) : "Each model has its own. Basalt uses it when that model starts."}>
+        <Show when={all.error}><span>{now().toLocaleString("en-US")} tokens</span></Show>
       </Row>
+      <For each={list().map((m) => m.id)}>{(id) => {
+        const m = () => list().find((m) => m.id === id) ?? { id, tokens: null, runs: false };
+        return <Row line name={id} hint={hint(m())}><NumberBox label={`Context length of ${id}`} value={m().tokens ?? (m().runs ? now() : 0)} unit="tokens" set={(n) => set(id, n)} typing={() => setWrong("")} /></Row>;
+      }}</For>
       <Show when={wrong()}><p class="error">{wrong()}</p></Show>
     </Show>
   );
@@ -186,13 +195,13 @@ function OwnMouse() {
       <Toggle name="A mouse of its own" hint="The model works in one window, also behind others, and you keep your mouse and keyboard. Off, it uses yours. Some programs, such as Paint, take only yours." on={p().own} set={(v) => change("pointer", "own", v)} />
       <Show when={p().own}>
         <Toggle name="Go on when minimized" hint="Minimize the window it works in, and it goes on unseen. Click it in the taskbar to bring it back. Off, it waits until the window is open again." on={p().unseen} set={(v) => change("pointer", "unseen", v)} />
-        <Toggle name="Show its cursor" hint="Where the model is in its window. Off, it works just the same and nothing is drawn." on={p().show} set={(v) => change("pointer", "show", v)} />
+        <Toggle name="Show its cursor in apps" hint="Where the model is in its window. Off, it works just the same and nothing is drawn." on={p().show} set={(v) => change("pointer", "show", v)} />
         <Show when={p().show}>
           <Color name="Cursor color" key="color" />
           <Color name="Outline" key="outline" />
           <Row name="Name" hint="Leave it empty for no name."><TextInput aria-label="Name on the cursor" maxLength={24} value={p().name} onChange={(e) => change("pointer", "name", e.currentTarget.value)} /></Row>
           <Slide name="Cursor size" value={p().size} unit="%" min={50} max={300} step={10} set={(n) => change("pointer", "size", n)} />
-          <Toggle name="Show it in games" hint="Most games draw a cursor themselves." on={p().games} set={(v) => change("pointer", "games", v)} />
+          <Toggle name="Show it in games too" hint="Most games draw a cursor themselves." on={p().games} set={(v) => change("pointer", "games", v)} />
           <Row name="Regular cursor"><Button onClick={() => change("pointer", { color: "#ff6a2b", outline: "#ffffff", name: "Tephra", size: 100, games: false })}>Reset</Button></Row>
         </Show>
       </Show>
@@ -232,7 +241,7 @@ function OnScreen() {
       </div>
       <Show when={settings.readout.on}>
         <div class="card">
-          <Toggle name="Chat on the screen" hint="What you say, what the model thinks and what it answers, see-through, next to the numbers. Clicks go through it." on={settings.readout.feed} set={(v) => change("readout", "feed", v)} />
+          <Toggle name="Chat on the screen" hint="What you say and what the model does, in as much detail as the chat, see-through, next to the numbers. Clicks go through it." on={settings.readout.feed} set={(v) => change("readout", "feed", v)} />
           <Show when={settings.readout.feed}>
             <Row name="Place"><Pick label="Place of the chat" value={settings.readout.beside ? "beside" : "stack"} choices={[{ value: "stack", label: settings.readout.corner.startsWith("bottom") ? "Above the numbers" : "Below the numbers" }, { value: "beside", label: settings.readout.corner.endsWith("right") ? "Left of the numbers" : "Right of the numbers" }]} onPick={(v) => change("readout", "beside", v === "beside")} /></Row>
             <Slide name="Chat width" value={settings.readout.wide} unit="px" min={160} max={1600} step={10} set={(n) => change("readout", "wide", n)} />

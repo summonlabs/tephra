@@ -4189,7 +4189,7 @@ dependencies = [
 
 [[package]]
 name = "tephra"
-version = "2.2.2"
+version = "2.4.10"
 dependencies = [
  "base64 0.23.1",
  "chacha20poly1305",
@@ -4209,6 +4209,7 @@ dependencies = [
  "transcribe-cpp",
  "ureq",
  "webview2-com",
+ "windows 0.62.2",
  "windows-core 0.62.2",
  "windows-registry",
  "windows-sys 0.61.2",

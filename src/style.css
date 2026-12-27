@@ -19,6 +19,7 @@ code, pre { font-family: var(--font-family-mono); font-size: 13px; }
 .path { flex: 1; font-family: var(--font-family-mono); font-size: 13px; }
 
 .app { --left: min(var(--side, 320px), 45vw); display: grid; grid-template: 40px minmax(0, 1fr) / var(--left) minmax(0, 1fr); position: relative; }
+.app.bare { --left: 0px; } .bare > aside:not(.side-panel) { visibility: hidden; min-width: 0; overflow: hidden; border: 0; } .titlebar .aside { width: 40px; } .titlebar .aside + img { margin-left: 4px; }
 .app.split { grid-template-columns: var(--left) minmax(0, 1fr) min(var(--panel, max(320px, 40vw)), 100vw - var(--left) - 300px); }
 .titlebar { grid-column: 1 / -1; display: flex; align-items: center; user-select: none; }
 .titlebar img { width: 18px; height: 18px; margin-left: 14px; } .titlebar .name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; padding: 0 10px; color: var(--dim); font-size: 13px; }
@@ -129,7 +130,7 @@ main.start { background: linear-gradient(rgb(0 0 0 / calc(1 - var(--light, .5)))
 .settings > .group-row { gap: 0; border-bottom: 1px solid var(--line); } .group-row:last-child { border-bottom: 0; } .inside { display: flex; flex-direction: column; gap: 8px; padding: 8px 16px 16px; }
 .group-row button[aria-expanded] { display: flex; align-items: center; gap: 12px; width: 100%; min-height: 48px; padding: 4px 24px; border-radius: 0; text-align: left; } .group-row button[aria-expanded]:hover { background: var(--card); }
 .group-row h3 b { flex: 1; min-width: 0; font-weight: 500; } .group-row h3 small { color: var(--dim); font-size: 12px; font-weight: 400; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; } .group-row h3 svg { flex: none; width: 16px; height: 16px; opacity: .6; transition: transform .15s; } .group-row.open h3 svg { transform: rotate(180deg); }
-.setting { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 6px 16px; min-height: 48px; padding: 8px 0; } .setting + .setting { border-top: 1px solid var(--line); }
+.setting { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 6px 16px; min-height: 48px; padding: 8px 0; } .setting + .setting { border-top: 1px solid var(--line); } .setting.line { flex-wrap: nowrap; } .line > :first-child { flex: 1; min-width: 0; overflow-wrap: anywhere; } .line .control, .line .number { flex: none; flex-wrap: nowrap; }
 .control, .pair, .number { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; } .pair { gap: 8px 16px; } .number { color: var(--dim); white-space: nowrap; } .number [data-component="text-input-v2"] { width: 92px; } .address { width: 210px; }
 input[type=range] { width: 120px; accent-color: var(--hot); }
 .limit-bar { position: relative; height: 8px; margin: 8px 16px; padding: 0 !important; background: var(--line); border-radius: 4px; } .limit-bar div { height: 100%; background: var(--hot); border-radius: 4px 0 0 4px; } .limit-bar span { position: absolute; top: -5px; bottom: -5px; width: 2px; margin-left: -1px; background: var(--text); }
@@ -173,7 +174,7 @@ main { position: relative; } .find-bar { position: absolute; top: 8px; right: 20
 @media (hover: none) { .folder h2 button[aria-label="Rename folder"], .session .tools, .acts, .md .code button, [data-slot="copy"] { opacity: 1 !important; } }
 @media (max-width: 760px) {
   .app.web, .app.web.split { height: 100dvh; grid-template: calc(48px + env(safe-area-inset-top)) minmax(0, 1fr) / minmax(0, 1fr); }
-  .web .titlebar { padding-top: env(safe-area-inset-top); } .web .titlebar img { display: none; } .web .titlebar .list { display: grid; width: 48px; color: var(--text); } .web .titlebar .name { padding: 0 4px; font-size: 14px; color: var(--text); } .web .titlebar .export { width: 44px; justify-content: center; padding: 0; } .web .titlebar .export span { display: none; }
+  .web .titlebar { padding-top: env(safe-area-inset-top); } .web .titlebar img, .web .titlebar .aside { display: none; } .web .titlebar .list { display: grid; width: 48px; color: var(--text); } .web .titlebar .name { padding: 0 4px; font-size: 14px; color: var(--text); } .web .titlebar .export { width: 44px; justify-content: center; padding: 0; } .web .titlebar .export span { display: none; }
   .web aside { position: fixed; z-index: 30; inset: 0 auto 0 0; width: min(320px, 86vw); padding: calc(8px + env(safe-area-inset-top)) 0 env(safe-area-inset-bottom); background: #000; border-right: 1px solid var(--line); visibility: hidden; translate: -100%; transition: translate .18s, visibility .18s; }
   .web.menu aside { visibility: visible; translate: 0; } .web .shade { display: block; position: fixed; z-index: 29; inset: 0; background: rgb(0 0 0 / .65); }
   .web .choose { width: 44px; min-height: 40px; } .web .chosen { min-height: 44px; } .web .tick { min-height: 44px; } .web .tick input { width: 20px; height: 20px; }

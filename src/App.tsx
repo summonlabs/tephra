@@ -13,9 +13,9 @@ import { menu, panel, setMenu, setPanel } from "./panel";
 import { before } from "./sync";
 import { Left } from "./Left";
 import { rpc } from "./bridge";
-import { settings } from "./settings";
+import { change, settings } from "./settings";
 import { SettingsPanel } from "./SettingsPanel";
-import { doing, Turn, turns } from "./Turn";
+import { feedLines, Turn, turns } from "./Turn";
 import { lookForUpdate } from "./update";
 import { Preview } from "./Preview";
 import { Button } from "@opencode/ui/button";
@@ -122,6 +122,7 @@ export function App() {
       if (e.ctrlKey && !e.shiftKey && !e.altKey && e.key.toLowerCase() === "e") { e.preventDefault(); if (!e.repeat) invoke("explore", { folder: current()?.cwd ?? state.folder }).catch(() => {}); }
       if (e.ctrlKey && !e.shiftKey && !e.altKey && e.key.toLowerCase() === "f") { e.preventDefault(); if (state.active) { setFinding(true); document.querySelector<HTMLInputElement>(".find-bar input")?.select(); } }
       if (e.altKey && !e.ctrlKey && !e.shiftKey && (e.key === "ArrowUp" || e.key === "ArrowDown")) { e.preventDefault(); jump(e.key === "ArrowUp" ? -1 : 1); }
+      if ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === "b") { e.preventDefault(); if (!e.repeat) change({ bare: !settings.bare }); }
       if ((e.ctrlKey || e.metaKey) && e.key === ",") { e.preventDefault(); setPanel(panel() === "settings" ? "" : "settings"); }
     };
     addEventListener("keydown", keys);
@@ -160,11 +161,7 @@ export function App() {
     const feed = createMemo(() => {
       if (!settings.readout.on || !settings.readout.feed) return [];
       const s = current()?.turn ? current() : Object.values(state.sessions).find((x) => x.turn) ?? current();
-      const last = s?.items.at(-1);
-      const lines = (s?.items.slice(-60) ?? []).flatMap((i): [string, string][] => {
-        const words = i.type === "userMessage" ? textOf(i) : i.type === "agentMessage" || i.type === "reasoning" ? i.text ?? "" : i === last && s!.turn ? doing(i) : "";
-        return words.trim() ? [[i.type === "userMessage" ? "user" : i.type === "agentMessage" ? "said" : "did", words.trim().slice(-1500)]] : [];
-      });
+      const lines = feedLines(s?.items.slice(-60) ?? [], !!s?.turn, settings.view);
       if (voice.heard) lines.push(["user", voice.heard]);
       return lines.slice(-12);
     });
@@ -177,7 +174,7 @@ export function App() {
   createEffect(on(() => [state.active, state.fresh, panel()], () => setMenu(false), { defer: true }));
 
   return (
-    <div class="app" classList={{ split: !!panel(), web: WEB, menu: menu() }} style={{ "--light": `${settings.brightness / 100}`, "--side": settings.sidebar ? `${settings.sidebar}px` : "initial", "--panel": settings.panel ? `${settings.panel}px` : "initial" }}>
+    <div class="app" classList={{ split: !!panel(), web: WEB, menu: menu(), bare: settings.bare }} style={{ "--light": `${settings.brightness / 100}`, "--side": settings.sidebar ? `${settings.sidebar}px` : "initial", "--panel": settings.panel ? `${settings.panel}px` : "initial" }}>
       <TitleBar />
       <Sidebar />
       <Show when={menu()}><div class="shade" onClick={() => setMenu(false)} /></Show>

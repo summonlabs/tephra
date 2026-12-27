@@ -92,7 +92,10 @@ impl Rounds {
         // Each stretch of this state before the present one is a time it was left.
         let old = &same[..same.len() - nothing];
         let back = (0..old.len()).filter(|n| old[*n] && !old.get(n + 1).copied().unwrap_or(false)).count();
-        let seen = Seen { again: if fresh { (0..same.len()).filter(|n| tried(*n)).count() } else { 0 }, nothing, back };
+        // Looking at what is somewhere is not meant to change anything.
+        let looks = |a: &Act| a.name == "move";
+        let nothing = if looks(act) { 0 } else { self.past.iter().rev().take(nothing).filter(|s| !looks(&s.act)).count() };
+        let seen = Seen { again: if fresh { (0..same.len()).filter(|n| tried(*n)).count() } else { 0 }, nothing, back: if looks(act) { 0 } else { back } };
         if !seen.enough() {
             self.past.push_back(Step { window, act: act.clone(), state: now, at: Instant::now() });
             if self.past.len() > KEPT { self.past.pop_front(); }
@@ -156,6 +159,11 @@ mod tests {
         // The same button thirty times, and a number that changes each time.
         let seen = play(&vec![act("click", 0.5, 0.5); 30], |n| vec![100 + n]);
         assert!(seen.iter().all(|s| s.words(false).is_empty()), "{seen:?}");
+    }
+    #[test]
+    fn looking_around_is_no_failure() {
+        let acts: Vec<Act> = (0..12).map(|n| act("move", 0.05 + n as f64 * 0.07, 0.5)).chain([act("click", 0.5, 0.2)]).collect();
+        assert!(play(&acts, |_| vec![]).iter().all(|s| s.words(false).is_empty()));
     }
     #[test]
     fn another_window_is_another_matter() {

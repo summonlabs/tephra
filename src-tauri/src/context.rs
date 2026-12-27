@@ -63,17 +63,50 @@ fn change(config: &mut Value, id: &str, tokens: u64) -> Result<(), String> {
     Ok(())
 }
 
-/// The length in the config, or null when it leaves the choice to Basalt.
+/// Whether a model belongs to another config than this one, which may name its only model differently than Basalt does.
+fn other(path: &Path, id: &str) -> bool {
+    beside(path).iter().skip(1).any(|f| read(f).is_ok_and(|c| c["models"].as_array().is_some_and(|m| m.iter().any(|m| m["alias"] == id))))
+        && read(path).is_ok_and(|c| c["models"].as_array().is_some_and(|m| m.iter().all(|m| m["alias"] != id)))
+}
+/// The configs that lie beside the one Basalt was started with, that one first.
+fn beside(path: &Path) -> Vec<PathBuf> {
+    let mut files: Vec<PathBuf> = fs::read_dir(path.parent().unwrap_or(Path::new("."))).into_iter().flatten().flatten().map(|f| f.path())
+        .filter(|f| f.extension().is_some_and(|e| e == "json") && f.file_name() != path.file_name()).collect();
+    files.sort();
+    files.insert(0, path.to_path_buf());
+    files
+}
+/// Every model in these configs with its own length, or null where that is left to Basalt. The running one, `id`, comes first.
+fn lengths(files: &[PathBuf], id: &str) -> Vec<Value> {
+    let mut all: Vec<Value> = vec![];
+    for (n, file) in files.iter().enumerate() {
+        let Ok(config) = read(file) else { continue };
+        let models = config["models"].as_array().cloned().unwrap_or_default();
+        for m in &models {
+            let Some(alias) = m["alias"].as_str().filter(|_| m["model"].is_string()) else { continue };
+            let runs = n == 0 && (alias == id || models.len() == 1);
+            let name = if runs { id } else { alias };
+            if all.iter().all(|k| k["id"] != name) { all.push(json!({ "id": name, "tokens": m["max-context"], "runs": runs })); }
+        }
+    }
+    all.sort_by_key(|k| k["runs"] != true);
+    all
+}
 #[tauri::command(async)]
-pub fn basalt_context(id: String) -> Result<Value, String> {
-    let (_, mut config) = config()?;
-    Ok(model(&mut config, &id).ok_or("This model is not in Basalt's config.")?["max-context"].clone())
+pub fn basalt_contexts(id: String) -> Result<Vec<Value>, String> {
+    let (path, _) = config()?;
+    Ok(lengths(&beside(&path), &id))
 }
 
 #[tauri::command(async)]
 pub fn set_basalt_context(id: String, tokens: u64) -> Result<(), String> {
-    let (path, mut config) = config()?;
-    change(&mut config, &id, tokens)?;
+    let (mut path, mut config) = config()?;
+    if change(&mut config, &id, tokens).is_err() || other(&path, &id) {
+        // A model that does not run has a config of its own.
+        let named = |f: &PathBuf| read(f).ok().filter(|c| c["models"].as_array().is_some_and(|m| m.iter().any(|m| m["alias"] == id.as_str()))).map(|c| (f.clone(), c));
+        (path, config) = beside(&path).iter().find_map(named).ok_or("This model is not in Basalt's configs.")?;
+        change(&mut config, &id, tokens)?;
+    }
     let text = serde_json::to_string_pretty(&config).map_err(|e| e.to_string())?;
     // Written beside the file and swapped in, so Basalt never finds half a config.
     let fresh = path.with_extension("json.new");
@@ -91,6 +124,22 @@ mod tests {
         change(&mut c, "a", 131072).unwrap();
         assert_eq!(serde_json::to_string_pretty(&c).unwrap(), text.replace("262144", "131072"));
         assert!(change(&mut c, "a", 100).is_err() && change(&mut c, "z", 131072).is_err());
+    }
+
+    #[test]
+    fn every_model_has_its_own() {
+        let dir = std::env::temp_dir().join(format!("tephra-context-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let put = |f: &str, t: &str| fs::write(dir.join(f), t).unwrap();
+        put("nano.json", r#"{"models":[{"alias":"nano","model":"a.basalt","max-context":262144}]}"#);
+        put("glimmer.json", r#"{"models":[{"alias":"glimmer","model":"b.basalt","max-context":131072}]}"#);
+        put("swift.json", r#"{"models":[{"alias":"swift","model":"c.basalt"}]}"#);
+        put("installed-version.json", r#"{"tag":"v1"}"#);
+        put("broken.json", "{");
+        let path = dir.join("nano.json");
+        assert_eq!(json!(lengths(&beside(&path), "nano")), json!([{ "id": "nano", "tokens": 262144, "runs": true }, { "id": "glimmer", "tokens": 131072, "runs": false }, { "id": "swift", "tokens": null, "runs": false }]));
+        assert!(other(&path, "glimmer") && !other(&path, "nano") && !other(&path, "unknown"));
+        fs::remove_dir_all(dir).unwrap();
     }
 
     /// Reads the running Basalt; it changes nothing.

@@ -7,7 +7,7 @@ use serde_json::{json, Value};
 use crate::{closeup::{self, Tries}, quiet::{self, Way}, rounds::{Act, Rounds}, settle::{self, Settle}, spots};
 use std::{collections::{BTreeMap, HashSet}, fs, hash::{DefaultHasher, Hash, Hasher}, io::{BufRead, Write}, net::TcpListener, path::{Path, PathBuf}, process::{Child, Command, Stdio}, sync::{atomic::{AtomicBool, Ordering}, mpsc, Arc, Mutex}, thread::{sleep, JoinHandle}, time::{Duration, Instant, SystemTime}};
 use crate::patch::{change, shrink, Patch};
-use crate::{pointer, veil};
+use crate::{ask, pointer, veil, windows as places};
 use tauri::{ipc::Channel, AppHandle, Manager};
 use ureq::tls::{Certificate, RootCerts, TlsConfig, TlsProvider};
 use windows_sys::Win32::{
@@ -17,7 +17,7 @@ use windows_sys::Win32::{
     UI::{
         HiDpi::{SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2},
         Input::KeyboardAndMouse::{GetAsyncKeyState, SendInput, INPUT, INPUT_KEYBOARD, INPUT_MOUSE, KEYEVENTF_KEYUP, MOUSEEVENTF_LEFTUP, VK_CONTROL, VK_LBUTTON, VK_LWIN, VK_MBUTTON, VK_MENU, VK_RBUTTON, VK_SHIFT},
-        WindowsAndMessaging::{AllowSetForegroundWindow, GetGUIThreadInfo, GUITHREADINFO, GUI_INMOVESIZE, EnumWindows, IsIconic, IsWindowVisible, ShowWindowAsync, SW_RESTORE, GetAncestor, GetClientRect, GA_ROOT, DrawIconEx, GetCursorInfo, GetCursorPos, SetCursorPos, GetForegroundWindow, GetIconInfo, CURSORINFO, CURSOR_SHOWING, DI_NORMAL, ICONINFO, MONITORINFOF_PRIMARY, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, IsWindow, SetForegroundWindow, WindowFromPoint, ASFW_ANY},
+        WindowsAndMessaging::{AllowSetForegroundWindow, GetWindow, GW_OWNER, GetGUIThreadInfo, GUITHREADINFO, GUI_INMOVESIZE, EnumWindows, IsIconic, IsWindowVisible, ShowWindowAsync, SW_RESTORE, GetAncestor, GetClientRect, GA_ROOT, DrawIconEx, GetCursorInfo, GetCursorPos, SetCursorPos, GetForegroundWindow, GetIconInfo, CURSORINFO, CURSOR_SHOWING, DI_NORMAL, ICONINFO, MONITORINFOF_PRIMARY, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, IsWindow, SetForegroundWindow, WindowFromPoint, ASFW_ANY},
     },
 };
 
@@ -200,6 +200,8 @@ struct Computer {
     dull: (f64, f64, u8),
     tries: Tries,
     rounds: Rounds,
+    /// Holds the model's mouse still after a move, until the picture is taken.
+    resting: Option<quiet::Resting>,
 }
 
 /// The controller's job, so that Stop can end it in the middle of an action.
@@ -320,6 +322,7 @@ fn dragged(window: usize) -> bool {
         thread != 0 && GetGUIThreadInfo(thread, &mut about) != 0 && about.flags & GUI_INMOVESIZE != 0
     }
 }
+const USERS: &str = "Nothing was done: the taskbar, the Start menu, the desktop and the keys for them belong to the user. The tool window opens a program, moves its window and sizes it.";
 const TAKEN: &str = "Nothing was done yet. Do it again with the points of this picture. ";
 /// What an action is aimed at: a point in the last picture, a window by its title, or the window in front.
 #[derive(Debug, PartialEq)]
@@ -350,6 +353,33 @@ fn windows() -> Vec<usize> {
 fn minimized(window: usize) -> bool { unsafe { IsIconic(window as _) != 0 } }
 /// The open window with these words in its title, in small letters.
 fn named(words: &str) -> Option<usize> { windows().into_iter().find(|w| title(*w).to_lowercase().contains(words)) }
+/// The menus, lists and messages that belong to a window and lie over it, the front one first. Windows makes each a window of
+/// its own.
+fn popups(window: usize) -> Vec<usize> {
+    let (id, [left, top, wide, high]) = (owner(window), place(window));
+    windows().into_iter().filter(|w| *w != window && owner(*w) == id && !minimized(*w)
+        && (unsafe { GetWindow(*w as _, GW_OWNER) as usize == window } || quiet::class(*w) == "#32768")
+        && { let r = place(*w); r[2] > 4 && r[3] > 4 && r[0] < left + wide && r[1] < top + high && r[0] + r[2] > left && r[1] + r[3] > top }).collect()
+}
+/// What a window shows, with what lies over it.
+fn shown(window: usize) -> Result<(Vec<u8>, i32, i32), String> {
+    let (mut all, wide, high) = quiet::picture(window)?;
+    let [left, top, ..] = place(window);
+    for p in popups(window).into_iter().rev() {
+        let (Ok((small, w, h)), [x, y, ..]) = (quiet::picture(p), place(p)) else { continue };
+        for j in 0..h { for i in 0..w {
+            let (to_x, to_y) = (x - left + i, y - top + j);
+            if to_x < 0 || to_y < 0 || to_x >= wide || to_y >= high { continue; }
+            let (from, to) = (((j * w + i) * 4) as usize, ((to_y * wide + to_x) * 4) as usize);
+            all[to..to + 4].copy_from_slice(&small[from..from + 4]);
+        } }
+    }
+    Ok((all, wide, high))
+}
+/// The window that takes the mouse at a point: one that lies over the model's window, or that itself.
+fn under(window: usize, (x, y): (i32, i32)) -> usize {
+    popups(window).into_iter().find(|w| { let r = place(*w); x >= r[0] && y >= r[1] && x < r[0] + r[2] && y < r[1] + r[3] }).unwrap_or(window)
+}
 /// The keys of a press, such as ctrl+s.
 fn keys(a: &Value) -> Vec<String> {
     a["keys"].as_str().unwrap_or_default().split('+').map(|k| k.trim().to_lowercase()).filter(|k| !k.is_empty()).collect()
@@ -665,13 +695,13 @@ impl Computer {
     /// That window and a small copy of what it shows.
     fn glance(&self) -> (usize, Vec<u8>) {
         let Some(w) = &self.work else { return glance() };
-        (w.window, quiet::picture(w.window).map_or_else(|_| vec![0; 960 * 540 * 4], |(p, wide, high)| thin(&p, wide as usize, high as usize, 960, 540)))
+        (w.window, shown(w.window).map_or_else(|_| vec![0; 960 * 540 * 4], |(p, wide, high)| thin(&p, wide as usize, high as usize, 960, 540)))
     }
     /// A part of the desktop at its own size. In the model's window it is as that window shows it, whatever lies over it.
     fn cut(&self, area: [i32; 4]) -> Vec<u8> {
         let Some(w) = &self.work else { return copy(area, area[2], area[3]) };
         let ([left, top, ..], mut out) = (place(w.window), vec![0; (area[2] * area[3] * 4) as usize]);
-        let Ok((p, wide, high)) = quiet::picture(w.window) else { return out };
+        let Ok((p, wide, high)) = shown(w.window) else { return out };
         for y in 0..area[3] { for x in 0..area[2] {
             let (from_x, from_y) = (area[0] - left + x, area[1] - top + y);
             if from_x < 0 || from_y < 0 || from_x >= wide || from_y >= high { continue; }
@@ -696,7 +726,7 @@ impl Computer {
         if !pointer::choice(&self.folder).own { return Err("The user has turned off a mouse of your own. Use the screen as it is, with see.".into()); }
         let window = named(&words).ok_or_else(|| {
             let open: Vec<String> = windows().into_iter().filter(|w| !minimized(*w)).map(title).filter(|t| t != "(no title)").take(20).collect();
-            format!("No open window has \"{words}\" in its title. Open are: {}.", open.join("; "))
+            format!("No open window has \"{words}\" in its title. The tool window can open it. Open are: {}.", open.join("; "))
         })?;
         if ours(window) { return Err("That is Tephra itself, which belongs to the user.".into()); }
         self.take(window, "")
@@ -711,18 +741,76 @@ impl Computer {
 
     /// The window an action is meant for that the model should have for itself but has not asked for: a game, or a program it
     /// has worked in that way before. Without this, its first clicks there would take the user's mouse.
-    fn unasked(&self, name: &str, a: &Value) -> Option<usize> {
-        if self.work.is_some() || !pointer::choice(&self.folder).own { return None; }
-        let window = match aim(name, a)? {
+    fn unasked(&self, name: &str, a: &Value) -> Result<Option<usize>, String> {
+        if self.work.is_some() || !pointer::choice(&self.folder).own { return Ok(None); }
+        // Keys that Windows itself takes would go through the user's keyboard.
+        let list = if name == "steps" { a["steps"].as_array().map_or(&[][..], |l| l) } else { std::slice::from_ref(a) };
+        for s in list {
+            let k = keys(s);
+            if k.iter().any(|k| ["win", "super", "meta", "cmd", "command"].contains(&k.as_str())) || k.iter().any(|k| k == "alt") && k.iter().any(|k| k == "tab") { return Err(USERS.into()); }
+        }
+        let window = self.aimed(name, a);
+        if window.is_some_and(|w| places::system(&quiet::class(w))) { return Err(USERS.into()); }
+        Ok(window.filter(|w| *w != 0 && !ours(*w)))
+    }
+    fn aimed(&self, name: &str, a: &Value) -> Option<usize> {
+        Some(match aim(name, a)? {
             Aim::At(a) => {
                 let p = self.point(a, "x", "y").ok()?;
                 root(p["point"]["x"].as_f64()? as i32, p["point"]["y"].as_f64()? as i32)
             }
             Aim::Named(words) => named(&words)?,
             Aim::Front => front(),
+        })
+    }
+
+    /// Opens a program if it is not open, puts its window where it is wanted, and gives it to the model.
+    fn window(&mut self, a: &Value) -> Result<Value, String> {
+        let words = a["window"].as_str().unwrap_or_default().trim().to_lowercase();
+        if words.is_empty() { return Err("window is missing.".into()); }
+        let find = || {
+            let fits: Vec<usize> = windows().into_iter().filter(|w| title(*w).to_lowercase().contains(&words) && !ours(*w)).collect();
+            fits.iter().copied().find(|w| title(*w).to_lowercase().starts_with(&words)).or(fits.first().copied())
         };
-        let known = self.ways.contains_key(&program(window)) || pointer::game(window, &path_of(window));
-        (window != 0 && known && !ours(window)).then_some(window)
+        let (user, mut opened) = (front(), "");
+        // A page about a program is not the program.
+        let link = places::shortcut(&places::start_menu(), &words);
+        let window = match find().filter(|w| link.is_none() || title(*w).to_lowercase().starts_with(&words)) {
+            Some(w) => w,
+            None => {
+                let link = link.ok_or(format!("No open window and nothing in the Start menu has \"{words}\" in its name."))?;
+                if !places::open(&link) { return Err(format!("Windows could not open {}.", link.display())); }
+                opened = "It was opened. ";
+                let began = Instant::now();
+                loop {
+                    if self.stopped.load(Ordering::Relaxed) { return Err("Stopped.".into()); }
+                    if let Some(w) = find().filter(|w| title(*w).to_lowercase().starts_with(&words)) { sleep(Duration::from_millis(1500)); if unsafe { IsWindow(w as _) } != 0 { break w; } }
+                    if began.elapsed() > Duration::from_secs(60) { return Err(format!("{} was started, but no window with that title has come within a minute. Look with see.", link.file_stem().unwrap_or_default().to_string_lossy())); }
+                    sleep(Duration::from_millis(250));
+                }
+            }
+        };
+        let number = |k: &str| a[k].as_f64();
+        let asked = [number("x"), number("y"), number("width"), number("height")];
+        let screens = screens();
+        let mut said = String::new();
+        if a["screen"].is_u64() || asked.iter().any(Option::is_some) {
+            let now = place(window);
+            let middle = (now[0] + now[2] / 2, now[1] + now[3] / 2);
+            let on = screens.iter().position(|s| middle.0 >= s[0] && middle.0 < s[0] + s[2] && middle.1 >= s[1] && middle.1 < s[1] + s[3]).unwrap_or(0);
+            let at = a["screen"].as_u64().map_or(on, |n| (n as usize).wrapping_sub(1));
+            let screen = *screens.get(at).ok_or_else(|| format!("There is no screen {}. This PC has {}.", at.wrapping_add(1), screens.len()))?;
+            let scale = (screen[2].max(screen[3]) as f64 / LONGEST as f64).max(1.0);
+            places::put(window, places::fit(screen, scale, now, asked));
+            let is = place(window);
+            let small = |n: i32| (n as f64 / scale).round();
+            said = format!("It is on screen {} now, at {}, {} and {} x {} in size. ", at + 1, small(is[0] - screen[0]), small(is[1] - screen[1]), small(is[2]), small(is[3]));
+        }
+        // A program that opens comes to the front by itself. The user goes on where they were.
+        if front() == window && user != window && user != 0 { bring(user); }
+        if pointer::choice(&self.folder).own { return self.take(window, &(opened.to_string() + &said)); }
+        bring(window);
+        self.show(&(opened.to_string() + &said))
     }
 
     /// Carries actions out in the model's window with messages, so that the user's mouse and front window stay as they are.
@@ -742,6 +830,7 @@ impl Computer {
         while n < actions.len() {
             if self.stopped.load(Ordering::Relaxed) { return Err("Stopped.".into()); }
             let a = &actions[n];
+            self.resting = None;
             // The same click again right after it is a double click.
             let same = actions[n..].iter().take_while(|b| *b == a).count();
             let target = quiet::typing(window, w.last);
@@ -751,11 +840,11 @@ impl Computer {
                     w.last = Some(to);
                     go(from, true);
                     if from != to { go(to, false); }
-                    if from == to { n += same - 1; quiet::click(window, way, from, a["button"].as_str().unwrap_or("left"), same, millis(a, "duration_ms", PRESS)) }
-                    else { quiet::drag(window, way, from, to, millis(a, "duration_ms", 500)) }
+                    if from == to { n += same - 1; quiet::click(under(window, from), way, from, a["button"].as_str().unwrap_or("left"), same, millis(a, "duration_ms", PRESS)) }
+                    else { quiet::drag(under(window, from), way, from, to, millis(a, "duration_ms", 500)) }
                 }
-                "move_pointer" => { let to = spot(&a["target"]).ok_or("the point is missing")?; w.last = Some(to); go(to, false); quiet::hover(window, way, to) }
-                "scroll" => { let at = spot(&a["target"]).ok_or("the point is missing")?; w.last = Some(at); go(at, false); quiet::wheel(window, way, at, a["direction"].as_str().unwrap_or("down"), a["amount"].as_i64().unwrap_or(5) as i32) }
+                "move_pointer" => { let to = spot(&a["target"]).ok_or("the point is missing")?; w.last = Some(to); go(to, false); let over = under(window, to); let done = quiet::hover(over, way, to); self.resting = quiet::rest(over, way, to); done }
+                "scroll" => { let at = spot(&a["target"]).ok_or("the point is missing")?; w.last = Some(at); go(at, false); quiet::wheel(under(window, at), way, at, a["direction"].as_str().unwrap_or("down"), a["amount"].as_i64().unwrap_or(5) as i32) }
                 "type_text" => quiet::text(target, a["text"].as_str().unwrap_or_default(), Duration::from_millis(KEY_GAP)),
                 "hold_key" => quiet::press(target, &[a["key"].as_str().unwrap_or_default().to_string()], Duration::from_millis(HOLD)),
                 "hotkey" => quiet::press(target, &a["keys"].as_array().into_iter().flatten().filter_map(Value::as_str).map(String::from).collect::<Vec<_>>(), Duration::from_millis(HOLD)),
@@ -765,6 +854,7 @@ impl Computer {
             n += 1;
             if n < actions.len() { sleep(GAP); }
         }
+        if self.resting.is_some() { sleep(quiet::SHOWS); }
         let end = Instant::now();
         while !self.settled(end, asked) { sleep(Duration::from_millis(20)); }
         Ok(String::new())
@@ -855,6 +945,7 @@ impl Computer {
         unsafe { GetCursorPos(&mut tip); }
         let (x, y) = ((tip.x - place[0]) as f64 / scale, (tip.y - place[1]) as f64 / scale);
         let mouse = if x >= 0.0 && y >= 0.0 && x < width as f64 && y < height as f64 { format!(" The tip of the mouse is at {x:.0}, {y:.0}.") } else { String::new() };
+        let others: String = (1..screens.len()).map(|n| format!(" Screen {} is {}.", n + 1, places::lies(screens[0], screens[n]))).collect();
         let r = self::place(front);
         let lies = [(r[0] - place[0]) as f64 / scale, (r[1] - place[1]) as f64 / scale, r[2] as f64 / scale, r[3] as f64 / scale];
         let mut lay = format!(" The window in front is at {:.0}, {:.0} and {:.0} x {:.0} in size.", lies[0], lies[1], lies[2], lies[3]);
@@ -865,7 +956,7 @@ impl Computer {
         self.seen = Some(Seen { lies, place: r, screen: at, x: place[0] as f64, y: place[1] as f64, width: width as f64, height: height as f64, scale, front, look: copy(place, width as i32, height as i32) });
         Ok(json!([
             { "type": "image", "mimeType": "image/jpeg", "data": BASE64_STANDARD.encode(jpeg) },
-            { "type": "text", "text": format!("Screen {} of {}, {width} x {height} pixels.{mouse}{lay} {IN_FRONT} {}", at + 1, screens.len(), title(front)) }
+            { "type": "text", "text": format!("Screen {} of {}, {width} x {height} pixels.{others}{mouse}{lay} {IN_FRONT} {}", at + 1, screens.len(), title(front)) }
         ]))
     }
 
@@ -1143,9 +1234,12 @@ impl Computer {
             now.hash(&mut sum);
             if shown.insert(sum.finish()) { fresh = Instant::now(); }
             if spoke(&self.folder).is_some_and(|at| at > asked) { break "the user wrote to you"; }
-            if names.is_empty() && !through {
+            // A short wait is for something that loads, and over when the screen has come to rest. Long ones are for installs and
+            // downloads, which may show nothing new for minutes.
+            if names.is_empty() && (!through || seconds <= 30.0) {
                 if news.shows(&now, Instant::now()) { told = Instant::now(); }
-                if told.elapsed() >= DEAD { break "nothing new had shown for 3 seconds. What still moves was moving all along"; }
+                if through && told.elapsed() >= Duration::from_secs(5) { break "nothing new had shown for 5 seconds"; }
+                if !through && told.elapsed() >= DEAD { break "nothing new had shown for 3 seconds. What still moves was moving all along"; }
             }
             if !names.is_empty() && fresh.elapsed() >= PAUSED { break "nothing new had shown for 8 seconds. The app is probably paused or waits for you, so do not just wait again"; }
             // One that is still moving is pressed only once it has come to rest.
@@ -1300,7 +1394,15 @@ impl Computer {
         if self.dull.2 < 2 { "" } else { "Clicking here has changed almost nothing, more than once. " }
     }
 
-    fn tried(&mut self, a: &Value) -> bool { a["x"].as_f64().zip(a["y"].as_f64()).is_some_and(|(x, y)| self.tries.stuck(x, y)) }
+    fn tried(&mut self, a: &Value, before: &(usize, Vec<u8>)) -> bool {
+        let Some((x, y)) = a["x"].as_f64().zip(a["y"].as_f64()) else { return false };
+        let answered = {
+            let ((window, then), now, r) = (before, self.glance(), place(before.0));
+            let at = self.seen.as_ref().map(|s| ((s.x + x * s.scale - r[0] as f64) / r[2] as f64, (s.y + y * s.scale - r[1] as f64) / r[3] as f64));
+            now.0 != *window || at.is_none_or(|at| closeup::answered(then, &now.1, 960, at))
+        };
+        self.tries.stuck(x, y, answered)
+    }
     /// Adds a close-up of the last point to the picture, for a model that keeps missing a small button there.
     fn closer(&self, mut done: Value, stuck: bool, a: &Value) -> Result<Value, String> {
         let (Some(s), Some(x), Some(y), true) = (&self.seen, a["x"].as_f64(), a["y"].as_f64(), stuck) else { return Ok(done) };
@@ -1314,43 +1416,52 @@ impl Computer {
         JpegEncoder::new_with_quality(&mut jpeg, 88).encode_image(&near).map_err(text)?;
         let list = done.as_array_mut().ok_or("the picture is missing")?;
         list.push(json!({ "type": "image", "mimeType": "image/jpeg", "data": BASE64_STANDARD.encode(jpeg) }));
-        list.push(json!({ "type": "text", "text": format!("The second picture is a close-up of the same screen around your last click, {} times as large. The cross marks the point that was clicked. The numbers on its edges are the ones of the first picture.", closeup::LARGER) }));
+        list.push(json!({ "type": "text", "text": format!("The second picture is a close-up of the same screen around your last click, {} times as large. The cross marks the point that was clicked. The numbers on its edges are the ones of the first picture, so the right place of a thing can be read from them.", closeup::LARGER) }));
         Ok(done)
     }
 
     fn run(&mut self, name: &str, a: &Value) -> Result<Value, String> {
         self.keep_watch();
         let done = self.run_it(name, a);
+        self.resting = None;
         self.keep_watch();
         done
     }
     fn keep_watch(&self) { *self.watched.lock().unwrap_or_else(|e| e.into_inner()) = (self.work.as_ref().map_or(0, |w| w.window), Some(Instant::now())); }
     fn run_it(&mut self, name: &str, a: &Value) -> Result<Value, String> {
-        if ["see", "work_in", "wait", "wait_and_press"].contains(&name) { return self.carry_out(name, a); }
+        if ["see", "work_in", "window", "wait", "wait_and_press"].contains(&name) { return self.carry_out(name, a); }
         if self.strayed(aim(name, a).is_some_and(|m| matches!(m, Aim::At(_))))? { return self.show(RESIZED); }
         let mut act = act(name, a);
         if let Some(s) = &self.seen { for p in &mut act.at { *p = (p.0 / s.width, p.1 / s.height); } }
         let (window, shows) = self.glance();
         let seen = self.rounds.before(&act, window, &shows);
+        let words = seen.words(name == "click");
+        // What the program itself says is at the point, for a model that wants to know, or whose clicks do nothing.
+        let point = if name == "move" || name == "click" && !words.is_empty() { self.point(a, "x", "y").ok() } else { None };
+        let there = |me: &Self| point.and_then(|p| {
+            let (x, y) = (p["point"]["x"].as_f64()? as i32, p["point"]["y"].as_f64()? as i32);
+            ask::at(me.work.as_ref().map_or_else(|| root(x, y), |w| under(w.window, (x, y))), x, y)
+        }).map(|t| format!("At that point is: {t}. ")).unwrap_or_default();
         if seen.enough() {
-            let now = self.show(&format!("Nothing was done. {}Do something else first. ", seen.words(name == "click")))?;
+            let now = self.show(&format!("Nothing was done. {}{words}Do something else first. ", there(self)))?;
             return self.closer(now, name == "click", a);
         }
         let mut done = self.carry_out(name, a)?;
+        let there = there(self);
         let (window, shows) = self.glance();
         self.rounds.after(window, &shows);
-        let words = seen.words(name == "click");
         // One close-up may be there already.
         if name == "click" && !words.is_empty() && done.as_array().is_some_and(|d| d.len() < 3) { done = self.closer(done, true, a)?; }
-        if !words.is_empty() { done[1]["text"] = json!(words + done[1]["text"].as_str().unwrap_or_default()); }
+        if !words.is_empty() || !there.is_empty() { done[1]["text"] = json!(there + &words + done[1]["text"].as_str().unwrap_or_default()); }
         Ok(done)
     }
 
     fn carry_out(&mut self, name: &str, a: &Value) -> Result<Value, String> {
         if name != "see" && name != "wait" { self.step_back(); }
-        if let Some(window) = self.unasked(name, a) { return self.take(window, TAKEN); }
+        if name != "window" { if let Some(window) = self.unasked(name, a)? { return self.take(window, TAKEN); } }
         match name {
             "see" => self.see(a["screen"].as_u64()),
+            "window" => self.window(a),
             "work_in" => self.work_in(a["window"].as_str().unwrap_or_default()),
             "wait" => self.wait(a["seconds"].as_f64().unwrap_or(30.0), &[], a["through"] == true),
             "wait_and_press" => {
@@ -1362,18 +1473,18 @@ impl Computer {
                 self.dull.2 = 0;
                 let list = a["steps"].as_array().map_or(&[][..], |l| l);
                 let done = self.steps(list)?;
-                let mut stuck = false;
-                for s in list.iter().filter(|s| s["do"] == "click") { stuck = self.tried(s); }
-                self.closer(done, stuck, list.last().unwrap_or(&Value::Null))
+                // Clicks of a batch lie beside each other because they are meant to.
+                self.tries = Tries::default();
+                Ok(done)
             }
             _ => {
                 if self.fetch(name, a) { return self.show(FETCHED); }
                 let before = (name == "click").then(|| self.glance());
                 let (action, times, mut note) = self.plan(name, a)?;
                 let mut done = self.act(action, times)?;
-                if let Some(before) = before { note += self.dulled(a, &before); note += self.learn(); } else { self.dull.2 = 0; }
+                if let Some(before) = &before { note += self.dulled(a, before); note += self.learn(); } else { self.dull.2 = 0; }
                 done[1]["text"] = json!(note + done[1]["text"].as_str().unwrap_or_default());
-                let stuck = name == "click" && self.tried(a);
+                let stuck = before.is_some_and(|b| self.tried(a, &b));
                 self.closer(done, stuck, a)
             }
         }
@@ -1427,15 +1538,16 @@ fn tools() -> Value {
     json!([
         tool("see", "Looks at the user's real screen.", json!({ "screen": { "type": "integer", "description": "1 is the main screen. Left out: what you looked at last, a screen or your window." } }), &[]),
         tool("work_in", "Gives you one open window to work in by yourself, with a mouse of your own, also when it is behind others. The user goes on using their mouse and keyboard meanwhile. Call this first for any job in one app or game. Pictures and points are then of that window alone. See with a screen number ends it.", json!({ "window": { "type": "string", "description": "Part of the window's title" } }), &["window"]),
+        tool("window", "Opens a program by its name if it is not open, and moves or sizes its window on any screen, without the user's mouse. You then work in that window, as after work_in.", json!({ "window": { "type": "string", "description": "The program's name, or part of the window's title" }, "screen": { "type": "integer", "description": "The screen it goes to" }, "x": { "type": "number", "description": "Its left edge, in pixels of a picture of that screen. Left out: in the middle" }, "y": { "type": "number", "description": "Its top edge, likewise" }, "width": { "type": "number" }, "height": { "type": "number" } }), &["window"]),
         tool("click", "Clicks a point on the user's real screen.", json!({ "what": { "type": "string", "description": "What is at that point, in a few words. The user is asked with it" }, "x": x, "y": y, "button": { "type": "string", "enum": ["left", "right", "middle"] }, "count": { "type": "integer", "description": "2 for a double click" }, "hold": { "type": "integer", "description": "Milliseconds to keep the button down, up to 10000, for buttons that count on while they are held" }, "remember": { "type": "string", "description": "A name for this button, such as OK, if it will come back. wait_and_press then presses it by itself" } }), &["what", "x", "y"]),
-        tool("wait", &format!("Waits until something visibly changes in the window in front, such as a message that opens. Ends after 3 seconds without anything new, and movement that goes on all the time is not new. {LONG}"), json!({ "seconds": seconds, "through": { "type": "boolean", "description": "True to wait even if nothing new shows, for example for an install or a download" } }), &["seconds"]),
+        tool("wait", &format!("Waits until something visibly changes in the window in front, such as a message that opens. Ends after 3 seconds without anything new, and movement that goes on all the time is not new. {LONG}"), json!({ "seconds": seconds, "through": { "type": "boolean", "description": "True to wait longer although nothing new shows: 5 seconds, or with more than 30 seconds the whole time, for example for an install or a download" } }), &["seconds"]),
         tool("wait_and_press", &format!("Like wait, but presses remembered buttons by itself whenever they show up, and goes on waiting. A button is remembered by clicking it once with remember. {LONG}"), json!({ "seconds": seconds, "buttons": { "type": "array", "items": { "type": "string" }, "description": "Names given with remember" } }), &["seconds", "buttons"]),
         tool("steps", &format!("Does up to {STEPS} actions one after another and shows the screen once, at the end. Faster than one at a time. Every point is one in your last picture. It stops by itself and tells you where if something is not as you saw it. {LONG}"), json!({ "steps": { "type": "array", "minItems": 1, "maxItems": STEPS, "items": { "type": "object", "required": ["do"], "additionalProperties": false, "properties": {
             "do": { "type": "string", "enum": ["click", "type", "press", "scroll", "drag", "move"] }, "what": { "type": "string", "description": "For click: what is at that point, in a few words" }, "x": x, "y": y, "to_x": x, "to_y": y,
             "button": { "type": "string", "enum": ["left", "right", "middle"] }, "count": { "type": "integer" }, "hold": { "type": "integer" }, "text": { "type": "string" }, "keys": { "type": "string" }, "window": window,
             "direction": { "type": "string", "enum": ["up", "down", "left", "right"] }, "amount": { "type": "integer" },
             "later": { "type": "boolean", "description": "True if this only shows up after an earlier step, so it is not in your last picture" } } } } }), &["steps"]),
-        tool("move", "Moves the mouse to a point without clicking.", json!({ "x": x, "y": y }), &["x", "y"]),
+        tool("move", "Moves the mouse to a point without clicking, to find out what is there. Many programs then tell its name, its description, its value and whether it is switched off. Others show it in the picture.", json!({ "x": x, "y": y }), &["x", "y"]),
         tool("drag", "Drags from one point to another.", json!({ "x": x, "y": y, "to_x": x, "to_y": y }), &["x", "y", "to_x", "to_y"]),
         tool("scroll", "Scrolls at a point.", json!({ "x": x, "y": y, "direction": { "type": "string", "enum": ["up", "down", "left", "right"] }, "amount": { "type": "integer", "description": "Wheel steps, 5 if left out" } }), &["x", "y", "direction"]),
         tool("type", "Types text into the window in front, where the cursor is.", json!({ "text": { "type": "string" }, "window": window }), &["text", "window"]),
@@ -1458,7 +1570,7 @@ pub fn serve(folder: PathBuf) {
         std::thread::spawn(move || { let of = folder.clone(); veil::serve(folder, watched, over, move || pointer::choice(&of).unseen) })
     };
     let (buttons, ways) = (load_buttons(&folder), load_ways(&folder));
-    let mut computer = Computer { folder, controller: None, work: None, ways, pointer: place.clone(), watched: watched.clone(), starting: None, seen: None, used: None, state: None, pending: None, running: running.clone(), stopped: Arc::default(), dull: (0.0, 0.0, 0), tries: Tries::default(), rounds: Rounds::default(), settle: Settle::new(960), restless: 0, moving: false, buttons };
+    let mut computer = Computer { folder, controller: None, work: None, ways, pointer: place.clone(), watched: watched.clone(), starting: None, seen: None, used: None, state: None, pending: None, running: running.clone(), stopped: Arc::default(), dull: (0.0, 0.0, 0), tries: Tries::default(), rounds: Rounds::default(), resting: None, settle: Settle::new(960), restless: 0, moving: false, buttons };
     let stop = computer.stopped.clone();
     let answer_file = computer.folder.join(format!("{ANSWER}{}.json", std::process::id()));
     // Requests are read here while one is carried out, so that Stop reaches it at once.

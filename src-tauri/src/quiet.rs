@@ -28,7 +28,7 @@ impl Way {
 /// The way to begin with for a program that is not known yet.
 pub fn guess(window: usize) -> Way { if class(window).starts_with("SDL") { Way::Held } else { Way::Plain } }
 
-fn class(window: usize) -> String {
+pub fn class(window: usize) -> String {
     let mut name = [0u16; 200];
     let n = unsafe { GetClassNameW(window as _, name.as_mut_ptr(), name.len() as i32) };
     String::from_utf16_lossy(&name[..n.max(0) as usize])
@@ -162,16 +162,55 @@ fn stroke(window: usize, way: Way, from: (i32, i32), to: (i32, i32), button: &st
     done
 }
 
+/// A menu of Windows itself listens only to the real mouse, but it can be told which item is meant, and takes Enter for it.
+fn choose(menu: usize, at: (i32, i32), take: bool) -> Result<(), String> {
+    const HANDLE: u32 = 0x1E1; // MN_GETHMENU
+    const SELECT: u32 = 0x1E5; // MN_SELECTITEM
+    let mut items = 0;
+    let item = unsafe {
+        SendMessageTimeoutW(menu as _, HANDLE, 0, 0, SMTO_ABORTIFHUNG, 1000, &mut items);
+        if items == 0 { -1 } else { MenuItemFromPoint(std::ptr::null_mut(), items as _, POINT { x: at.0, y: at.1 }) }
+    };
+    if item < 0 { return Err("there is no item of the menu at that point.".into()); }
+    post(menu, SELECT, item as usize, 0)?;
+    if !take { return Ok(()); }
+    sleep(NOTICE);
+    post(menu, WM_KEYDOWN, VK_RETURN as usize, 1)?;
+    // The menu may be gone by now, which is what it was chosen for.
+    let _ = post(menu, WM_KEYUP, VK_RETURN as usize, 0xC000_0001);
+    Ok(())
+}
 pub fn click(window: usize, way: Way, at: (i32, i32), button: &str, count: usize, hold: Duration) -> Result<(), String> {
+    if class(window) == "#32768" { return choose(window, at, true); }
     for n in 0..count.max(1) { stroke(window, way, at, at, button, hold, n % 2 == 1)?; }
     Ok(())
 }
 pub fn drag(window: usize, way: Way, from: (i32, i32), to: (i32, i32), time: Duration) -> Result<(), String> { stroke(window, way, from, to, "left", time, false) }
 pub fn hover(window: usize, way: Way, at: (i32, i32)) -> Result<(), String> {
+    if class(window) == "#32768" { return choose(window, at, false); }
     let target = part(window, at.0, at.1);
     post(target, WM_MOUSEMOVE, 0, within(target, at.0, at.1))?;
     if way == Way::Held { keep(target, at.0, at.1, 0, Duration::from_millis(300))?; }
     Ok(())
+}
+/// Keeps the mouse on a point until this is dropped. A program of the held way looks up where the mouse is, so what it shows
+/// there, such as a description, would be gone before the picture is taken. Measured with SDL: 0 of 4 without this, 4 of 4
+/// with it. Firefox shows it anyway, so the plain way does without the wait.
+pub struct Resting(std::sync::Arc<std::sync::atomic::AtomicBool>);
+impl Drop for Resting { fn drop(&mut self) { self.0.store(true, std::sync::atomic::Ordering::Relaxed); } }
+/// What is shown there gets this long to appear.
+pub const SHOWS: Duration = Duration::from_millis(500);
+pub fn rest(window: usize, way: Way, at: (i32, i32)) -> Option<Resting> {
+    if way != Way::Held { return None; }
+    let over = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (ends, began) = (over.clone(), Instant::now());
+    std::thread::spawn(move || {
+        let target = part(window, at.0, at.1);
+        while !ends.load(std::sync::atomic::Ordering::Relaxed) && began.elapsed() < Duration::from_secs(10) {
+            let _ = keep(target, at.0, at.1, 0, Duration::from_millis(20));
+        }
+    });
+    Some(Resting(over))
 }
 /// Turns the wheel by so many steps. This message carries its point on the desktop.
 pub fn wheel(window: usize, way: Way, at: (i32, i32), direction: &str, steps: i32) -> Result<(), String> {
@@ -209,7 +248,7 @@ fn code(key: &str) -> Option<(u16, bool)> {
 }
 /// Presses one key. Programs ask the real keyboard about Ctrl, Alt and Shift, so keys together cannot be pressed this way.
 pub fn press(target: usize, keys: &[String], hold: Duration) -> Result<(), String> {
-    let [key] = keys else { return Err("Keys together, such as ctrl+s, cannot be pressed in a window behind others. Use its menu or a button instead.".into()) };
+    let [key] = keys else { return Err("Keys together, such as ctrl+s, cannot be pressed in a window behind others. Use its menu or a button instead. The tool window moves and sizes it.".into()) };
     let (key, extra) = code(key).ok_or(format!("There is no key named {key}."))?;
     let about = 1 | (unsafe { MapVirtualKeyW(key as u32, MAPVK_VK_TO_VSC) } as isize & 0xff) << 16 | (extra as isize) << 24;
     post(target, WM_KEYDOWN, key as usize, about)?;

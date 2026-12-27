@@ -312,6 +312,9 @@ pub(crate) mod show {
             if aside && owner == std::process::id() {
                 own = MonitorFromWindow(front, MONITOR_DEFAULTTOPRIMARY);
                 front = *last as _;
+            } else if crate::windows::system(&crate::quiet::class(front as usize)) {
+                // The desktop covers the whole screen, and would pass for a game that does.
+                front = *last as _;
             } else if !front.is_null() { *last = front as isize; }
             let used = MonitorFromWindow(front, MONITOR_DEFAULTTOPRIMARY);
             let mut r = std::mem::zeroed();

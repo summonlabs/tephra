@@ -82,6 +82,27 @@ function Step(p: { item: Item; open?: boolean }) {
   );
 }
 
+/** Some models write their thoughts like notes, such as "need358" or "A hearts,A clubs". Only spaces are added. Code and names
+ * of files stay, and so does a comma that may stand in a large number, such as 6,953. */
+export const spaced = (s: string) => s
+  .replace(/`[^`]*`|(?<![\w./\\:@#-])([A-Za-z]{3,})(\d+)(?![\w\\@-]|[.:]\w|\/[A-Za-z_])/g, (all, word, number) => (word ? `${word} ${number}` : all))
+  .replace(/`[^`]*`|(?<=(\d*)),(?=(\d*))(?=[^\s,"'’”)\]}])/g, (all, before, after) => (all !== "," || (before && before.length <= 3 && after.length === 3) ? all : ", "));
+
+/** The chat for the screen, in as much detail as the chat itself: whole thoughts only where that shows every step. */
+export function feedLines(items: Item[], live: boolean, view: string): [string, string][] {
+  const last = items.at(-1);
+  const short = (s: string) => { const one = s.trim().split("\n")[0].replace(/^#+\s*|\*\*|`/g, "").split(/(?<=[.!?])\s/)[0]; return one.length > 120 ? `${one.slice(0, 119)}…` : one; };
+  return items.flatMap((i): [string, string][] => {
+    const say = (who: string, words: string): [string, string][] => (words.trim() ? [[who, words.trim().slice(-1500)]] : []);
+    if (i.type === "userMessage") return say("user", textOf(i));
+    if (i.type === "agentMessage") return say("said", i.text ?? "");
+    const now = live && i === last;
+    if (view === "messages" || view === "quiet" || (view === "folded" && !now)) return [];
+    if (i.type === "reasoning") return say("did", spaced(view === "everything" ? i.text ?? "" : short(i.text ?? "")));
+    return now ? say("did", doing(i)) : [];
+  });
+}
+
 /** Thoughts that follow each other, as one row: a heading while closed, the words and the time while open. */
 function Thought(p: { items: Item[]; open?: boolean }) {
   const [open, setOpen] = createSignal(!!p.open);
@@ -281,7 +302,14 @@ export function Turn(p: { id: string; last: boolean }) {
     if (live()) { const turn = current()?.turn, from = (turn ? spans().get(turn) : [...spans().values()].at(-1))?.[0] ?? (turn ? current()?.began : undefined); return from ? (now() - from) / 1000 : 0; }
     return [...spans().values()].reduce((n, [from, to]) => n + Math.max(0, to - from), 0) / 1000;
   };
-  const summary = () => [took() ? `Worked for ${took() < 1 ? "under 1s" : clock(took())}` : "Worked", gist(work())].filter(Boolean).join(", ");
+  /** The time of day the work ended, with the day if that was not today. */
+  const ended = () => {
+    const at = live() ? 0 : Math.max(0, ...[...spans().values()].map((s) => s[1]));
+    if (!at) return "";
+    const day = new Date(at), today = day.toDateString() === new Date(now()).toDateString();
+    return `${stopped() ? "stopped" : "finished"} ${today ? "" : `${day.toLocaleDateString(undefined, { month: "short", day: "numeric" })}, `}${day.toLocaleTimeString(undefined, { hour: "numeric", minute: "2-digit" })}`;
+  };
+  const summary = () => [took() ? `Worked for ${took() < 1 ? "under 1s" : clock(took())}` : "Worked", gist(work()), ended()].filter(Boolean).join(", ");
   const folded = () => settings.view === "folded";
   // Steps opened to watch the work fold away once it is finished; opening them afterwards keeps them open.
   createEffect((was) => {

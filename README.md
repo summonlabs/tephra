@@ -137,13 +137,17 @@ Press Ctrl+H, or the button beside the mic, to talk hands-free: the mic stays on
 ## Two mice, one PC
 
 The model can work in one window with a mouse of its own, while you do something else with yours. Tell it to play a game or use an
-app, and it takes that window and leaves the rest of your PC to you. In a game, or in a program it has worked in this way before, Tephra
-gives it its own mouse by itself. There is no virtual machine.
+app, and it takes that window and leaves the rest of your PC to you. It never uses your
+mouse or keyboard, except for programs that take nothing else. The taskbar, the Start menu and the desktop stay yours. There is no
+virtual machine.
 
 - **Its window can be anywhere:** on another monitor, behind your windows, or minimized. Minimize it, and it keeps running. Click it
   in the taskbar, and it is back.
 - **It has its own cursor,** in your color, with an outline and a name. It shows only where the model's window can be seen, and not in
   games unless you want it. All of it can be turned off, and the model works just the same.
+- **It opens programs and places their windows,** for example small at the top of your second monitor, without the taskbar.
+- **It can ask what something is.** When it points at a button, an icon or a chart, many programs tell it the name, the description,
+  the value, and whether it is switched off. It uses the interface made for screen readers. Games show their descriptions in the picture.
 - **You can move and resize its window** while it works. The model always gets it in a picture of the same size.
 - **Tephra learns how each program takes clicks** and remembers it. Games built on SDL, for example, need them sent in another way.
 - **It notices when the model gets nowhere.** After the same useless action a few times, Tephra says so and shows a close-up of where
@@ -185,7 +189,7 @@ on an RTX 5090.
 
 | | |
 | --- | --- |
-| Shortcuts | Ctrl+D dictate, Ctrl+H hands-free, Ctrl+U use this PC, Ctrl+E File Explorer, Ctrl+F find, Alt+Up and Alt+Down jump between messages, Up earlier messages, Ctrl+N new session, Ctrl+, settings |
+| Shortcuts | Ctrl+D dictate, Ctrl+H hands-free, Ctrl+U use this PC, Ctrl+B hide or show the sidebar, Ctrl+E File Explorer, Ctrl+F find, Alt+Up and Alt+Down jump between messages, Up earlier messages, Ctrl+N new session, Ctrl+, settings |
 | Commands | Type `/` in an empty message box: `/compact`, `/new`, `/pc`, `/numbers`, `/effort`, `/mode`, `/fork`, `/rename`, `/context`, `/export`. Tephra does them itself, so they never reach the model |
 | Projects | A project is a real folder. Drag it by its name to order the list, or click the pencil to rename it, here and on the PC. If you rename it in Windows, its chats ask before they use the new name |
 | Permissions | Ask first, Auto (works in the folder without asking) or Full |
@@ -193,7 +197,7 @@ on an RTX 5090.
 | Chat view | From answers only to every step, in Settings |
 | At launch | The start page, or the last chat, in Settings |
 | Compaction | Set it by percentage or by tokens |
-| Context length | Set it in Settings; Basalt uses it from its next start |
+| Context length | Settings lists every model with its own; Basalt uses it when that model starts |
 | Export | Saves a session as readable text or as Codex's full log |
 | No folder | New files go in their own folder under `Documents\Tephra` |
 

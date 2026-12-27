@@ -52,6 +52,7 @@ export function onScreen(tool: string, a: any = {}): string {
   switch (tool) {
     case "see": return "Look at the screen";
     case "work_in": return `Work in ${short(a.window) || "one window"}`;
+    case "window": return a.screen || a.width || a.x !== undefined || a.y !== undefined ? `Place the window of ${short(a.window)}` : `Open ${short(a.window)}`;
     case "wait": return "Wait until something changes";
     case "wait_and_press": return `Wait, and press ${short((a.buttons ?? []).join(" or "))} whenever it shows up`;
     case "click": return `${a.button === "right" ? "Right-click" : a.count > 1 ? "Double-click" : "Click"} ${short(a.what) || "the screen"}`;
