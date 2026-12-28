@@ -182,6 +182,8 @@ main { position: relative; } .find-bar { position: absolute; top: 8px; right: 20
   .web main { border: 0; border-top: 1px solid var(--line); border-radius: 0; } .web .content { padding: 16px 12px; gap: 24px; } .web .empty { padding-top: 14vh; }
   .web .side-panel { position: fixed; z-index: 20; inset: 0; width: 100%; padding: env(safe-area-inset-top) 0 env(safe-area-inset-bottom); border: 0; } .web [data-component="resize-handle"] { display: none; }
   .web .composer { margin-bottom: 0; } .stats.below { flex: none; display: flex; flex-wrap: wrap; justify-content: space-between; gap: 0 10px; min-height: 36px; padding: 6px 16px calc(6px + env(safe-area-inset-bottom)); border-radius: 0; align-items: center; } .web .composer textarea { font-size: 16px; } .web .side-panel input { font-size: 16px; }
+  /* A finger scrolls the chat, not a thought inside it. */
+  .web .thought .text { max-height: none; overflow: visible; }
   .web .keys { display: none; } .web .go { gap: 10px; } .web .go .attach { margin: 0 auto 0 -8px; } .web .go .attach, .web .go .send, .web .go .stop { width: 44px; height: 44px; border-radius: 10px; } .web .go .send svg, .web .go .stop svg, .web .go .attach svg { width: 22px; height: 22px; } .web .go > [data-component^="button"] { height: 44px; padding: 0 14px; border-radius: 10px; }
 }
 .left { display: grid; justify-items: center; gap: 6px; margin: 4px auto; width: min(260px, 100%); color: var(--dim); font-size: 14px; font-variant-numeric: tabular-nums; } .left .track { width: 100%; } .left .track div { transition: width .25s linear; background: var(--text); } .left.soon { color: var(--hot); } .left.soon .track div { background: var(--hot); }

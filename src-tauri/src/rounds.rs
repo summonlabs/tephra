@@ -37,6 +37,10 @@ impl Act {
         let high = if self.at.len() == 1 { 0.12 } else { 0.035 };
         self.name == other.name && self.at.len() == other.at.len() && self.at.iter().zip(&other.at).all(|(a, b)| (a.0 - b.0).abs() < 0.035 && (a.1 - b.1).abs() < high)
     }
+    /// Nearly the same points. A click that was moved further than this may be a better aim, and is never held back.
+    fn same(&self, other: &Act) -> bool {
+        self.like(other) && self.at.iter().zip(&other.at).all(|(a, b)| (a.0 - b.0).abs() < 0.01 && (a.1 - b.1).abs() < 0.018)
+    }
     /// Wider box for detecting 2-click toggle loops, where visual oscillation is already proven.
     fn near(&self, other: &Act) -> bool {
         let (wide, high) = if self.at.len() == 1 { (0.06, 0.18) } else { (0.035, 0.035) };
@@ -60,6 +64,8 @@ struct Step { window: usize, act: Act, state: Vec<u8>, at: Instant }
 #[derive(Default, Debug, PartialEq, Clone, Copy)]
 pub struct Seen {
     again: usize, nothing: usize, back: usize,
+    /// How many of `again` were at nearly the same spot.
+    spot: usize,
     /// Whether the action did something each time, so that nothing is wrong with where it is aimed.
     works: bool,
     /// How often it led somewhere else and the window came back from there unchanged, and how often of those that was
@@ -69,7 +75,7 @@ pub struct Seen {
     told: bool,
 }
 impl Seen {
-    pub fn enough(&self) -> bool { self.vain >= VAIN && self.told || self.trips >= ENOUGH || self.again >= ENOUGH && !self.works }
+    pub fn enough(&self) -> bool { self.vain >= VAIN && self.told || self.trips >= ENOUGH || self.spot >= ENOUGH && !self.works }
     /// Whether a close-up of the point can help.
     pub fn aims(&self) -> bool { !(self.works && self.again >= TOLD) }
     /// What the model is told, if anything.
@@ -172,7 +178,8 @@ impl Rounds {
             new.contains(&true)
         };
         if news { (trips, vain) = (0, 0); }
-        let seen = Seen { again: if news { 0 } else { times.len() }, nothing, back: if looks(act) { 0 } else { back }, works, trips, vain,
+        let spot = times.iter().filter(|n| self.past[**n].act.same(act)).count();
+        let seen = Seen { again: if news { 0 } else { times.len() }, nothing, back: if looks(act) { 0 } else { back }, spot, works, trips, vain,
             told: self.told.as_ref().is_some_and(|(w, a)| *w == window && a.like(act)) };
         if vain >= TOLD { self.told = Some((window, act.clone())); }
         if !seen.enough() {
@@ -228,11 +235,25 @@ mod tests {
     #[test]
     fn an_action_that_does_nothing_is_stopped_whatever_it_is() {
         for name in ["click", "press enter", "type abc", "scroll down", "drag", "steps click press a"] {
-            let acts: Vec<Act> = (0..14).map(|n| act(name, 0.5, 0.5 + (n % 3) as f64 * 0.03)).collect();
+            let acts: Vec<Act> = (0..14).map(|n| act(name, 0.5, 0.5 + (n % 3) as f64 * 0.005)).collect();
             let seen = play(&acts, |_| vec![]);
             // The flicker has to be known first, which takes two pauses.
             assert!(seen[13].enough() && !seen[4].enough() && !seen[5].words(false).is_empty(), "{name}: {seen:?}");
         }
+    }
+    #[test]
+    fn a_better_aim_is_never_held_back() {
+        // A small button from 1040 to 1097 of 1600, clicked beside it at 1122 to 1128, and then on it.
+        let at = |x: f64, y: f64| act("click", x / 1600.0, y / 900.0);
+        let mut acts: Vec<Act> = [1122.0, 1122.0, 1122.0, 1128.0, 1128.0, 1122.0, 1128.0, 1122.0].iter().map(|x| at(*x, 742.0)).collect();
+        acts.push(at(1080.0, 748.0));
+        let seen = play(&acts, |_| vec![]);
+        let aimed = seen.last().unwrap();
+        assert!(!aimed.enough() && aimed.words(true).contains("times before"), "told, but carried out: {aimed:?}");
+        // The old spot again is held back.
+        acts.pop();
+        acts.extend(vec![at(1122.0, 742.0); 3]);
+        assert!(play(&acts, |_| vec![]).last().unwrap().enough());
     }
     #[test]
     fn a_circle_of_any_length_is_seen() {

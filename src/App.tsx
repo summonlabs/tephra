@@ -75,6 +75,9 @@ export function App() {
   let scroller!: HTMLDivElement;
   let content!: HTMLDivElement;
   let pinned = true, lastTop = 0;
+  /** When the reader last scrolled by hand, and whether they hold the scrollbar. */
+  let byHand = 0, holding = false;
+  const hand = () => { byHand = Date.now(); };
   const [far, setFar] = createSignal(false), [finding, setFinding] = createSignal(false);
   const howFar = () => {
     const below = scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight;
@@ -83,12 +86,14 @@ export function App() {
   };
   const scrolled = () => {
     const below = howFar();
-    // Only the reader going up stops the following. New text arriving also moves the end away, and that must not.
+    // Only the reader going up stops the following. New text also moves the end away, and steps that fold away or a page
+    // that comes back on a phone make the browser itself go up. Neither must stop it.
     if (below < 60) pinned = true;
-    else if (scroller.scrollTop < lastTop - 2) pinned = false;
+    else if (scroller.scrollTop < lastTop - 2 && (holding || finding() || Date.now() - byHand < 1000)) pinned = false;
     lastTop = scroller.scrollTop;
   };
-  const latest = () => scroller.scrollTo({ top: scroller.scrollHeight, behavior: "smooth" });
+  const toEnd = () => { if (pinned) scroller.scrollTo(0, scroller.scrollHeight); };
+  const latest = () => { pinned = true; scroller.scrollTo({ top: scroller.scrollHeight, behavior: "smooth" }); };
   /** To the message above or below the one at the top of the view. Past the last one is the end. */
   const jump = (step: number) => {
     const top = scroller.getBoundingClientRect().top;
@@ -114,10 +119,26 @@ export function App() {
       onCleanup(() => { removeEventListener("focus", lookAgain); clocks.forEach(clearInterval); clicks.then((off) => off()); });
     }
     // Follow new output only while the reader is at the bottom.
-    const watch = new ResizeObserver(() => { if (pinned) scroller.scrollTo(0, scroller.scrollHeight); howFar(); });
+    const watch = new ResizeObserver(() => { toEnd(); howFar(); });
     watch.observe(content);
     watch.observe(scroller);
+    // A phone stops the page while it is away. After a minute the reader wants what is new, and it comes in pieces.
+    let away = 0;
+    const back = () => {
+      if (document.hidden) { away = Date.now(); return; }
+      if (WEB && away && Date.now() - away > 60_000 && current()?.turn) pinned = true;
+      toEnd(); requestAnimationFrame(toEnd); setTimeout(toEnd, 400);
+    };
+    const letGo = () => { holding = false; };
+    const press = (e: PointerEvent) => { if (e.pointerType === "mouse" && e.target === scroller) holding = true; };
+    document.addEventListener("visibilitychange", back);
+    addEventListener("pageshow", back);
+    addEventListener("pointerup", letGo);
+    scroller.addEventListener("wheel", hand, { passive: true });
+    scroller.addEventListener("touchmove", hand, { passive: true });
+    scroller.addEventListener("pointerdown", press);
     const keys = (e: KeyboardEvent) => {
+      if (["PageUp", "PageDown", "Home", "End", "ArrowUp", "ArrowDown", " "].includes(e.key)) hand();
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "n") { e.preventDefault(); newSession(); }
       if (e.ctrlKey && !e.shiftKey && !e.altKey && e.key.toLowerCase() === "e") { e.preventDefault(); if (!e.repeat) invoke("explore", { folder: current()?.cwd ?? state.folder }).catch(() => {}); }
       if (e.ctrlKey && !e.shiftKey && !e.altKey && e.key.toLowerCase() === "f") { e.preventDefault(); if (state.active) { setFinding(true); document.querySelector<HTMLInputElement>(".find-bar input")?.select(); } }
@@ -127,7 +148,7 @@ export function App() {
     };
     addEventListener("keydown", keys);
     addEventListener("click", copyCode);
-    onCleanup(() => { watch.disconnect(); removeEventListener("keydown", keys); removeEventListener("click", copyCode); });
+    onCleanup(() => { watch.disconnect(); document.removeEventListener("visibilitychange", back); removeEventListener("pageshow", back); removeEventListener("pointerup", letGo); removeEventListener("keydown", keys); removeEventListener("click", copyCode); });
   });
   createEffect(on(() => state.active, () => { pinned = true; lastTop = 0; setFar(false); setFinding(false); closeChanges(); }));
   createEffect(on(sentCount, () => { pinned = true; requestAnimationFrame(() => scroller.scrollTo(0, scroller.scrollHeight)); }, { defer: true }));
