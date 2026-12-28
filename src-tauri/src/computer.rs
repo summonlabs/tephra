@@ -347,8 +347,8 @@ fn user_using(window: usize, own: Option<u32>) -> bool {
     if unsafe { GetCursorPos(&mut p) == 0 } { return false; }
     user_active(true, (p.x, p.y), place(window), user_idle_ms(own))
 }
-fn can_front_mouse(window: usize, pt: (i32, i32), own: Option<u32>) -> bool {
-    front() == window
+fn can_front_mouse(share: bool, window: usize, pt: (i32, i32), own: Option<u32>) -> bool {
+    share && front() == window
         && user_idle_ms(own) >= FRONT_MOUSE_IDLE_MS
         && quiet::class(under(window, pt)) != "#32768"
         && owner(root(pt.0, pt.1)) == owner(window)
@@ -774,10 +774,11 @@ impl Computer {
     }
     fn take(&mut self, window: usize, note: &str) -> Result<Value, String> {
         let program = program(window);
-        let way = self.ways.get(&program).copied().unwrap_or_else(|| quiet::guess(window));
+        let known = self.ways.get(&program).copied().unwrap_or_else(|| quiet::guess(window));
+        let way = allowed(known, pointer::choice(&self.folder).share);
         self.work = Some(Work { window, program, way, last: None, game: pointer::game(window, &path_of(window)) });
         (self.seen, self.dull, self.settle, self.restless) = (None, (0.0, 0.0, 0), Settle::new(960), 0);
-        self.show(&format!("{note}You work in {} by yourself now, with your own mouse. {}", title(window), if way == Way::Real { BORROWS } else { "" }))
+        self.show(&format!("{note}You work in {} by yourself now, with your own mouse. {}", title(window), if way == Way::Real { BORROWS } else if known == Way::Real { KEEPS } else { "" }))
     }
 
     /// The window an action is meant for that the model should have for itself but has not asked for: a game, or a program it
@@ -855,7 +856,7 @@ impl Computer {
     }
 
     /// Carries actions out in the model's window with messages, so that the user's mouse and front window stay as they are.
-    /// When the model's window is already in front and the user's input is idle, uses direct SendInput for mouse actions.
+    /// Only if the user shares their mouse: with the window in front and their hand still, mouse actions go through it.
     fn quietly(&mut self, actions: &[Value], wait: bool) -> Result<String, String> {
         if self.work.is_none() { return Ok(String::new()); }
         let pre = self.pre_glance.take();
@@ -865,6 +866,7 @@ impl Computer {
             self.settle.look(gw, gp, Instant::now());
         }
         self.used_front = false;
+        let share = pointer::choice(&self.folder).share;
         let Some(w) = self.work.as_mut() else { return Ok(String::new()) };
         let (window, way) = (w.window, w.way);
         let spot = |a: &Value| Some((a["point"]["x"].as_f64()? as i32, a["point"]["y"].as_f64()? as i32));
@@ -891,14 +893,14 @@ impl Computer {
                     if from != to { go(to, false); }
                     if from == to {
                         n += same - 1;
-                        if can_front_mouse(window, from, self.own_input) {
+                        if can_front_mouse(share, window, from, self.own_input) {
                             if let Some((orig, placed)) = self.restore_cursor.take() { quiet::restore_cursor(orig, placed); }
                             self.used_front = true;
                             quiet::front_click(from, a["button"].as_str().unwrap_or("left"), same, millis(a, "duration_ms", PRESS)).map(|tick| { self.own_input = tick; })
                         } else {
                             quiet::click(under(window, from), way, from, a["button"].as_str().unwrap_or("left"), same, millis(a, "duration_ms", PRESS))
                         }
-                    } else if can_front_mouse(window, from, self.own_input) && owner(root(to.0, to.1)) == owner(window) {
+                    } else if can_front_mouse(share, window, from, self.own_input) && owner(root(to.0, to.1)) == owner(window) {
                         if let Some((orig, placed)) = self.restore_cursor.take() { quiet::restore_cursor(orig, placed); }
                         self.used_front = true;
                         quiet::front_drag(from, to, millis(a, "duration_ms", 500)).map(|tick| { self.own_input = tick; })
@@ -910,7 +912,7 @@ impl Computer {
                     let to = spot(&a["target"]).ok_or("the point is missing")?;
                     w.last = Some(to);
                     go(to, false);
-                    if can_front_mouse(window, to, self.own_input) {
+                    if can_front_mouse(share, window, to, self.own_input) {
                         if let Some((orig, placed)) = self.restore_cursor.take() { quiet::restore_cursor(orig, placed); }
                         self.used_front = true;
                         quiet::front_hover(to).map(|(restore, tick)| { self.restore_cursor = restore; self.own_input = tick; })
@@ -925,7 +927,7 @@ impl Computer {
                     let at = spot(&a["target"]).ok_or("the point is missing")?;
                     w.last = Some(at);
                     go(at, false);
-                    if can_front_mouse(window, at, self.own_input) {
+                    if can_front_mouse(share, window, at, self.own_input) {
                         if let Some((orig, placed)) = self.restore_cursor.take() { quiet::restore_cursor(orig, placed); }
                         self.used_front = true;
                         quiet::front_wheel(at, a["direction"].as_str().unwrap_or("down"), a["amount"].as_i64().unwrap_or(5) as i32).map(|tick| { self.own_input = tick; })
@@ -978,12 +980,16 @@ impl Computer {
             return "";
         }
         // Once a click has worked in a program, one that changes nothing is a miss and not the wrong way.
-        if self.dull.2 < 2 || self.ways.contains_key(&w.program) { return ""; }
+        if self.dull.2 < 2 || self.ways.get(&w.program).is_some_and(|w| *w != Way::Real) { return ""; }
         let Some(way) = w.way.next() else { return "" };
+        if way != allowed(way, pointer::choice(&self.folder).share) { self.dull.2 = 0; return KEEPS; }
         (w.way, self.dull.2) = (way, 0);
         if way == Way::Real { BORROWS } else { "That window took no notice of your clicks, so Tephra sends them in another way from now on. Try the same again. " }
     }
 }
+/// The way a program may be used: never with the user's mouse, unless they share it.
+fn allowed(way: Way, share: bool) -> Way { if way == Way::Real && !share { Way::Held } else { way } }
+const KEEPS: &str = "This program may take only the user's real mouse, which the user keeps for themselves. Try its keys. If those do not do it either, tell the user that they can turn on \"Share my mouse\" in Tephra's Settings under \"Use this PC\". ";
 const BORROWS: &str = "This program takes only the user's real mouse, so Tephra borrows that for a moment at each action. Use steps to do several at once. ";
 /// Every so many pixels of a picture.
 fn thin(from: &[u8], wide: usize, high: usize, to_wide: usize, to_high: usize) -> Vec<u8> {
@@ -1221,6 +1227,9 @@ impl Computer {
     /// Several at once cost the controller a single picture of the desktop, which takes it longer than most actions.
     fn carry_all(&mut self, actions: &[Value]) -> Result<String, String> { self.carry_all_wait(actions, true) }
     fn carry_all_wait(&mut self, actions: &[Value], wait: bool) -> Result<String, String> {
+        let share = pointer::choice(&self.folder).share;
+        // The user may have turned sharing off since.
+        if let Some(w) = self.work.as_mut() { w.way = allowed(w.way, share); }
         match self.work.as_ref().map(|w| w.way) { None => self.really(actions), Some(Way::Real) => self.borrowing(actions), Some(_) => self.quietly(actions, wait) }
     }
     /// With the real mouse and keyboard, through the controller.
@@ -1580,14 +1589,14 @@ impl Computer {
         let seen = self.rounds.before(&act, window, &shows);
         let words = seen.words(name == "click");
         // What the program itself says is at the point, for a model that wants to know, or whose clicks do nothing.
-        let point = if name == "move" || name == "click" && !words.is_empty() { self.point(a, "x", "y").ok() } else { None };
+        let point = if name == "move" || name == "click" && !words.is_empty() && seen.aims() { self.point(a, "x", "y").ok() } else { None };
         let there = |me: &Self| point.and_then(|p| {
             let (x, y) = (p["point"]["x"].as_f64()? as i32, p["point"]["y"].as_f64()? as i32);
             ask::at(me.work.as_ref().map_or_else(|| root(x, y), |w| under(w.window, (x, y))), x, y)
         }).map(|t| format!("At that point is: {t}. ")).unwrap_or_default();
         if seen.enough() {
             let now = self.show(&format!("Nothing was done. {}{words}Do something else first. ", there(self)))?;
-            return self.closer(now, name == "click", a);
+            return self.closer(now, name == "click" && seen.aims(), a);
         }
         let before = (window, shows);
         self.pre_glance = Some(before.clone());
@@ -1604,7 +1613,7 @@ impl Computer {
             else { "Repeating this is toggling it back and forth: the window now looks just as it did 2 actions ago. " }
         } else { "" };
         // One close-up may be there already.
-        if name == "click" && (!words.is_empty() || toggled) && done.as_array().is_some_and(|d| d.len() < 3) { done = self.closer(done, true, a)?; }
+        if name == "click" && (!words.is_empty() && seen.aims() || toggled) && done.as_array().is_some_and(|d| d.len() < 3) { done = self.closer(done, true, a)?; }
         if !words.is_empty() || !there.is_empty() || !toggle.is_empty() { done[1]["text"] = json!(there + &words + toggle + done[1]["text"].as_str().unwrap_or_default()); }
         Ok(done)
     }
@@ -1855,6 +1864,25 @@ mod tests {
         assert!(settle_after_chunk(&[click.clone(), ty], 1));
         assert!(settle_after_chunk(&[click.clone(), pr], 1));
         assert!(settle_after_chunk(&[click], 1));
+    }
+    /// With sharing off, neither the window in front nor a program that wants the real mouse gets it.
+    #[test]
+    fn the_users_mouse_is_theirs_unless_they_share_it() {
+        use super::{allowed, can_front_mouse, front, quiet::Way};
+        for w in [Way::Plain, Way::Held, Way::Real] {
+            assert!(allowed(w, false) != Way::Real);
+            assert_eq!(allowed(w, true), w);
+        }
+        let window = front();
+        let r = super::place(window);
+        assert!(!can_front_mouse(false, window, (r[0] + r[2] / 2, r[1] + r[3] / 2), None));
+        // Every call that moves it stands behind that question.
+        let code = include_str!("computer.rs").split("#[cfg(test)]").next().unwrap();
+        let lines: Vec<&str> = code.lines().collect();
+        let moves: Vec<usize> = (0..lines.len()).filter(|n| lines[*n].contains("quiet::front_")).collect();
+        assert_eq!(moves.len(), 4);
+        for n in moves { assert!(lines[n - 4..n].iter().any(|l| l.contains("can_front_mouse(share,")), "line {} moves the user's mouse unasked", n + 1); }
+        assert!(!pointer::Choice::default().share);
     }
     #[test]
     fn user_active_only_when_front_inside_and_recent() {

@@ -194,9 +194,10 @@ function OwnMouse() {
   );
   return (
     <div class="card">
-      <Toggle name="A mouse of its own" hint="The model works in one window, also behind others, and you keep your mouse and keyboard. Off, it uses yours. Some programs, such as Paint, take only yours." on={p().own} set={(v) => change("pointer", "own", v)} />
+      <Toggle name="A mouse of its own" hint="The model works in one window, also behind others, and you keep your mouse and keyboard. Off, it uses yours." on={p().own} set={(v) => change("pointer", "own", v)} />
       <Show when={p().own}>
         <Toggle name="Go on when minimized" hint="Minimize the window it works in, and it goes on unseen. Click it in the taskbar to bring it back. Off, it waits until the window is open again." on={p().unseen} set={(v) => change("pointer", "unseen", v)} />
+        <Toggle name="Share my mouse" hint="For playing or working in the same window together. While that window is in front and your hand is still, the model clicks with your mouse and puts it back. Some programs, such as Paint, need this. Off, your mouse is never moved." on={p().share} set={(v) => change("pointer", "share", v)} />
         <Toggle name="Show its cursor in apps" hint="Where the model is in its window. Off, it works just the same and nothing is drawn." on={p().show} set={(v) => change("pointer", "show", v)} />
         <Show when={p().show}>
           <Color name="Cursor color" key="color" />

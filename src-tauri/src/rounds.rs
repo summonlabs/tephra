@@ -12,6 +12,10 @@ const ENOUGH: usize = 5;
 /// So many actions in a row changed nothing, and so many times the window came back to a state.
 const NOTHING: usize = 4;
 const BACK: usize = 3;
+/// So many times something was opened, used and left again without a trace before it is no longer opened.
+const VAIN: usize = 3;
+/// Two looks of one place, such as a shop whose sign blinks, differ in no more patches than this.
+const PLACE: usize = ACROSS * DOWN / 12;
 /// After such a pause it may well be worth another try.
 const LONG_AGO: Duration = Duration::from_secs(60);
 /// So many actions are kept.
@@ -54,15 +58,28 @@ struct Step { window: usize, act: Act, state: Vec<u8>, at: Instant }
 /// How often the action about to be done was done in this state, how many actions in a row left it as it is, and how often
 /// the window left it and came back.
 #[derive(Default, Debug, PartialEq, Clone, Copy)]
-pub struct Seen { again: usize, nothing: usize, back: usize }
+pub struct Seen {
+    again: usize, nothing: usize, back: usize,
+    /// Whether the action did something each time, so that nothing is wrong with where it is aimed.
+    works: bool,
+    /// How often it led somewhere else and the window came back from there unchanged, and how often of those that was
+    /// another place, in which something the model did had no effect. Counted only on the way in, so that the way out is never closed.
+    trips: usize, vain: usize,
+    /// Whether the model was told so before. It is never stopped without that.
+    told: bool,
+}
 impl Seen {
-    pub fn enough(&self) -> bool { self.again >= ENOUGH }
+    pub fn enough(&self) -> bool { self.vain >= VAIN && self.told || self.trips >= ENOUGH || self.again >= ENOUGH && !self.works }
+    /// Whether a close-up of the point can help.
+    pub fn aims(&self) -> bool { !(self.works && self.again >= TOLD) }
     /// What the model is told, if anything.
     pub fn words(&self, click: bool) -> String {
         const AIM: &str = "The second picture shows with a cross where the click went. If what you mean is not under the cross, your point is wrong: read it again from the first picture. If it is, ";
         const WHY: &str = "something you take for granted is wrong, or a limit is reached, such as how many things can be chosen at once. ";
         let why = if click { format!("{AIM}{WHY}") } else { format!("Perhaps {WHY}") };
-        if self.again >= TOLD { format!("You have tried this {} times before in exactly this state, and the window always came back to it. {why}", self.again) }
+        if self.vain >= TOLD { format!("You have opened this {} times, tried things there and come back, and each time everything here was exactly as before. Nothing you do there takes hold. It may be only for viewing, or this may not be the moment for it. Stop opening it: go on with something else, and come back to it only when something has changed. ", self.vain) }
+        else if self.again >= TOLD && self.works { format!("You are going in a circle: this has worked {} times from exactly this state, and the window always came back to it. Your aim is right, but this way does not lead to what you want. Leave it and go on with something else. ", self.again) }
+        else if self.again >= TOLD { format!("You have tried this {} times before in exactly this state, and the window always came back to it. {why}", self.again) }
         else if self.nothing >= NOTHING { format!("Your last {} actions changed nothing in this window. {why}", self.nothing) }
         else if self.back >= BACK { format!("Your steps keep undoing each other: the window came back to exactly this state {} times. {why}", self.back) }
         else { String::new() }
@@ -76,6 +93,8 @@ pub struct Rounds {
     after: Option<(usize, Vec<u8>)>,
     /// What moved in the last pauses, in which nothing was done.
     pauses: VecDeque<Vec<bool>>,
+    /// The way in that the model was last told to leave.
+    told: Option<(usize, Act)>,
 }
 impl Rounds {
     fn alone(&self) -> Vec<bool> { (0..ACROSS * DOWN).map(|n| self.pauses.iter().filter(|p| p[n]).count() >= 2).collect() }
@@ -125,7 +144,37 @@ impl Rounds {
         // Looking at what is somewhere is not meant to change anything.
         let looks = |a: &Act| a.name == "move";
         let nothing = if looks(act) { 0 } else { self.past.iter().rev().take(nothing).filter(|s| !looks(&s.act)).count() };
-        let seen = Seen { again: if fresh { (0..same.len()).filter(|n| tried(*n)).count() } else { 0 }, nothing, back: if looks(act) { 0 } else { back } };
+        let times: Vec<usize> = if fresh { (0..same.len()).filter(|n| tried(*n)).collect() } else { vec![] };
+        let left = |n: usize| same.get(n + 1).is_some_and(|s| !s);
+        let (mut trips, mut vain) = (0, 0);
+        for n in times.iter().copied().filter(|n| left(*n) && !looks(act)) {
+            let there = &self.past[n + 1];
+            // The place known first is where the model comes from.
+            let known = |state: &[u8], roam: usize| self.past.iter().position(|s| s.window == window && Self::matches(&s.state, state, &alone, roam));
+            let (here, away) = ((known(&now, PLACE), known(&now, roam)), (known(&there.state, PLACE), known(&there.state, roam)));
+            if there.window != window || here > away { continue; }
+            let end = (n + 1..same.len()).find(|m| same[*m]).unwrap_or(same.len());
+            trips += 1;
+            // It was another place, and something done there had no effect. The last action there is the way back.
+            let same_place = Self::matches(&self.past[n].state, &there.state, &alone, PLACE);
+            let dead = |m: usize| !looks(&self.past[m].act) && Self::matches(&self.past[m].state, &self.past[m + 1].state, &alone, roam);
+            if !same_place && (n + 1..end.saturating_sub(1)).any(dead) { vain += 1; }
+        }
+        let works = !times.is_empty() && times.iter().all(|n| left(*n));
+        // What moves by itself is left out above, and that may be a clock, a balance or a counter. A light that blinks comes
+        // back to a look it had. Something never seen here before is news, and the model gets on.
+        let news = works && {
+            let mut new = vec![true; ACROSS * DOWN];
+            for s in self.past.iter().filter(|s| s.window == window) {
+                let d = differ(&s.state, &now);
+                if d.iter().zip(&alone).filter(|(d, a)| **d && !**a).count() <= PLACE { for (n, d) in new.iter_mut().zip(d) { *n &= d; } }
+            }
+            new.contains(&true)
+        };
+        if news { (trips, vain) = (0, 0); }
+        let seen = Seen { again: if news { 0 } else { times.len() }, nothing, back: if looks(act) { 0 } else { back }, works, trips, vain,
+            told: self.told.as_ref().is_some_and(|(w, a)| *w == window && a.like(act)) };
+        if vain >= TOLD { self.told = Some((window, act.clone())); }
         if !seen.enough() {
             self.past.push_back(Step { window, act: act.clone(), state: now, at: Instant::now() });
             if self.past.len() > KEPT { self.past.pop_front(); }
@@ -190,7 +239,109 @@ mod tests {
         let acts: Vec<Act> = (0..40).map(|n| act("click", 0.1 + (n % 5) as f64 * 0.15, 0.5)).collect();
         let seen = play(&acts, |n| vec![100 + (n + 1) % 5]);
         let stopped = seen.iter().position(Seen::enough);
-        assert!(stopped.is_some_and(|n| (20..35).contains(&n)) && seen.iter().any(|s| s.words(false).contains("exactly this state") && !s.enough()), "{seen:?}");
+        assert!(stopped.is_some_and(|n| (20..35).contains(&n)) && seen.iter().any(|s| s.words(false).contains("going in a circle") && !s.enough()), "{seen:?}");
+    }
+    /// Opens something, tries `inside` things there that do nothing, and goes back, again and again. The place it comes from
+    /// has a sign that blinks between two looks if `sign`.
+    fn trips(inside: usize, rounds: usize, sign: bool, change: impl Fn(usize) -> bool) -> Vec<(String, Seen)> {
+        let (mut r, mut tick, mut all, mut extra) = (Rounds::default(), 0, vec![], vec![]);
+        let away: Vec<usize> = (200..290).collect();
+        for n in 0..rounds {
+            let home = |extra: &[usize], n: usize| { let mut h: Vec<usize> = (100..130).collect(); h.extend(extra); if sign && n % 2 == 1 { h.extend(140..160); } h };
+            let mut list = vec![(act("click", 0.86, 0.79), home(&extra, n), away.clone())];
+            for k in 0..inside { list.push((act("click", 0.2 + (n + k) as f64 % 6.0 * 0.1, 0.6), away.clone(), away.clone())); }
+            if change(n) { extra.push(300 + n); }
+            list.push((act("click", 0.5, 0.87), away.clone(), home(&extra, n + 1)));
+            let last = list.len() - 1;
+            for (k, (a, from, to)) in list.into_iter().enumerate() {
+                tick += 1;
+                let seen = r.before(&a, 1, &shows(&from, tick));
+                all.push((if k == 0 { "in" } else if k == last { "out" } else { "there" }.to_string(), seen));
+                if k == 0 && seen.enough() { return all; }
+                tick += 1;
+                r.after(1, &shows(&to, tick));
+            }
+        }
+        all
+    }
+    #[test]
+    fn a_place_where_nothing_takes_hold_is_closed_and_the_way_out_never() {
+        for sign in [false, true] {
+            let all = trips(2, 12, sign, |_| false);
+            let ins: Vec<&Seen> = all.iter().filter(|a| a.0 == "in").map(|a| &a.1).collect();
+            assert!(ins.last().unwrap().enough() && ins.len() <= if sign { 8 } else { 5 }, "{sign} {ins:?}");
+            assert!(ins.iter().any(|s| !s.enough() && s.words(true).contains("only for viewing") && !s.aims()), "{ins:?}");
+            assert!(all.iter().filter(|a| a.0 == "out").all(|a| !a.1.enough() && !a.1.words(true).contains("opened this")), "{all:?}");
+        }
+        // Going in and out without doing anything there may be a look at something. It takes longer until that is stopped.
+        let look = trips(0, 12, false, |_| false);
+        let ins = look.iter().filter(|a| a.0 == "in").count();
+        assert!((6..=8).contains(&ins) && look.iter().filter(|a| a.0 == "out").all(|a| !a.1.enough()), "{ins} {look:?}");
+    }
+    /// A list whose first item is opened, `there` that is used, and the way back, `rounds` times.
+    fn visits(there: &[(&str, Vec<usize>)], rounds: usize) -> Vec<Seen> {
+        let (list, page): (Vec<usize>, Vec<usize>) = ((64..100).collect(), (200..280).collect());
+        let (mut acts, mut after) = (vec![], vec![]);
+        for _ in 0..rounds {
+            acts.push(act("click", 0.2, 0.3)); after.push(page.clone());
+            for (n, (name, more)) in there.iter().enumerate() { acts.push(act(name, 0.4 + n as f64 * 0.1, 0.6)); after.push(page.iter().chain(more).copied().collect()); }
+            acts.push(act("press escape", 0.0, 0.0)); after.push(list.clone());
+        }
+        let mut r = Rounds::default();
+        let (mut now, mut tick) = (list.clone(), 0);
+        acts.iter().zip(after).map(|(a, then)| {
+            tick += 1; let seen = r.before(a, 1, &shows(&now, tick));
+            now = then;
+            tick += 1; r.after(1, &shows(&now, tick)); seen
+        }).collect()
+    }
+    #[test]
+    fn a_locked_page_is_told_from_one_that_is_read_or_filled_in() {
+        // Switches that do not move.
+        let locked = visits(&[("click", vec![]), ("click", vec![])], 5);
+        assert!(locked.iter().any(|s| s.words(true).contains("only for viewing")) && locked.iter().any(Seen::enough), "{locked:?}");
+        // Scrolled through and closed, or a field filled in and thrown away: everything answers.
+        for used in [[("scroll down", vec![300]), ("scroll down", vec![301])], [("click", vec![310]), ("type a", vec![310, 311])]] {
+            let seen = visits(&used, 4);
+            assert!(!seen.iter().any(|s| s.enough() || s.words(true).contains("only for viewing")), "{seen:?}");
+        }
+    }
+    #[test]
+    fn a_balance_that_goes_on_is_progress() {
+        // A place is opened, something there does nothing, and back. Only a number at the edge is another one each time, and
+        // it also moves while nothing is done.
+        let run = |goes_on: bool| {
+            let (mut r, mut tick, mut all) = (Rounds::default(), 0usize, vec![]);
+            let show = |place: usize, tick: usize| {
+                let mut p = shows(&(place..place + 60).collect::<Vec<_>>(), 0);
+                let light = if goes_on { 20 + (tick * 4) as u8 } else { 60 + (tick % 2 * 90) as u8 };
+                for y in 0..28 { for x in 0..28 { let i = ((510 + y) * WIDE + 900 + x) * 4; p[i..i + 4].fill(light); } }
+                p
+            };
+            for _ in 0..7 { for (a, from, to) in [(act("click", 0.8, 0.8), 100, 300), (act("click", 0.3, 0.6), 300, 300), (act("click", 0.5, 0.9), 300, 100)] {
+                all.push(r.before(&a, 1, &show(from, tick)));
+                tick += if goes_on { 1 } else { 3 };
+                r.after(1, &show(to, tick));
+                tick += if goes_on { 2 } else { 1 };
+            } }
+            all
+        };
+        let told = |all: &[Seen]| all.iter().any(|s| s.enough() || s.words(true).contains("only for viewing"));
+        assert!(!told(&run(true)), "{:?}", run(true));
+        assert!(told(&run(false)), "a light that blinks hides nothing: {:?}", run(false));
+    }
+    #[test]
+    fn marking_things_in_one_place_is_no_visit() {
+        // Rows of a list are marked and unmarked.
+        let acts: Vec<Act> = (0..16).map(|n| act("click", 0.2 + (n % 4 / 2) as f64 * 0.3, 0.4)).collect();
+        let seen = play(&acts, |n| [vec![200], vec![200], vec![200, 210], vec![]][n % 4].clone());
+        assert!(!seen.iter().any(|s| s.words(true).contains("only for viewing")), "{seen:?}");
+    }
+    #[test]
+    fn a_place_that_leaves_something_behind_stays_open() {
+        // One more thing in the list each time.
+        let all = trips(2, 12, false, |_| true);
+        assert!(all.iter().filter(|a| a.0 == "in").all(|a| !a.1.enough() && a.1.words(true).is_empty()), "{all:?}");
     }
     #[test]
     fn steps_that_undo_each_other_are_told() {
