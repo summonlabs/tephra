@@ -130,6 +130,8 @@ pub fn forget_answers(folder: &Path) { for p in answers(folder) { let _ = fs::re
 
 /// Stands after every picture; the relay knows them by it.
 pub const IN_FRONT: &str = "Window in front, which gets the keys:";
+/// Stands in the line under every close-up.
+pub const CLOSE_UP: &str = "is a close-up of the same screen around your last click";
 /// The longest side of a picture for the model. Points come back in its pixels.
 /// Measured on Muse Glimmer: at 1600 it hits more small buttons than at 1920 and reads the picture a quarter faster.
 const LONGEST: u32 = 1600;
@@ -1562,7 +1564,7 @@ impl Computer {
         JpegEncoder::new_with_quality(&mut jpeg, 88).encode_image(&near).map_err(text)?;
         let list = done.as_array_mut().ok_or("the picture is missing")?;
         list.push(json!({ "type": "image", "mimeType": "image/jpeg", "data": BASE64_STANDARD.encode(jpeg) }));
-        list.push(json!({ "type": "text", "text": format!("The second picture is a close-up of the same screen around your last click, {} times as large. The cross marks the point that was clicked. The numbers on its edges are the ones of the first picture, so the right place of a thing can be read from them. If the cross is already on what you meant to click, something else is stopping it, such as a limit, a prerequisite, or another control being needed.", closeup::LARGER) }));
+        list.push(json!({ "type": "text", "text": format!("The second picture {CLOSE_UP}, {} times as large. The cross marks the point that was clicked. The numbers on its edges are the ones of the first picture, so the right place of a thing can be read from them. If the cross is already on what you meant to click, something else is stopping it, such as a limit, a prerequisite, or another control being needed.", closeup::LARGER) }));
         Ok(done)
     }
 

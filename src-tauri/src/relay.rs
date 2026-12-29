@@ -159,8 +159,8 @@ static ANSWERS: Mutex<BTreeMap<String, Vec<Value>>> = Mutex::new(BTreeMap::new()
 /// The answers that were added to the output of a call, oldest first. Codex does not know of them, so they have to be
 /// added again to every later request, or the start of the prompt would change.
 static ADDED: Mutex<Vec<(String, Vec<Value>)>> = Mutex::new(vec![]);
-/// Pictures held for that. More than a session ever keeps, and about 40 MB.
-const HELD: usize = 64;
+/// Pictures held for that. More than a session ever keeps, which is 60 and a close-up with each, and about 80 MB.
+const HELD: usize = 128;
 
 /// Takes note of an answer of the screen tools in what Codex reports.
 pub fn note(line: &str, folder: &Path) {
@@ -232,31 +232,38 @@ const SCREEN: usize = 2000;
 ///
 /// A model that uses the PC gets a picture after every step, and would have to compact after some forty of them. Once
 /// they fill six tenths of the room, all but the last quarter go at once. Which ones go depends only on how many there
-/// are, so between two clearings the start of the prompt stays the same. True if the request was changed.
+/// are, so between two clearings the start of the prompt stays the same. A close-up goes with the picture before it.
+/// True if the request was changed.
 fn forget_pictures(request: &mut Value, room: usize) -> bool {
     let Some(items) = request["input"].as_array_mut() else { return false };
-    let mut screens: Vec<&mut Value> = vec![];
-    let mut passed = false;
+    let mut screens: Vec<Vec<&mut Value>> = vec![];
+    let mut changed = false;
     for parts in items.iter_mut().filter_map(|i| i.get_mut("output")).filter_map(Value::as_array_mut) {
         // Other pictures, such as ones the user asked it to look at, have no such line after them.
-        let shows: Vec<bool> = (0..parts.len())
-            .map(|n| parts[n]["type"] == "input_image" && parts.get(n + 1).and_then(|t| t["text"].as_str()).is_some_and(|t| t.contains(crate::computer::IN_FRONT)))
-            .collect();
-        let mut shown: Vec<&mut Value> = parts.iter_mut().zip(shows).filter(|(_, s)| *s).map(|(p, _)| p).collect();
+        let says = |n: usize, what: &str| parts[n]["type"] == "input_image" && parts.get(n + 1).and_then(|t| t["text"].as_str()).is_some_and(|t| t.contains(what));
+        let kinds: Vec<(bool, bool)> = (0..parts.len()).map(|n| (says(n, crate::computer::IN_FRONT), says(n, crate::computer::CLOSE_UP))).collect();
+        let mut shown: Vec<Vec<&mut Value>> = vec![];
+        for (p, (screen, near)) in parts.iter_mut().zip(kinds) {
+            if screen { shown.push(vec![p]); } else if let (true, Some(with)) = (near, shown.last_mut()) { with.push(p); }
+        }
         let Some(last) = shown.pop() else { continue };
-        for p in shown {
-            *p = serde_json::json!({"type": "input_text", "text": "[a step on the way; the last picture shows how it ended]"});
-            passed = true;
+        for p in shown.into_iter().flatten() {
+            *p = json!({"type": "input_text", "text": "[a step on the way; the last picture shows how it ended]"});
+            changed = true;
         }
         screens.push(last);
     }
     let most = (room * 6 / 10 / SCREEN).clamp(8, 60);
     let step = most - most / 4;
     let old = if room == 0 { 0 } else { screens.len().saturating_sub(most).div_ceil(step) * step };
-    for (n, p) in screens.into_iter().enumerate() {
-        if n < old || p["image_url"] == "" { *p = json!({"type": "input_text", "text": "[an older picture of the screen, no longer kept]"}); }
+    let gone = || json!({"type": "input_text", "text": "[an older picture of the screen, no longer kept]"});
+    for p in screens.into_iter().take(old).flatten() { *p = gone(); }
+    // Whatever was let go is never sent as a picture: Basalt refuses the whole request for one without an address.
+    for p in items.iter_mut().filter_map(|i| i.get_mut("output")).filter_map(Value::as_array_mut).flatten().filter(|p| p["type"] == "input_image" && p["image_url"] == "") {
+        *p = gone();
+        changed = true;
     }
-    passed || old > 0
+    changed || old > 0
 }
 
 /// Tools stand at the start of a prompt, so a compaction without them would make Basalt read the whole session again.
@@ -493,7 +500,10 @@ mod tests {
         // What Codex reports, with the picture cut in the middle, and the whole answer in the file of the screen tools.
         let act = |session: &str, n: usize| {
             let data = format!("{}{n:04}{}", "A".repeat(1000), "B".repeat(3000));
-            std::fs::write(folder.join("answer-1.json"), json!([{"type": "image", "mimeType": "image/jpeg", "data": data}, {"type": "text", "text": line(n)}]).to_string()).unwrap();
+            let mut whole = json!([{"type": "image", "mimeType": "image/jpeg", "data": data}, {"type": "text", "text": line(n)}]);
+            // The long session gets a close-up with every picture.
+            if session == "long" { whole.as_array_mut().unwrap().extend([json!({"type": "image", "mimeType": "image/jpeg", "data": format!("near{n}")}), json!({"type": "text", "text": format!("The second picture {}", crate::computer::CLOSE_UP)})]); }
+            std::fs::write(folder.join("answer-1.json"), whole.to_string()).unwrap();
             let cut = json!({"content": [{"type": "image", "mimeType": "image/jpeg", "data": format!("{}…2000 chars truncated…{}", &data[..1500], &data[3500..])}, {"type": "text", "text": line(n)}]}).to_string();
             note(&json!({"method": "item/completed", "params": {"threadId": session, "item": {"type": "mcpToolCall", "server": "computer", "result": {"content": [{"type": "text", "text": cut}]}}}}).to_string(), &folder);
             format!("data:image/jpeg;base64,{data}")

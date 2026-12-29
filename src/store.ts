@@ -136,7 +136,8 @@ function onEvent(method: string, p: any, id?: number | string) {
   }
   if (method === "serverRequest/resolved") return set("approvals", (a) => a.filter((x) => x.id !== p.requestId));
   if (method === "mcpServer/startupStatus/updated" && p.name === "computer") {
-    if (p.status !== "starting") { hands.set(p.threadId, p.status === "ready"); for (const f of waitingForHands.splice(0)) f(); }
+    if (p.status === "starting") starting.add(p.threadId);
+    else { hands.set(p.threadId, p.status === "ready"); for (const f of waitingForHands.splice(0)) f(); }
     return;
   }
   const t = p?.threadId;
@@ -308,6 +309,7 @@ export async function connect() {
     if (!model) throw "Waiting for Basalt to finish loading a model.";
     set("restart", false);
     hands.clear();
+    starting.clear();
     tools = seesImages(model) && (await invoke<boolean>("computer_ready").catch(() => false));
     await invoke("computer_switch", { on: settings.computer && tools });
     // A chat that was being read is read again below, so what the restart cuts off is no error.
@@ -550,12 +552,15 @@ async function forkHere(id: string, lastTurnId?: string) {
   await copyOf(id, lastTurnId ? { lastTurnId } : {}, title).catch((e) => set("sessions", id, "error", sentence(e)));
 }
 
+/** True from the press of Send until the model has the message. Going back to an earlier message has to wait for that. */
+export const sending = () => !!current()?.items.some((i) => i.local);
+
 /** The session as it was before the last step back, to return to until the new one gets a message. */
 const [rewound, setRewound] = createSignal<{ now: string; before: string } | null>(null);
 /** In a browser the window says whether there is one. */
 const [undo, setUndo] = createSignal(false);
 export { setUndo };
-export const canUndoEdit = () => (WEB ? undo() : !!rewound() && rewound()!.now === state.active && !current()?.turn);
+export const canUndoEdit = () => (WEB ? undo() : !!rewound() && rewound()!.now === state.active && !current()?.turn && !sending());
 
 /** Goes back to before a message and puts it in the message box. Files stay as they are. */
 async function editHere(id: string, item: Item) {
@@ -712,15 +717,26 @@ const stamp = () => {
 
 /** Whether the screen tools of a session started. Without them a model writes its own clumsy ones, so nothing is sent then. */
 const hands = new Map<string, boolean>();
+const starting = new Set<string>();
 const waitingForHands: (() => void)[] = [];
-async function haveHands(id: string) {
+/** In a copy of a chat, such as the one an edit makes, Codex starts the tools only when they are used. It never says that
+ * they are ready there, but it lists them. */
+const listsHands = (id: string): Promise<boolean> => engine.request("mcpServerStatus/list", { threadId: id })
+  .then((r) => r.data.some((s: any) => s.name === "computer" && Object.keys(s.tools ?? {}).length > 0), () => false);
+async function haveHands(id: string, again = false): Promise<void> {
   if (!settings.computer || !hasTools()) return;
-  for (const end = Date.now() + 20_000; !hands.has(id) && Date.now() < end;)
-    await new Promise<void>((r) => { waitingForHands.push(r); setTimeout(r, 500); });
-  if (hands.get(id)) return;
+  for (const end = Date.now() + 20_000; !hands.has(id) && state.sessions[id] && Date.now() < end;) {
+    if (!starting.has(id) && (await listsHands(id)) && !starting.has(id)) hands.set(id, true);
+    else if (!hands.has(id)) await new Promise<void>((r) => { waitingForHands.push(r); setTimeout(r, 500); });
+  }
+  if (!state.sessions[id] || hands.get(id)) return;
   hands.delete(id);
-  restartSoon();
-  throw "The screen tools did not start, so nothing was sent. Tephra is starting them again; send it once more in a few seconds.";
+  // A restart brings them back. The message waits for it and then goes out by itself.
+  if (!again && idle() && state.active === id) {
+    await connect();
+    if (state.phase === "ready" && state.sessions[id]?.loaded) return haveHands(id, true);
+  } else restartSoon();
+  throw "The screen tools did not start, so nothing was sent.";
 }
 
 const inputOf = (text: string, images: string[]) => [...images.map((url) => ({ type: "image", url })), ...(text ? [{ type: "text", text, text_elements: [] }] : [])];
@@ -756,10 +772,14 @@ async function submitHere(text: string, images: string[] = []) {
   try {
     if (!s.turn) { await loading.get(id); await haveHands(id); }
   } catch (e) {
+    if (!state.sessions[id]) return;
+    // The words go back into the box only where they were typed. In a chat that is no longer open they stay as not sent.
+    if (state.active !== id) return void set("sessions", id, { error: sentence(e), items: state.sessions[id].items.map((i) => (i.local ? { ...i, local: false, failed: true } : i)) });
     unshow(id);
     if (made) removeHere(id);
     throw e;
   }
+  if (!state.sessions[id]) return;
   stopCheck(s.id);
   rounds.delete(s.id);
   await send(s.id, text, images, true);
