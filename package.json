@@ -1,7 +1,7 @@
 {
   "name": "tephra",
   "private": true,
-  "version": "2.7.5",
+  "version": "2.7.7",
   "license": "MIT",
   "type": "module",
   "scripts": {

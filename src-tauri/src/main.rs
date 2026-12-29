@@ -39,7 +39,12 @@ fn main() {
     // It also does so before every command, to ask whether the command may run.
     if std::env::args().nth(1).as_deref() == Some("--guard") { return guard::serve(); }
     let context = tauri::generate_context!();
-    if tray::wake(&context.config().identifier) || admin::hand_over() {
+    let id = context.config().identifier.clone();
+    // The live version may run beside the installed one.
+    let alone = !cfg!(debug_assertions);
+    // A restart by Tephra itself waits for the last copy to be gone. Who runs it is settled before the name is taken.
+    admin::wait_for_last();
+    if (alone && tray::wake(&id)) || admin::hand_over() || (alone && !tray::claim(&id)) {
         return;
     }
     tauri::Builder::default()
@@ -61,6 +66,7 @@ fn main() {
                 }
             }
             links::allow_microphone(app);
+            tray::listen(app.handle().clone());
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -126,6 +132,7 @@ fn main() {
         .expect("Tephra could not start")
         .run(|app, event| {
             if let RunEvent::Exit = event {
+                tray::release();
                 let engine = app.state::<codex::Engine>();
                 engine.stop("main");
                 engine.stop("trial");

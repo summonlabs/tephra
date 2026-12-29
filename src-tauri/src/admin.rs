@@ -60,10 +60,9 @@ pub fn run_as_admin(program: &str, with: &str) -> bool {
     done as isize > 32
 }
 
-/// Called before the window opens. True if another copy takes over, as administrator.
-pub fn hand_over() -> bool {
-    // The choice belongs to the installed Tephra, not to one being worked on.
-    if cfg!(debug_assertions) { return false; }
+/// Called first. After Tephra restarted itself, this waits for the copy before it.
+pub fn wait_for_last() {
+    if cfg!(debug_assertions) { return; }
     // Two copies with different rights cannot share the window's data, so this one waits for the last to be gone.
     if let Some(last) = file("restart") {
         let id = fs::read_to_string(&last).ok().and_then(|s| s.trim().parse::<u32>().ok());
@@ -76,7 +75,12 @@ pub fn hand_over() -> bool {
             std::thread::sleep(Duration::from_millis(1200));
         }
     }
-    file("admin").is_some_and(|f| f.exists()) && !is_admin() && start(true)
+}
+
+/// Called before the window opens. True if another copy takes over, as administrator.
+pub fn hand_over() -> bool {
+    // The choice belongs to the installed Tephra, not to one being worked on.
+    !cfg!(debug_assertions) && file("admin").is_some_and(|f| f.exists()) && !is_admin() && start(true)
 }
 
 #[tauri::command]

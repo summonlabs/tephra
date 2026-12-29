@@ -4189,7 +4189,7 @@ dependencies = [
 
 [[package]]
 name = "tephra"
-version = "2.7.5"
+version = "2.7.7"
 dependencies = [
  "base64 0.23.1",
  "chacha20poly1305",

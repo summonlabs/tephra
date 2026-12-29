@@ -397,8 +397,9 @@ pub(crate) mod show {
             if aside && owner == std::process::id() {
                 own = MonitorFromWindow(front, MONITOR_DEFAULTTOPRIMARY);
                 front = *last as _;
-            } else if crate::windows::system(&crate::quiet::class(front as usize)) {
-                // The desktop covers the whole screen, and would pass for a game that does.
+            } else if crate::windows::system(&crate::quiet::class(front as usize)) || crate::quiet::class(front as usize) == crate::quiet::ASIDE {
+                // The desktop covers the whole screen, and would pass for a game that does. The other one is there for a moment
+                // while the model clicks.
                 front = *last as _;
             } else if !front.is_null() { *last = front as isize; }
             let used = MonitorFromWindow(front, MONITOR_DEFAULTTOPRIMARY);

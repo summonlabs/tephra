@@ -169,7 +169,7 @@ struct Seen { screen: usize, x: f64, y: f64, width: f64, height: f64, scale: f64
 type Answer = Result<Value, Fault>;
 /// The window the model works in by itself, while the user goes on with their own mouse and keyboard. `last` is where its
 /// mouse is, on the desktop.
-struct Work { window: usize, program: String, way: Way, last: Option<(i32, i32)>, game: bool }
+struct Work { window: usize, program: String, way: Way, last: Option<(i32, i32)>, game: bool, /** Whether it looks up the real mouse while it is in front. */ looks: bool }
 struct Computer {
     work: Option<Work>,
     /// How each program takes clicks from behind, as far as that is known.
@@ -204,6 +204,8 @@ struct Computer {
     rounds: Rounds,
     /// Holds the model's mouse still after a move, until the picture is taken.
     resting: Option<quiet::Resting>,
+    /// Keeps the model's window from following the user's mouse, until the picture is taken.
+    aside: Option<quiet::Aside>,
     /// Tick timestamp of Tephra's own last foreground SendInput so yield_to_user ignores it.
     own_input: Option<u32>,
     /// Pending cursor restore `(orig, placed)` after a foreground hover, restored after screenshot.
@@ -349,6 +351,8 @@ fn user_using(window: usize, own: Option<u32>) -> bool {
     if unsafe { GetCursorPos(&mut p) == 0 } { return false; }
     user_active(true, (p.x, p.y), place(window), user_idle_ms(own))
 }
+/// How long the user's hands have to rest before their window gives up the front for a click of the model.
+const RESTS: u32 = 300;
 fn can_front_mouse(share: bool, window: usize, pt: (i32, i32), own: Option<u32>) -> bool {
     share && front() == window
         && user_idle_ms(own) >= FRONT_MOUSE_IDLE_MS
@@ -778,7 +782,7 @@ impl Computer {
         let program = program(window);
         let known = self.ways.get(&program).copied().unwrap_or_else(|| quiet::guess(window));
         let way = allowed(known, pointer::choice(&self.folder).share);
-        self.work = Some(Work { window, program, way, last: None, game: pointer::game(window, &path_of(window)) });
+        self.work = Some(Work { window, program, way, last: None, game: pointer::game(window, &path_of(window)), looks: pointer::game(window, &path_of(window)) });
         (self.seen, self.dull, self.settle, self.restless) = (None, (0.0, 0.0, 0), Settle::new(960), 0);
         self.show(&format!("{note}You work in {} by yourself now, with your own mouse. {}", title(window), if way == Way::Real { BORROWS } else if known == Way::Real { KEEPS } else { "" }))
     }
@@ -880,6 +884,15 @@ impl Computer {
         };
         let asked = SystemTime::now();
         let mut n = 0;
+        // A menu or another window that lies over it would close if the front changed.
+        let pointed: Vec<(i32, i32)> = actions.iter().filter_map(|a| [&a["from"], &a["to"], &a["target"]].into_iter().find_map(spot)).collect();
+        if w.looks && !share && !pointed.is_empty() && self.aside.is_none() && front() == window && pointed.iter().all(|p| under(window, *p) == window) {
+            // What the user types in that moment would be lost, so their hands have to rest first.
+            let began = Instant::now();
+            while user_idle_ms(self.own_input) < RESTS && began.elapsed() < Duration::from_secs(3) { sleep(Duration::from_millis(20)); }
+            self.aside = quiet::Aside::begin(window);
+            if let Some(a) = &self.aside { self.own_input = a.tick; }
+        }
         while n < actions.len() {
             if self.stopped.load(Ordering::Relaxed) { return Err("Stopped.".into()); }
             let a = &actions[n];
@@ -942,16 +955,19 @@ impl Computer {
                 "hotkey" => quiet::press(target, &a["keys"].as_array().into_iter().flatten().filter_map(Value::as_str).map(String::from).collect::<Vec<_>>(), Duration::from_millis(HOLD)),
                 other => Err(format!("{other} is not possible in a window of your own.")),
             };
-            if let Err(why) = done { return Ok(format!("It was not carried out: {why} ")); }
+            if let Err(why) = done { self.aside = None; return Ok(format!("It was not carried out: {why} ")); }
             n += 1;
             if n < actions.len() { sleep(GAP); }
         }
+        // After a click the user gets the front back at once. What shows under a mouse that only rests has to stay for the picture.
+        let rests = self.aside.is_some() && actions.last().is_some_and(|a| a["action"] == "move_pointer");
+        if !rests { self.aside = None; }
         if !wait {
             sleep(GAP);
             return Ok(String::new());
         }
         let end = Instant::now();
-        let least = if self.resting.is_some() || self.restore_cursor.is_some() { quiet::SHOWS } else { Duration::ZERO };
+        let least = if rests || self.resting.is_some() || self.restore_cursor.is_some() { quiet::SHOWS } else { Duration::ZERO };
         loop {
             let done = self.settled(end, asked);
             if done && (end.elapsed() >= least || self.stopped.load(Ordering::Relaxed) || spoke(&self.folder).is_some_and(|at| at > asked)) { break; }
@@ -977,6 +993,8 @@ impl Computer {
     fn learn(&mut self, answered: bool) -> &'static str {
         if self.used_front { return ""; }
         let Some(w) = self.work.as_mut() else { return "" };
+        // A click in front that did nothing may have gone to the user's mouse. The next one is kept apart from it.
+        if !answered && front() == w.window { w.looks = true; }
         if self.dull.2 == 0 {
             if (answered || self.rounds.warm()) && self.ways.insert(w.program.clone(), w.way) != Some(w.way) { save_ways(&self.folder, &self.ways); }
             return "";
@@ -1571,7 +1589,7 @@ impl Computer {
     fn run(&mut self, name: &str, a: &Value) -> Result<Value, String> {
         self.keep_watch();
         let done = self.run_it(name, a);
-        self.resting = None;
+        (self.resting, self.aside) = (None, None);
         if let Some((orig, placed)) = self.restore_cursor.take() { quiet::restore_cursor(orig, placed); }
         self.keep_watch();
         done
@@ -1757,7 +1775,7 @@ pub fn serve(folder: PathBuf) {
         std::thread::spawn(move || { let of = folder.clone(); veil::serve(folder, watched, over, move || pointer::choice(&of).unseen) })
     };
     let (buttons, ways) = (load_buttons(&folder), load_ways(&folder));
-    let mut computer = Computer { folder, controller: None, work: None, ways, pointer: place.clone(), watched: watched.clone(), starting: None, seen: None, used: None, state: None, pending: None, running: running.clone(), stopped: Arc::default(), dull: (0.0, 0.0, 0), tries: Tries::default(), rounds: Rounds::default(), resting: None, own_input: None, restore_cursor: None, used_front: false, last_glance: None, pre_glance: None, after: None, settle: Settle::new(960), restless: 0, moving: false, buttons };
+    let mut computer = Computer { folder, controller: None, work: None, ways, pointer: place.clone(), watched: watched.clone(), starting: None, seen: None, used: None, state: None, pending: None, running: running.clone(), stopped: Arc::default(), dull: (0.0, 0.0, 0), tries: Tries::default(), rounds: Rounds::default(), resting: None, aside: None, own_input: None, restore_cursor: None, used_front: false, last_glance: None, pre_glance: None, after: None, settle: Settle::new(960), restless: 0, moving: false, buttons };
     let stop = computer.stopped.clone();
     let answer_file = computer.folder.join(format!("{ANSWER}{}.json", std::process::id()));
     // Requests are read here while one is carried out, so that Stop reaches it at once.

@@ -225,6 +225,68 @@ pub fn wheel(window: usize, way: Way, at: (i32, i32), direction: &str, steps: i3
     Ok(())
 }
 
+/// Lets a window that is in front follow the model's mouse instead of the user's.
+///
+/// Many programs, games above all, look up where the real mouse is in every frame, but only while their window is the one in
+/// front. Behind another they go by the messages they get. So for as long as this lives, a window of one invisible point is
+/// the one in front. The program stays where it is and as visible as before, and the user's mouse is not touched.
+/// Read from GameMaker's own code: in front it calls `GetCursorPos`, otherwise it takes the point of the last message.
+pub struct Aside { window: usize, stand: usize, pub tick: Option<u32> }
+/// A few frames, in which the program notices the change.
+const FRAMES: Duration = Duration::from_millis(70);
+impl Aside {
+    /// None if the window is not in front, so that there is nothing to do, or if Windows does not allow it.
+    pub fn begin(window: usize) -> Option<Self> {
+        if front() != window || alone() { return None; }
+        let stand = stand()?;
+        // Windows lets only the program that had the last input change the window in front. An empty movement is one.
+        let tick = send_mouse(MOUSEEVENTF_MOVE, 0).ok().flatten();
+        unsafe { SetForegroundWindow(stand as _); }
+        for _ in 0..20 {
+            if front() == stand { sleep(FRAMES); return Some(Aside { window, stand, tick }); }
+            sleep(Duration::from_millis(5));
+        }
+        None
+    }
+}
+impl Drop for Aside {
+    fn drop(&mut self) {
+        // The program sees the end of the click first.
+        sleep(FRAMES);
+        // If the user has gone to another window meanwhile, they stay there.
+        if front() == self.stand { unsafe { SetForegroundWindow(self.window as _); } }
+    }
+}
+fn front() -> usize { unsafe { GetForegroundWindow() as usize } }
+/// Whether a program has the whole screen for itself. It would minimize if another window came to the front.
+fn alone() -> bool {
+    use windows_sys::Win32::UI::Shell::{SHQueryUserNotificationState, QUNS_RUNNING_D3D_FULL_SCREEN};
+    let mut state = 0;
+    unsafe { SHQueryUserNotificationState(&mut state) == 0 && state == QUNS_RUNNING_D3D_FULL_SCREEN }
+}
+/// What the invisible window is called, so that what follows the window in front can leave it out.
+pub const ASIDE: &str = "TephraAside";
+/// The invisible window, made once. It lies beside all screens and has no button on the taskbar.
+fn stand() -> Option<usize> {
+    static STAND: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+    *STAND.get_or_init(|| {
+        let (tell, told) = std::sync::mpsc::channel();
+        std::thread::spawn(move || unsafe {
+            let name: Vec<u16> = ASIDE.encode_utf16().chain([0]).collect();
+            let mut c: WNDCLASSW = std::mem::zeroed();
+            c.lpfnWndProc = Some(DefWindowProcW);
+            c.lpszClassName = name.as_ptr();
+            RegisterClassW(&c);
+            let w = CreateWindowExW(WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW, name.as_ptr(), std::ptr::null(), WS_POPUP, -32000, -32000, 1, 1, std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null());
+            if !w.is_null() { SetLayeredWindowAttributes(w, 0, 0, LWA_ALPHA); ShowWindow(w, SW_SHOWNOACTIVATE); }
+            let _ = tell.send((!w.is_null()).then_some(w as usize));
+            let mut m = std::mem::zeroed();
+            while !w.is_null() && GetMessageW(&mut m, std::ptr::null_mut(), 0, 0) > 0 { DispatchMessageW(&m); }
+        });
+        told.recv().ok().flatten()
+    })
+}
+
 /// Tick timestamp of the most recent mouse or keyboard input reported by Windows.
 pub fn last_input_time() -> Option<u32> {
     let mut info = LASTINPUTINFO { cbSize: std::mem::size_of::<LASTINPUTINFO>() as u32, dwTime: 0 };
@@ -422,6 +484,53 @@ mod tests {
         assert_eq!(unsafe { GetForegroundWindow() }, front, "the front window stays");
         let (pixels, wide, high) = picture(w).unwrap();
         assert_eq!((wide, high, pixels.len()), (400, 300, 480_000));
+    }
+
+    /// Where a program in front takes the mouse to be, instead of asking Windows, so that the test needs no real one.
+    const REAL: isize = 0x0309_0309;
+    static LANDED: Mutex<Vec<isize>> = Mutex::new(Vec::new());
+    /// Does what GameMaker does: the place comes from the real mouse in front, and from the messages behind.
+    unsafe extern "system" fn play(window: windows_sys::Win32::Foundation::HWND, message: u32, w: usize, l: isize) -> isize {
+        static TOLD: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
+        use std::sync::atomic::Ordering::Relaxed;
+        if message == WM_MOUSEMOVE { TOLD.store(l, Relaxed); }
+        if message == WM_LBUTTONDOWN { LANDED.lock().unwrap().push(if front() == window as usize { REAL } else { TOLD.load(Relaxed) }); }
+        unsafe { DefWindowProcW(window, message, w, l) }
+    }
+    /// Takes the front for three seconds, with a window nobody can see. A hidden desktop has no window in front at all, so this
+    /// needs the user's own one: run it only when they agree.
+    #[test]
+    #[ignore]
+    fn a_program_in_front_follows_the_models_mouse() {
+        let (tell, told) = mpsc::channel();
+        std::thread::spawn(move || unsafe {
+            let name: Vec<u16> = "tephra front test\0".encode_utf16().collect();
+            let mut c: WNDCLASSW = std::mem::zeroed();
+            c.lpfnWndProc = Some(play);
+            c.lpszClassName = name.as_ptr();
+            RegisterClassW(&c);
+            let w = CreateWindowExW(WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW, name.as_ptr(), name.as_ptr(), WS_POPUP | WS_VISIBLE, -3000, 100, 400, 300, std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null());
+            SetLayeredWindowAttributes(w, 0, 0, LWA_ALPHA);
+            let _ = send_mouse(MOUSEEVENTF_MOVE, 0);
+            SetForegroundWindow(w);
+            tell.send(w as usize).unwrap();
+            let mut m = std::mem::zeroed();
+            while GetMessageW(&mut m, std::ptr::null_mut(), 0, 0) > 0 { DispatchMessageW(&m); }
+        });
+        let w = told.recv().unwrap();
+        sleep(Duration::from_millis(300));
+        assert_eq!(front(), w, "the program is in front");
+        let mouse = || { let mut p = POINT { x: 0, y: 0 }; unsafe { GetCursorPos(&mut p); } (p.x, p.y) };
+        let was = mouse();
+        let press = || { click(w, Way::Plain, (-2850, 180), "left", 1, Duration::from_millis(40)).unwrap(); sleep(Duration::from_millis(100)); std::mem::take(&mut *LANDED.lock().unwrap()) };
+        assert_eq!(press(), [REAL], "without help the click lands at the user's mouse");
+        for _ in 0..10 {
+            let aside = Aside::begin(w).expect("the front was taken");
+            assert_eq!(press(), [pair(150, 80)], "now it lands where the model clicked");
+            drop(aside);
+            assert_eq!(front(), w, "and the program is in front again");
+        }
+        assert_eq!(mouse(), was, "the user's mouse stays where it is");
     }
 
     #[test]

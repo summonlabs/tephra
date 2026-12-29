@@ -61,9 +61,7 @@ pub fn closing(app: &AppHandle) -> bool {
     if window.hide().is_err() {
         return false;
     }
-    if !HIDDEN.swap(true, Ordering::Relaxed) {
-        listen(app.clone());
-    }
+    HIDDEN.store(true, Ordering::Relaxed);
     true
 }
 
@@ -82,34 +80,66 @@ fn name(id: &str) -> Vec<u16> {
     format!("Local\\{id}.show").encode_utf16().chain([0]).collect()
 }
 
-/// While the window is hidden, starting Tephra again brings it back instead of opening a second one.
+/// The name this copy holds, as long as it runs.
 #[cfg(windows)]
-fn listen(app: AppHandle) {
-    use windows_sys::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};
+static HELD: std::sync::atomic::AtomicPtr<std::ffi::c_void> = std::sync::atomic::AtomicPtr::new(std::ptr::null_mut());
+
+/// Takes the name that only one Tephra can have. False if another copy was faster; that one comes to the front instead.
+/// Windows gives a name to exactly one of several that ask at the same moment, so this holds even while Tephra still loads.
+#[cfg(windows)]
+pub fn claim(id: &str) -> bool {
+    use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS};
     use windows_sys::Win32::Security::{InitializeSecurityDescriptor, SetSecurityDescriptorDacl, SECURITY_ATTRIBUTES, SECURITY_DESCRIPTOR};
-    use windows_sys::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
-    std::thread::spawn(move || unsafe {
+    use windows_sys::Win32::System::Threading::CreateEventW;
+    unsafe {
         // Open to all of this user's programs, as this Tephra may run as administrator and the one that is started does not.
         let mut open: SECURITY_DESCRIPTOR = std::mem::zeroed();
         InitializeSecurityDescriptor(&mut open as *mut _ as _, 1);
         SetSecurityDescriptorDacl(&mut open as *mut _ as _, 1, std::ptr::null(), 0);
         let access = SECURITY_ATTRIBUTES { nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32, lpSecurityDescriptor: &mut open as *mut _ as _, bInheritHandle: 0 };
-        let event = CreateEventW(&access, 0, 0, name(&app.config().identifier).as_ptr());
-        if event.is_null() {
-            return;
+        let event = CreateEventW(&access, 0, 0, name(id).as_ptr());
+        let taken = GetLastError() == ERROR_ALREADY_EXISTS;
+        // Without a name Tephra still has to open.
+        if event.is_null() { return true; }
+        if taken {
+            CloseHandle(event);
+            return !wake(id);
         }
-        while HIDDEN.load(Ordering::Relaxed) {
-            if WaitForSingleObject(event, 400) == WAIT_OBJECT_0 {
-                show(&app);
-            }
+        HELD.store(event, Ordering::Relaxed);
+        true
+    }
+}
+#[cfg(not(windows))]
+pub fn claim(_id: &str) -> bool { true }
+
+/// Gives the name back at the very end, so that a Tephra started right after opens and does not call one that is closing.
+#[cfg(windows)]
+pub fn release() {
+    let event = HELD.swap(std::ptr::null_mut(), Ordering::Relaxed);
+    if !event.is_null() { unsafe { windows_sys::Win32::Foundation::CloseHandle(event) }; }
+}
+#[cfg(not(windows))]
+pub fn release() {}
+
+/// Starting Tephra again brings this window to the front, hidden or not. A press from while it was still loading counts too.
+#[cfg(windows)]
+pub fn listen(app: AppHandle) {
+    use windows_sys::Win32::Foundation::{WAIT_OBJECT_0, WAIT_TIMEOUT};
+    use windows_sys::Win32::System::Threading::WaitForSingleObject;
+    std::thread::spawn(move || loop {
+        let event = HELD.load(Ordering::Relaxed);
+        if event.is_null() { return; }
+        match unsafe { WaitForSingleObject(event, 400) } {
+            WAIT_OBJECT_0 => show(&app),
+            WAIT_TIMEOUT => {}
+            _ => return,
         }
-        CloseHandle(event);
     });
 }
 #[cfg(not(windows))]
-fn listen(_app: AppHandle) {}
+pub fn listen(_app: AppHandle) {}
 
-/// Called before anything else. True if a hidden Tephra was there and has come back.
+/// True if a Tephra is already there. It comes to the front.
 #[cfg(windows)]
 pub fn wake(id: &str) -> bool {
     use windows_sys::Win32::Foundation::CloseHandle;
@@ -130,4 +160,27 @@ pub fn wake(id: &str) -> bool {
 #[cfg(not(windows))]
 pub fn wake(_id: &str) -> bool {
     false
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_one_copy_gets_the_name() {
+        let id = format!("tephra-test-{}", std::process::id());
+        assert!(!wake(&id));
+        // Many at the same moment, as from pressing the icon again and again: one opens, the others call it.
+        let start = std::sync::Barrier::new(16);
+        let opened = std::thread::scope(|s| {
+            let all: Vec<_> = (0..16).map(|_| s.spawn(|| { start.wait(); claim(&id) })).collect();
+            all.into_iter().map(|t| t.join().unwrap()).filter(|&first| first).count()
+        });
+        assert_eq!(opened, 1);
+        assert!(wake(&id) && !claim(&id));
+        // Once it has closed, the next one opens.
+        release();
+        assert!(!wake(&id) && claim(&id));
+        release();
+    }
 }
