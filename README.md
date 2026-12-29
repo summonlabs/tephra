@@ -132,7 +132,7 @@ it. Esc throws them away.
 
 Press Ctrl+H, or the button beside the mic, to talk hands-free: the mic stays on and each message is sent when you pause, a little later if you stop in the middle of a sentence. Press Ctrl+H again, or End, to stop.
 
-By default Tephra downloads [Cohere Transcribe 2](https://huggingface.co/CohereLabs/cohere-transcribe-2.0) (`Q8_0`, 2.35 GB) once, with `Q5_K_M` (1.66 GB), [Cohere Transcribe 2 Nano](https://huggingface.co/CohereLabs/cohere-transcribe-2.0-nano) (528 MB, fastest), or any local [transcribe.cpp](https://github.com/handy-computer/transcribe.cpp) `.gguf` or `whisper.cpp` `.bin` model selectable right when you first click the mic or under **Settings → Voice**. It writes 14 languages (using the one Windows is set to), stays warm while you talk, and unloads when you stop so the GPU stays free for Basalt.
+By default Tephra downloads [Cohere Transcribe 2](https://huggingface.co/CohereLabs/cohere-transcribe-2.0) (`Q5_K_M`, 1.66 GB) once, with `Q8_0` (2.35 GB), [Cohere Transcribe 2 Nano](https://huggingface.co/CohereLabs/cohere-transcribe-2.0-nano) (528 MB, fastest), or any local [transcribe.cpp](https://github.com/handy-computer/transcribe.cpp) `.gguf` or `whisper.cpp` `.bin` model selectable right when you first click the mic or under **Settings → Voice**. It writes 14 languages (using the one Windows is set to), stays warm while you talk, and unloads when you stop so the GPU stays free for Basalt.
 
 ## Two mice, one PC
 

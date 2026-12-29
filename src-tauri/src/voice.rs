@@ -39,7 +39,8 @@ const NANO: Builtin = Builtin {
     sum: "2afb16bce03e75f2c25aefc3dbc0eaba8734a98a6ddb3bba50147d6b6fcbcd89",
     size: 527_797_280,
 };
-const BUILTINS: [&Builtin; 3] = [&FULL, &Q5, &NANO];
+/// The first one is the default. On the same sentence it wrote the same words as the full one in three quarters of the time.
+const BUILTINS: [&Builtin; 3] = [&Q5, &FULL, &NANO];
 
 fn builtin(id: &str) -> Option<&'static Builtin> {
     BUILTINS.iter().copied().find(|b| b.id == id)
@@ -66,7 +67,7 @@ fn voice_dir(app: &AppHandle) -> Result<PathBuf, String> {
     Ok(app.path().app_local_data_dir().map_err(|e| e.to_string())?.join("voice"))
 }
 
-/// Resolves the active voice model: explicit choice.json first, then any installed built-in (full -> q5 -> nano), else Full (Q8).
+/// Resolves the active voice model: explicit choice.json first, then any installed built-in (q5 -> full -> nano), else Q5.
 fn resolve_choice(dir: &Path) -> Choice {
     if let Ok(raw) = fs::read_to_string(dir.join(CHOICE_FILE)) {
         if let Ok(c) = serde_json::from_str::<Choice>(&raw) {
@@ -76,7 +77,7 @@ fn resolve_choice(dir: &Path) -> Choice {
     for b in BUILTINS {
         if dir.join(b.name).is_file() { return Choice { kind: b.id.into(), path: String::new() }; }
     }
-    Choice { kind: "full".into(), path: String::new() }
+    Choice { kind: BUILTINS[0].id.into(), path: String::new() }
 }
 
 fn save_choice(dir: &Path, c: &Choice) -> Result<(), String> {
@@ -89,7 +90,7 @@ fn active_path(dir: &Path, c: &Choice) -> Option<PathBuf> {
     if c.kind == "custom" {
         (!c.path.trim().is_empty()).then(|| PathBuf::from(&c.path))
     } else {
-        Some(dir.join(builtin(&c.kind).unwrap_or(&FULL).name))
+        Some(dir.join(builtin(&c.kind).unwrap_or(BUILTINS[0]).name))
     }
 }
 
@@ -269,25 +270,26 @@ mod tests {
     }
 
     #[test]
-    fn default_choice_prefers_installed_nano_else_full() {
+    fn default_is_q5_unless_another_is_installed() {
         let d = temp_dir("choice");
         let empty = info_for(&d);
-        assert_eq!((empty.active.as_str(), empty.ready, empty.offer_size), ("full", false, FULL.size));
+        assert_eq!((empty.active.as_str(), empty.ready, empty.offer_size), ("q5", false, Q5.size));
 
         fs::write(d.join(NANO.name), b"").unwrap();
         let nano = info_for(&d);
         assert_eq!((nano.active.as_str(), nano.ready), ("nano", true));
         assert_eq!(nano.installed, vec!["nano".to_string()]);
 
-        fs::write(d.join(Q5.name), b"").unwrap();
-        let q5 = info_for(&d);
-        assert_eq!((q5.active.as_str(), q5.ready), ("q5", true));
-        assert_eq!(q5.installed, vec!["q5".to_string(), "nano".to_string()]);
-
+        // Who has only the full one keeps it, without another download.
         fs::write(d.join(FULL.name), b"").unwrap();
         let full = info_for(&d);
         assert_eq!((full.active.as_str(), full.ready), ("full", true));
-        assert_eq!(full.installed, vec!["full".to_string(), "q5".to_string(), "nano".to_string()]);
+        assert_eq!(full.installed, vec!["full".to_string(), "nano".to_string()]);
+
+        fs::write(d.join(Q5.name), b"").unwrap();
+        let q5 = info_for(&d);
+        assert_eq!((q5.active.as_str(), q5.ready), ("q5", true));
+        assert_eq!(q5.installed, vec!["q5".to_string(), "full".to_string(), "nano".to_string()]);
 
         fs::remove_file(d.join(FULL.name)).unwrap();
         save_choice(&d, &Choice { kind: "full".into(), path: String::new() }).unwrap();
@@ -295,6 +297,22 @@ mod tests {
         assert_eq!((explicit.active.as_str(), explicit.ready), ("full", false));
 
         let _ = fs::remove_dir_all(&d);
+    }
+
+    /// Times each installed model: TEPHRA_VOICE is the folder of the models, TEPHRA_SOUND a 16-bit mono WAV of 16,000 samples a second.
+    #[test]
+    #[ignore]
+    fn how_fast_each_model_is() {
+        let (Ok(dir), Ok(sound)) = (std::env::var("TEPHRA_VOICE"), std::env::var("TEPHRA_SOUND")) else { return };
+        let sound: Vec<f32> = fs::read(sound).unwrap()[44..].chunks_exact(2).map(|b| i16::from_le_bytes([b[0], b[1]]) as f32 / 32768.0).collect();
+        let models: Vec<_> = BUILTINS.iter().filter(|b| Path::new(&dir).join(b.name).is_file()).map(|b| (b.id, Model::load(Path::new(&dir).join(b.name)).unwrap())).collect();
+        for round in 0..4 {
+            for (id, model) in &models {
+                let began = std::time::Instant::now();
+                let said = model.session().and_then(|mut s| s.run(&sound, &RunOptions::default())).unwrap();
+                println!("{round} {id}: {:.2} s for {:.1} s of speech | {}", began.elapsed().as_secs_f64(), sound.len() as f64 / 16_000.0, said.text.trim());
+            }
+        }
     }
 
     #[test]
