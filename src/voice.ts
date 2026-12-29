@@ -8,7 +8,7 @@ import { sentence } from "./store";
 
 export type VoiceKind = "full" | "q5" | "nano";
 export const VOICE_MODELS = [
-  { value: "nano", label: "Cohere Transcribe 2 Nano — Q8 (528 MB, fastest, recommended)" },
+  { value: "nano", label: "Cohere Transcribe 2 Nano — Q8 (528 MB)" },
   { value: "q5", label: "Cohere Transcribe 2 — Q5 (1.66 GB)" },
   { value: "full", label: "Cohere Transcribe 2 — Q8 (2.35 GB)" },
   { value: "custom", label: "Custom file (.gguf / .bin)…" },
@@ -104,6 +104,14 @@ function resampled(rate: number): (sound: Float32Array) => Float32Array[] {
   };
 }
 
+/** Tells the model's hands to rest while words are being heard. It has to be said again before 2.5 seconds are over. */
+let heeded = 0;
+const heed = (on = true) => {
+  if (on ? Date.now() - heeded < 700 : !heeded) return;
+  heeded = on ? Date.now() : 0;
+  invoke("computer_hears", { on }).catch(() => {});
+};
+
 let end: ((write: boolean) => void) | null = null;
 let hurry = false;
 
@@ -143,6 +151,7 @@ async function listen(begin: () => Write, post: () => void, free: boolean) {
     }
     const words = [settled, await text(sound)].filter(Boolean).join(" ");
     if (words !== shown) { write((shown = words)); set("heard", words); }
+    if (free && on && shown && !chatter(shown)) heed();
   };
 
   hurry = false;
@@ -196,6 +205,7 @@ async function listen(begin: () => Write, post: () => void, free: boolean) {
     }
   } finally {
     set({ stage: "", heard: "" });
+    if (!keep) heed(false);
     if (!WEB) invoke("voice_release").catch(() => {});
   }
 }

@@ -46,9 +46,26 @@ fn spoke(folder: &Path) -> Option<SystemTime> { fs::metadata(folder.with_file_na
 #[tauri::command(async)]
 pub fn computer_spoke(app: AppHandle) -> Result<(), String> {
     let file = folder(&app)?.with_file_name("spoke");
-    if file.parent().is_some_and(Path::is_dir) { fs::write(file, "").map_err(text)?; }
+    if file.parent().is_some_and(Path::is_dir) { fs::write(&file, "").map_err(text)?; }
+    let _ = fs::remove_file(file.with_file_name("talks"));
     Ok(())
 }
+
+/// Hands-free, the window says again and again that words are being heard. The model's hands rest meanwhile, so that it does
+/// not go on with what the user is just talking about.
+#[tauri::command(async)]
+pub fn computer_hears(app: AppHandle, on: bool) -> Result<(), String> {
+    let file = folder(&app)?.with_file_name("talks");
+    if !on { let _ = fs::remove_file(file); } else if file.parent().is_some_and(Path::is_dir) { fs::write(file, "").map_err(text)?; }
+    Ok(())
+}
+/// Whether the user is talking right now. A window that no longer says so counts as silent.
+fn talks(folder: &Path) -> bool {
+    fs::metadata(folder.with_file_name("talks")).and_then(|m| m.modified()).is_ok_and(|at| at.elapsed().is_ok_and(|e| e < Duration::from_millis(2500)))
+}
+/// A script is cut off after 10 seconds, so a longer talk is waited for with the tool that is made for it.
+const HEARS: Duration = Duration::from_secs(7);
+const TALKING: &str = "Nothing was done: the user is talking to you right now. Call wait with 60 seconds. It ends as soon as they are done. ";
 
 /// Whether the user wrote something that the model has not read. Codex hands it over with the answer to the next call.
 fn unread(spoke: Option<SystemTime>, told: SystemTime) -> bool { spoke.is_some_and(|at| at > told) }
@@ -135,7 +152,7 @@ pub fn forget_answers(folder: &Path) { for p in answers(folder) { let _ = fs::re
 /// Stands after every picture; the relay knows them by it.
 pub const IN_FRONT: &str = "Window in front, which gets the keys:";
 /// Stands in the line under every close-up.
-pub const CLOSE_UP: &str = "is a close-up of the same screen around your last click";
+pub const CLOSE_UP: &str = "is a close-up of the same screen around";
 /// The longest side of a picture for the model. Points come back in its pixels.
 /// Measured on Muse Glimmer: at 1600 it hits more small buttons than at 1920 and reads the picture a quarter faster.
 const LONGEST: u32 = 1600;
@@ -205,6 +222,7 @@ struct Computer {
     /// Where the last click was, and how many in a row there changed nothing.
     dull: (f64, f64, u8),
     tries: Tries,
+    stirs: crate::effect::Stirs,
     rounds: Rounds,
     /// Holds the model's mouse still after a move, until the picture is taken.
     resting: Option<quiet::Resting>,
@@ -909,6 +927,7 @@ impl Computer {
         // The action itself says where the mouse is.
         if let Some(l) = &self.lingering { l.rests(None); }
         while n < actions.len() {
+            if n > 0 && (talks(&self.folder) || spoke(&self.folder).is_some_and(|at| at > asked)) { return Ok("The rest was not carried out: the user is talking to you. ".into()); }
             if self.stopped.load(Ordering::Relaxed) { return Err("Stopped.".into()); }
             let a = &actions[n];
             self.resting = None;
@@ -974,8 +993,9 @@ impl Computer {
                         ready.and_then(|_| quiet::text(target, words, Duration::from_millis(KEY_GAP)))
                     }
                 }
-                "hold_key" => quiet::press(target, &[a["key"].as_str().unwrap_or_default().to_string()], Duration::from_millis(HOLD)),
-                "hotkey" => quiet::press(target, &a["keys"].as_array().into_iter().flatten().filter_map(Value::as_str).map(String::from).collect::<Vec<_>>(), Duration::from_millis(HOLD)),
+                "hold_key" => quiet::press(target, &[a["key"].as_str().unwrap_or_default().to_string()], millis(a, "duration_ms", HOLD),
+                    &|| talks(&self.folder) || self.stopped.load(Ordering::Relaxed) || spoke(&self.folder).is_some_and(|at| at > asked)),
+                "hotkey" => quiet::press(target, &a["keys"].as_array().into_iter().flatten().filter_map(Value::as_str).map(String::from).collect::<Vec<_>>(), Duration::from_millis(HOLD), &|| false),
                 other => Err(format!("{other} is not possible in a window of your own.")),
             };
             if let Err(why) = done { return Ok(format!("It was not carried out: {why} ")); }
@@ -1332,7 +1352,7 @@ impl Computer {
         let takes = GAP * (actions.len() as u32 - 1) + actions.iter().map(|a| match a["action"].as_str() {
             Some("type_text") => Duration::from_millis(KEY_GAP) * a["text"].as_str().map_or(0, |t| t.chars().count()) as u32,
             Some("drag") => Duration::from_millis(a["duration_ms"].as_u64().unwrap_or(800)),
-            Some("hold_key") => Duration::from_millis(HOLD),
+            Some("hold_key") => Duration::from_millis(a["duration_ms"].as_u64().unwrap_or(HOLD)),
             _ => Duration::ZERO,
         }).sum::<Duration>();
         let mut again = kept.is_some();
@@ -1443,6 +1463,7 @@ impl Computer {
             now.hash(&mut sum);
             if shown.insert(sum.finish()) { fresh = Instant::now(); }
             if spoke(&self.folder).is_some_and(|at| at > asked) { break "the user wrote to you"; }
+            if talks(&self.folder) { (told, fresh) = (Instant::now(), Instant::now()); sleep(Duration::from_millis(50)); continue; }
             // A short wait is for something that loads, and over when the screen has come to rest. Long ones are for installs and
             // downloads, which may show nothing new for minutes.
             if names.is_empty() && (!through || seconds <= 30.0) {
@@ -1556,7 +1577,9 @@ impl Computer {
         while done < list.len() && why.is_empty() {
             if self.stopped.load(Ordering::Relaxed) { return Err("Stopped.".into()); }
             if !switch(&self.folder).exists() { return Err(OFF.into()); }
+            let quiet = self.hush();
             if unread(spoke(&self.folder), asked) { why = "the user wrote to you. ".into(); break; }
+            if !quiet { why = "the user is talking to you. Call wait with 60 seconds, it ends as soon as they are done. ".into(); break; }
             if self.strayed(true)? { why = "the window was moved or has another size now. ".into(); break; }
             if let Some(window) = self.work.as_ref().filter(|w| w.way != Way::Real).map(|w| w.window) {
                 if self.yield_to_user(window, (done == 0).then_some(self.last_glance.as_ref()).flatten())? { why = "the user was using this window. ".into(); break; }
@@ -1627,19 +1650,25 @@ impl Computer {
         a["x"].as_f64().zip(a["y"].as_f64()).is_some_and(|(x, y)| self.tries.stuck(x, y, answered))
     }
     /// Adds a close-up of the last point to the picture, for a model that keeps missing a small button there.
-    fn closer(&self, mut done: Value, stuck: bool, a: &Value) -> Result<Value, String> {
-        let (Some(s), Some(x), Some(y), true) = (&self.seen, a["x"].as_f64(), a["y"].as_f64(), stuck) else { return Ok(done) };
+    fn closer(&self, done: Value, stuck: bool, a: &Value) -> Result<Value, String> {
+        let (Some(x), Some(y), true) = (a["x"].as_f64(), a["y"].as_f64(), stuck) else { return Ok(done) };
+        self.near(done, x, y, true)
+    }
+    /// Adds a close-up of a point, with a cross on it if it was clicked.
+    fn near(&self, mut done: Value, x: f64, y: f64, clicked: bool) -> Result<Value, String> {
+        let Some(s) = &self.seen else { return Ok(done) };
         let (wide, high) = closeup::SHOWS;
         let (left, top) = ((x - wide / 2.0).min(s.width - wide).max(0.0).round(), (y - high / 2.0).min(s.height - high).max(0.0).round());
         let real = |n: f64| (n * s.scale).round() as i32;
         let mut near = self.photo([s.x as i32 + real(left), s.y as i32 + real(top), real(wide), real(high)], s.scale / closeup::LARGER)?;
         closeup::rule(&mut near, left, top);
-        closeup::cross(&mut near, x - left, y - top);
+        if clicked { closeup::cross(&mut near, x - left, y - top); }
         let mut jpeg = Vec::new();
         JpegEncoder::new_with_quality(&mut jpeg, 88).encode_image(&near).map_err(text)?;
         let list = done.as_array_mut().ok_or("the picture is missing")?;
         list.push(json!({ "type": "image", "mimeType": "image/jpeg", "data": BASE64_STANDARD.encode(jpeg) }));
-        list.push(json!({ "type": "text", "text": format!("The second picture {CLOSE_UP}, {} times as large. The cross marks the point that was clicked. The numbers on its edges are the ones of the first picture, so the right place of a thing can be read from them. If the cross is already on what you meant to click, something else is stopping it, such as a limit, a prerequisite, or another control being needed.", closeup::LARGER) }));
+        list.push(json!({ "type": "text", "text": if clicked { format!("The second picture {CLOSE_UP} your last click, {} times as large. The cross marks the point that was clicked. The numbers on its edges are the ones of the first picture, so the right place of a thing can be read from them. If the cross is already on what you meant to click, something else is stopping it, such as a limit, a prerequisite, or another control being needed.", closeup::LARGER) }
+            else { format!("The second picture {CLOSE_UP} what these keys changed, {} times as large. The numbers on its edges are the ones of the first picture.", closeup::LARGER) } }));
         Ok(done)
     }
 
@@ -1648,7 +1677,8 @@ impl Computer {
         // It is over once the user took the window back, or the model goes elsewhere.
         let window = self.work.as_ref().map(|w| w.window);
         if ["window", "work_in"].contains(&name) || !a["screen"].is_null() || self.lingering.as_ref().is_some_and(|l| !l.alive() || Some(l.window) != window) { self.lingering = None; }
-        let done = if name != "see" && unread(spoke(&self.folder), self.told) { self.show(UNREAD) } else { self.run_it(name, a) };
+        let quiet = ["see", "wait", "wait_and_press"].contains(&name) || self.hush();
+        let done = if name != "see" && unread(spoke(&self.folder), self.told) { self.show(UNREAD) } else if !quiet { self.show(TALKING) } else { self.run_it(name, a) };
         self.told = SystemTime::now();
         self.resting = None;
         if self.work.is_none() { self.lingering = None; }
@@ -1656,6 +1686,40 @@ impl Computer {
         if let Some((orig, placed)) = self.restore_cursor.take() { quiet::restore_cursor(orig, placed); }
         self.keep_watch();
         done
+    }
+    /// Waits while the user is talking. False if they still are after a while.
+    fn hush(&self) -> bool {
+        let began = Instant::now();
+        while talks(&self.folder) && !unread(spoke(&self.folder), self.told) && !self.stopped.load(Ordering::Relaxed) {
+            if began.elapsed() >= HEARS { return false; }
+            sleep(Duration::from_millis(20));
+        }
+        true
+    }
+    /// Says what keys changed in the model's window where that is little, with a close-up in a game.
+    fn keyed(&mut self, mut done: Value, before: &(usize, Vec<u8>)) -> Result<Value, String> {
+        let (Some(wide), Some(game)) = (self.seen.as_ref().map(|s| (s.width, s.height)), self.work.as_ref().map(|w| w.game)) else { return Ok(done) };
+        let mut now = self.glance();
+        if now.0 != before.0 { return Ok(done); }
+        let first = now.clone();
+        if self.stirs.effect(&before.1, &first.1, 960).is_none() { self.stirs.forget(); return Ok(done); }
+        // What moves by itself has to be known first.
+        loop {
+            sleep(Duration::from_millis(70));
+            let next = self.glance();
+            self.stirs.watch(now.0, &now.1, &next.1, 960);
+            now = next;
+            if self.stirs.knows(now.0) { break; }
+        }
+        let Some(places) = self.stirs.effect(&before.1, &first.1, 960) else { return Ok(done) };
+        let on = |p: &[usize; 4]| (p[0] as f64 * wide.0 / 960.0, p[1] as f64 * wide.1 / 540.0);
+        let said = match places.len() {
+            0 => "Apart from what moves by itself, nothing that stands out changed after these keys. Perhaps what they move is at its limit. ".to_string(),
+            1..=4 => format!("Apart from what moves by itself, only this changed after these keys: what is around {}. ", places.iter().map(|p| { let (x, y) = on(p); format!("({x:.0}, {y:.0})") }).collect::<Vec<_>>().join(", ")),
+            _ => return Ok(done),
+        };
+        done[1]["text"] = json!(said + done[1]["text"].as_str().unwrap_or_default());
+        match places.as_slice() { [one] if game => { let (x, y) = on(one); self.near(done, x, y, false) } _ => Ok(done) }
     }
     /// Leaves the model's mouse where its last action was.
     fn lie(&self) {
@@ -1739,7 +1803,8 @@ impl Computer {
             "steps" => {
                 self.dull.2 = 0;
                 let list = a["steps"].as_array().map_or(&[][..], |l| l);
-                let done = self.steps(list)?;
+                let mut done = self.steps(list)?;
+                if let Some(before) = pre.filter(|_| list.iter().all(|a| a["do"] == "press")) { done = self.keyed(done, before)?; }
                 // Clicks of a batch lie beside each other because they are meant to.
                 self.tries = Tries::default();
                 Ok(done)
@@ -1766,6 +1831,7 @@ impl Computer {
                 self.after = after;
                 if name == "type" { note += &self.arrived(a, pre); }
                 done[1]["text"] = json!(note + done[1]["text"].as_str().unwrap_or_default());
+                if let Some(before) = pre.filter(|_| name == "press") { return self.keyed(done, before); }
                 let stuck = before.is_some() && (self.tried(a, answered) || self.dull.2 == 3);
                 self.closer(done, stuck, a)
             }
@@ -1811,7 +1877,8 @@ impl Computer {
                 words("keys")?;
                 let keys = keys(a);
                 self.meant(a, &keys)?;
-                once(if keys.len() == 1 { json!({ "action": "hold_key", "target": focused, "key": keys[0], "duration_ms": HOLD }) } else { json!({ "action": "hotkey", "target": focused, "keys": keys }) })
+                let hold = a["hold"].as_u64().unwrap_or(HOLD).clamp(HOLD, 10_000);
+                once(if keys.len() == 1 { json!({ "action": "hold_key", "target": focused, "key": keys[0], "duration_ms": hold }) } else { json!({ "action": "hotkey", "target": focused, "keys": keys }) })
             }
             _ => Err(format!("There is no tool named {name}.")),
         }
@@ -1849,14 +1916,14 @@ fn tools() -> Value {
         tool("wait_and_press", &format!("Like wait, but presses remembered buttons by itself whenever they show up, and goes on waiting. A button is remembered by clicking it once with remember. {LONG}"), json!({ "seconds": seconds, "buttons": { "type": "array", "items": { "type": "string" }, "description": "Names given with remember" } }), &["seconds", "buttons"]),
         tool("steps", &format!("Does up to {STEPS} actions one after another and shows the screen once, at the end. Faster than one at a time. Every point is one in your last picture. It stops by itself and tells you where if something is not as you saw it. {LONG}"), json!({ "steps": { "type": "array", "minItems": 1, "maxItems": STEPS, "items": { "type": "object", "required": ["do"], "additionalProperties": false, "properties": {
             "do": { "type": "string", "enum": ["click", "type", "press", "scroll", "drag", "move"] }, "what": { "type": "string", "description": "For click: what is at that point, in a few words" }, "x": x, "y": y, "to_x": x, "to_y": y,
-            "button": { "type": "string", "enum": ["left", "right", "middle"] }, "count": { "type": "integer" }, "hold": { "type": "integer" }, "text": { "type": "string" }, "replace": replace, "keys": { "type": "string" }, "window": window,
+            "button": { "type": "string", "enum": ["left", "right", "middle"] }, "count": { "type": "integer" }, "hold": { "type": "integer", "description": "Milliseconds to keep the button or the key down" }, "text": { "type": "string" }, "replace": replace, "keys": { "type": "string" }, "window": window,
             "direction": { "type": "string", "enum": ["up", "down", "left", "right"] }, "amount": { "type": "integer" },
             "later": { "type": "boolean", "description": "True if this only shows up or changes after an earlier step, so it looks different from your last picture" } } } } }), &["steps"]),
         tool("move", "Moves the mouse to a point without clicking, to find out what is there. Many programs then tell its name, its description, its value and whether it is switched off. Others show it in the picture.", json!({ "x": x, "y": y }), &["x", "y"]),
         tool("drag", "Drags from one point to another.", json!({ "x": x, "y": y, "to_x": x, "to_y": y }), &["x", "y", "to_x", "to_y"]),
         tool("scroll", "Scrolls at a point.", json!({ "x": x, "y": y, "direction": { "type": "string", "enum": ["up", "down", "left", "right"] }, "amount": { "type": "integer", "description": "Wheel steps, 5 if left out" } }), &["x", "y", "direction"]),
         tool("type", "Types text into the window in front, where the cursor is. Click into the field first.", json!({ "text": { "type": "string" }, "replace": replace, "window": window }), &["text", "window"]),
-        tool("press", "Presses a key, or keys together.", json!({ "keys": { "type": "string", "description": "For example enter, ctrl+s, win+up (maximize) or alt+f4 (close)" }, "window": window }), &["keys", "window"]),
+        tool("press", "Presses a key, or keys together.", json!({ "keys": { "type": "string", "description": "For example enter, ctrl+s, win+up (maximize) or alt+f4 (close)" }, "hold": { "type": "integer", "description": "Milliseconds to keep one key down, up to 10000, for what moves or turns as long as it is down. Left out: a short tap" }, "window": window }), &["keys", "window"]),
     ])
 }
 
@@ -1875,7 +1942,7 @@ pub fn serve(folder: PathBuf) {
         std::thread::spawn(move || { let of = folder.clone(); veil::serve(folder, watched, over, move || pointer::choice(&of).unseen) })
     };
     let (buttons, ways) = (load_buttons(&folder), load_ways(&folder));
-    let mut computer = Computer { folder, controller: None, work: None, ways, pointer: place.clone(), watched: watched.clone(), starting: None, seen: None, used: None, state: None, pending: None, running: running.clone(), stopped: Arc::default(), dull: (0.0, 0.0, 0), tries: Tries::default(), rounds: Rounds::default(), resting: None, lingering: None, told: SystemTime::now(), own_input: None, restore_cursor: None, used_front: false, last_glance: None, pre_glance: None, after: None, settle: Settle::new(960), restless: 0, moving: false, buttons };
+    let mut computer = Computer { folder, controller: None, work: None, ways, pointer: place.clone(), watched: watched.clone(), starting: None, seen: None, used: None, state: None, pending: None, running: running.clone(), stopped: Arc::default(), dull: (0.0, 0.0, 0), stirs: Default::default(), tries: Tries::default(), rounds: Rounds::default(), resting: None, lingering: None, told: SystemTime::now(), own_input: None, restore_cursor: None, used_front: false, last_glance: None, pre_glance: None, after: None, settle: Settle::new(960), restless: 0, moving: false, buttons };
     let stop = computer.stopped.clone();
     let answer_file = computer.folder.join(format!("{ANSWER}{}.json", std::process::id()));
     // Requests are read here while one is carried out, so that Stop reaches it at once.

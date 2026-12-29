@@ -57,7 +57,7 @@ async function voice(sound: ArrayBuffer, language: string): Promise<string> {
 export const MIC = !WEB || (isSecureContext && !!navigator.mediaDevices);
 
 /** Commands of Tephra's own program that other devices may give. */
-export const OPEN = new Set(["voice_ready", "basalt_contexts", "set_basalt_context", "session_part", "session_context", "session_text", "all_sessions"]);
+export const OPEN = new Set(["voice_ready", "computer_hears", "basalt_contexts", "set_basalt_context", "session_part", "session_context", "session_text", "all_sessions"]);
 export const invoke: typeof own = WEB
   ? (((cmd: string, args: unknown, more?: { headers: { language: string } }) => (cmd === "voice_text" ? voice(args as ArrayBuffer, more!.headers.language) : OPEN.has(cmd) ? rpc("invoke", [cmd, args]) : Promise.reject(new Error("That works only on the PC.")))) as typeof own)
   : own;

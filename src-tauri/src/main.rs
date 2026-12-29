@@ -8,6 +8,7 @@ mod closeup;
 mod codex;
 mod computer;
 mod context;
+mod effect;
 mod engines;
 mod folders;
 mod guard;
@@ -82,6 +83,7 @@ fn main() {
             computer::computer_ready,
             computer::computer_switch,
             computer::computer_spoke,
+            computer::computer_hears,
             computer::computer_download,
             computer::computer_step_back,
             computer::computer_pointer,

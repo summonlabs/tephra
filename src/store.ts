@@ -814,6 +814,8 @@ async function send(id: string, text: string, images: string[] = [], shown = fal
         drain(id);
       }
     } else {
+      // The model starts with these words, so its hands need not wait for them.
+      if (tools) invoke("computer_hears", { on: false }).catch(() => {});
       const r = await engine.request("turn/start", { threadId: id, input, model: state.model, effort: state.effort || null, ...turnPolicy(), ...where(id) });
       if (r.turn.status === "inProgress") set("sessions", id, "turn", r.turn.id);
     }

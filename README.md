@@ -130,7 +130,7 @@ Pin the chats you come back to, and archive the ones you are done with. They fol
 Press Ctrl+M or Ctrl+D, or the mic, to start, and again to stop. The words appear as you speak, and nothing is sent until you send
 it. Esc throws them away.
 
-Press Ctrl+H, or the button beside the mic, to talk hands-free: the mic stays on and each message is sent when you pause, a little later if you stop in the middle of a sentence. Press Ctrl+H again, or End, to stop.
+Press Ctrl+H, or the button beside the mic, to talk hands-free: the mic stays on and each message is sent when you pause, a little later if you stop in the middle of a sentence. While you talk, the model clicks and presses nothing. Press Ctrl+H again, or End, to stop.
 
 Talk while the model works, too. Your words reach it together with a fresh picture of its window, and an action it had planned before it heard you is not carried out.
 

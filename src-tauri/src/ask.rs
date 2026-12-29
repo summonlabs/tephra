@@ -18,13 +18,13 @@ fn aside<T: Send + 'static>(f: impl FnOnce() -> Option<T> + Send + 'static) -> O
 
 /// What the text field at a point holds. Nothing for a password, or if the program does not say.
 pub fn holds(window: usize, x: i32, y: i32) -> Option<String> {
-    aside(move || unsafe { field(window, x, y).ok().flatten()?.1.CurrentValue().ok().map(|v| v.to_string()) })
+    aside(move || unsafe { sure(window, x, y)?.1.CurrentValue().ok().map(|v| v.to_string()) })
 }
 /// Puts text into the field at a point in place of what is there. True only if the field then holds it.
 pub fn fill(window: usize, x: i32, y: i32, text: &str) -> bool {
     let text = text.to_string();
     aside(move || unsafe {
-        let (_, value) = field(window, x, y).ok().flatten()?;
+        let (_, value) = sure(window, x, y)?;
         value.SetValue(&windows_core::BSTR::from(text.as_str())).ok()?;
         // Some take it a moment later.
         for _ in 0..10 {
@@ -33,6 +33,16 @@ pub fn fill(window: usize, x: i32, y: i32, text: &str) -> bool {
         }
         Some(false)
     }).unwrap_or(false)
+}
+/// The field at a point. A window that has only just opened may answer with an error at first, which does not mean that there is none.
+unsafe fn sure(window: usize, x: i32, y: i32) -> Option<(IUIAutomationElement, IUIAutomationValuePattern)> {
+    for _ in 0..4 {
+        match field(window, x, y) {
+            Ok(found) => return found,
+            Err(_) => std::thread::sleep(Duration::from_millis(60)),
+        }
+    }
+    None
 }
 /// The field at a point that can be written in, or the one that what is there belongs to.
 unsafe fn field(window: usize, x: i32, y: i32) -> windows::core::Result<Option<(IUIAutomationElement, IUIAutomationValuePattern)>> {

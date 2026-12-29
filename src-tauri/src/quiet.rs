@@ -480,7 +480,7 @@ pub fn empty(target: usize) -> Result<(), String> {
         post(target, EM_SETSEL, 0, -1)?;
         return post(target, WM_CLEAR, 0, 0);
     }
-    let press = |key: &str| press(target, &[key.to_string()], Duration::from_millis(12));
+    let press = |key: &str| press(target, &[key.to_string()], Duration::from_millis(12), &|| false);
     press("end")?;
     for _ in 0..80 { press("backspace")?; sleep(Duration::from_millis(6)); }
     Ok(())
@@ -499,12 +499,21 @@ fn code(key: &str) -> Option<(u16, bool)> {
     (c.is_ascii() && found >= 0 && found >> 8 == 0).then_some((found as u16 & 0xff, false))
 }
 /// Presses one key. Programs ask the real keyboard about Ctrl, Alt and Shift, so keys together cannot be pressed this way.
-pub fn press(target: usize, keys: &[String], hold: Duration) -> Result<(), String> {
+/// Held longer, it repeats as a real one does. `enough` ends it early.
+pub fn press(target: usize, keys: &[String], hold: Duration, enough: &dyn Fn() -> bool) -> Result<(), String> {
+    /// How long a keyboard waits before a key repeats, and how often it then does.
+    const REPEATS: (Duration, Duration) = (Duration::from_millis(400), Duration::from_millis(33));
     let [key] = keys else { return Err("Keys together, such as ctrl+s, cannot be pressed in a window of your own. To replace what is in a field, type with replace. For the rest use its menu or a button. The tool window moves and sizes it.".into()) };
     let (key, extra) = code(key).ok_or(format!("There is no key named {key}."))?;
     let about = 1 | (unsafe { MapVirtualKeyW(key as u32, MAPVK_VK_TO_VSC) } as isize & 0xff) << 16 | (extra as isize) << 24;
     post(target, WM_KEYDOWN, key as usize, about)?;
-    sleep(hold);
+    let began = Instant::now();
+    let mut next = REPEATS.0;
+    while let Some(left) = hold.checked_sub(began.elapsed()).filter(|l| !l.is_zero()) {
+        if enough() { break; }
+        if began.elapsed() >= next { post(target, WM_KEYDOWN, key as usize, about | 0x4000_0000)?; next += REPEATS.1; }
+        sleep(left.min(Duration::from_millis(15)));
+    }
     post(target, WM_KEYUP, key as usize, about | 0xC000_0000)
 }
 /// Where keys go in a window: to the part at the point that was used last.
@@ -567,10 +576,17 @@ mod tests {
         assert_eq!(h.iter().filter(|m| m.0 == WM_MOUSEWHEEL && (m.1 >> 16) as u16 as i16 == -120 && m.2 == pair(-2900, 150)).count(), 2);
         text(w, "é\n", Duration::from_millis(1)).unwrap();
         assert_eq!(heard().iter().map(|m| (m.0, m.1)).collect::<Vec<_>>(), [(WM_CHAR, 0xe9), (WM_CHAR, 13)]);
-        press(w, &["down".into()], Duration::from_millis(10)).unwrap();
+        press(w, &["a".into()], Duration::from_millis(700), &|| false).unwrap();
+        let h = heard();
+        assert!(h.iter().filter(|m| m.0 == WM_KEYDOWN && m.2 >> 30 & 1 == 1).count() >= 4, "a key that is held repeats");
+        assert_eq!((h[0].2 >> 30 & 1, h.iter().filter(|m| m.0 == WM_KEYUP).count(), h.last().unwrap().0), (0, 1, WM_KEYUP));
+        let began = Instant::now();
+        press(w, &["a".into()], Duration::from_secs(9), &|| true).unwrap();
+        assert!(began.elapsed() < Duration::from_secs(1) && heard().last().unwrap().0 == WM_KEYUP, "it is let go when the user speaks");
+        press(w, &["down".into()], Duration::from_millis(10), &|| false).unwrap();
         let h = heard();
         assert_eq!((h[0].0, h[0].1, h[0].2 >> 24 & 1, h[1].0), (WM_KEYDOWN, VK_DOWN as usize, 1, WM_KEYUP));
-        assert!(press(w, &["ctrl".into(), "s".into()], Duration::ZERO).is_err() && press(w, &["nokey".into()], Duration::ZERO).is_err());
+        assert!(press(w, &["ctrl".into(), "s".into()], Duration::ZERO, &|| false).is_err() && press(w, &["nokey".into()], Duration::ZERO, &|| false).is_err());
         assert_eq!(unsafe { GetForegroundWindow() }, front, "the front window stays");
         let (pixels, wide, high) = picture(w).unwrap();
         assert_eq!((wide, high, pixels.len()), (400, 300, 480_000));
