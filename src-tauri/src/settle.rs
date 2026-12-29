@@ -4,12 +4,12 @@
 use std::time::{Duration, Instant};
 
 /// How long an app gets that shows no reaction, or none that can be told apart.
-const NONE: Duration = Duration::from_millis(700);
+const NONE: Duration = Duration::from_millis(600);
 /// No picture is taken sooner than this after an action.
-const LEAST: Duration = Duration::from_millis(300);
+const LEAST: Duration = Duration::from_millis(200);
 /// How long the picture waits at most, by how often in a row the window has not come to rest. One long animation does not
 /// hurry the pictures after it, but a game whose clock runs is not waited for again and again.
-pub fn limit(restless: u8) -> Duration { [Duration::from_secs(8), Duration::from_secs(3), NONE][restless.min(2) as usize] }
+pub fn limit(restless: u8) -> Duration { [Duration::from_millis(2500), Duration::from_secs(1), Duration::from_millis(350)][restless.min(2) as usize] }
 /// Slower movement shows only between glances that lie this far apart.
 const APART: Duration = Duration::from_millis(100);
 
@@ -103,7 +103,7 @@ impl Settle {
         match self.news {
             // What has gone on for long pauses for longer, too.
             Some((first, last)) => {
-                let least = if self.most >= MUCH { 500 } else { 150 };
+                let least = if self.most >= MUCH { 350 } else { 150 };
                 let need = Duration::from_millis(least) + last.duration_since(first).mul_f64(0.3);
                 if rested(last, need.min(Duration::from_secs(1))) { return Some(End::Still); }
             }

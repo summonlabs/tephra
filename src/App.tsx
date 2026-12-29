@@ -17,6 +17,7 @@ import { change, settings } from "./settings";
 import { SettingsPanel } from "./SettingsPanel";
 import { feedLines, Turn, turns } from "./Turn";
 import { lookForUpdate } from "./update";
+import { hideNotice, listenToModel, notice, undo } from "./own";
 import { Preview } from "./Preview";
 import { Button } from "@opencode/ui/button";
 import { Icon } from "@opencode/ui/icon";
@@ -114,6 +115,7 @@ export function App() {
       openRemote();
       const clocks = [setInterval(pollSpeed, 1000), setInterval(pollReading, 200), setInterval(followModel, 3000), setInterval(() => { if (computer.hidden || Object.values(state.sessions).some((s) => s.turn)) lookHidden(); }, 1500), setInterval(lookForUpdate, 6 * 3600_000)];
       lookForUpdate();
+      listenToModel().catch((e) => console.error(e));
       addEventListener("focus", lookAgain);
       const clicks = onNotificationClick((id) => state.sessions[id] && open(id));
       onCleanup(() => { removeEventListener("focus", lookAgain); clocks.forEach(clearInterval); clicks.then((off) => off()); });
@@ -169,7 +171,7 @@ export function App() {
       switch (last?.type) {
         case "reasoning": return "Thinking";
         case "agentMessage": return "Writing";
-        case "mcpToolCall": return last.status !== "inProgress" ? "Thinking" : last.server !== "computer" ? "Using a tool" : /^wait/.test(last.tool) ? "Waiting" : "Using the screen";
+        case "mcpToolCall": return last.status !== "inProgress" ? "Thinking" : last.server === "tephra" ? "Using Tephra" : last.server !== "computer" ? "Using a tool" : /^wait/.test(last.tool) ? "Waiting" : "Using the screen";
         case "commandExecution": return last.status === "inProgress" ? "Running a command" : "Thinking";
         case "contextCompaction": return "Compacting";
         default: return "Thinking";
@@ -232,6 +234,9 @@ export function App() {
         </div>
         <Show when={finding()}><Find in={() => content} close={() => { setFinding(false); document.querySelector<HTMLElement>(".composer textarea")?.focus(); }} /></Show>
         <div class="latest"><Show when={far() && state.active}><IconButton size="large" variant="neutral" icon={<Icon name="arrow-up" />} onClick={latest} aria-label="Jump to latest" title="Jump to latest" /></Show></div>
+        <Show when={notice()}>
+          <div class="own" role="status"><span>{notice()!.words}</span><Button size="small" onClick={undo}>Undo</Button><IconButton variant="ghost" icon={<Icon name="close" />} onClick={hideNotice} aria-label="Dismiss" title="Dismiss" /></div>
+        </Show>
         <Composer />
         <Show when={WEB}><Stats class="below" /></Show>
       </main>

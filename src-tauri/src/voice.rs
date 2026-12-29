@@ -39,8 +39,8 @@ const NANO: Builtin = Builtin {
     sum: "2afb16bce03e75f2c25aefc3dbc0eaba8734a98a6ddb3bba50147d6b6fcbcd89",
     size: 527_797_280,
 };
-/// The first one is the default. On the same sentence it wrote the same words as the full one in three quarters of the time.
-const BUILTINS: [&Builtin; 3] = [&Q5, &FULL, &NANO];
+/// The first one is the default. On the same sentence it took 0.3 seconds, Q5 0.8 and the full one 1.0.
+const BUILTINS: [&Builtin; 3] = [&NANO, &Q5, &FULL];
 
 fn builtin(id: &str) -> Option<&'static Builtin> {
     BUILTINS.iter().copied().find(|b| b.id == id)
@@ -67,7 +67,7 @@ fn voice_dir(app: &AppHandle) -> Result<PathBuf, String> {
     Ok(app.path().app_local_data_dir().map_err(|e| e.to_string())?.join("voice"))
 }
 
-/// Resolves the active voice model: explicit choice.json first, then any installed built-in (q5 -> full -> nano), else Q5.
+/// Resolves the active voice model: explicit choice.json first, then any installed built-in (nano -> q5 -> full), else Nano.
 fn resolve_choice(dir: &Path) -> Choice {
     if let Ok(raw) = fs::read_to_string(dir.join(CHOICE_FILE)) {
         if let Ok(c) = serde_json::from_str::<Choice>(&raw) {
@@ -270,26 +270,26 @@ mod tests {
     }
 
     #[test]
-    fn default_is_q5_unless_another_is_installed() {
+    fn default_is_nano_unless_another_is_installed() {
         let d = temp_dir("choice");
         let empty = info_for(&d);
-        assert_eq!((empty.active.as_str(), empty.ready, empty.offer_size), ("q5", false, Q5.size));
-
-        fs::write(d.join(NANO.name), b"").unwrap();
-        let nano = info_for(&d);
-        assert_eq!((nano.active.as_str(), nano.ready), ("nano", true));
-        assert_eq!(nano.installed, vec!["nano".to_string()]);
+        assert_eq!((empty.active.as_str(), empty.ready, empty.offer_size), ("nano", false, NANO.size));
 
         // Who has only the full one keeps it, without another download.
         fs::write(d.join(FULL.name), b"").unwrap();
         let full = info_for(&d);
         assert_eq!((full.active.as_str(), full.ready), ("full", true));
-        assert_eq!(full.installed, vec!["full".to_string(), "nano".to_string()]);
+        assert_eq!(full.installed, vec!["full".to_string()]);
 
         fs::write(d.join(Q5.name), b"").unwrap();
         let q5 = info_for(&d);
         assert_eq!((q5.active.as_str(), q5.ready), ("q5", true));
-        assert_eq!(q5.installed, vec!["q5".to_string(), "full".to_string(), "nano".to_string()]);
+        assert_eq!(q5.installed, vec!["q5".to_string(), "full".to_string()]);
+
+        fs::write(d.join(NANO.name), b"").unwrap();
+        let nano = info_for(&d);
+        assert_eq!((nano.active.as_str(), nano.ready), ("nano", true));
+        assert_eq!(nano.installed, vec!["nano".to_string(), "q5".to_string(), "full".to_string()]);
 
         fs::remove_file(d.join(FULL.name)).unwrap();
         save_choice(&d, &Choice { kind: "full".into(), path: String::new() }).unwrap();

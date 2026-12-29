@@ -6,24 +6,67 @@ use windows::Win32::{Foundation::{HWND, RECT}, System::{Com::*, Variant::{VARIAN
 /// A program that is busy may take for ever.
 const LONGEST: Duration = Duration::from_millis(2500);
 
-/// What is there, in words, or nothing if the program does not say.
-pub fn at(window: usize, x: i32, y: i32) -> Option<String> {
+/// Asks beside the work, which goes on if the program never answers.
+fn aside<T: Send + 'static>(f: impl FnOnce() -> Option<T> + Send + 'static) -> Option<T> {
     let (tell, told) = mpsc::channel();
     std::thread::spawn(move || {
         let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
-        let ask = || unsafe { look(window, x, y) }.ok().flatten();
-        // Edge and Chrome get their page ready only once somebody asks, and answer with a bare kind until then.
-        let got = match ask() {
-            Some(a) if a.contains('"') => Some(a),
-            Some(_) => { std::thread::sleep(Duration::from_millis(400)); ask().filter(|a| a.contains('"')) }
-            None => None,
-        };
-        let _ = tell.send(got);
+        let _ = tell.send(f());
     });
     told.recv_timeout(LONGEST).ok().flatten()
 }
 
-unsafe fn look(window: usize, x: i32, y: i32) -> windows::core::Result<Option<String>> {
+/// What the text field at a point holds. Nothing for a password, or if the program does not say.
+pub fn holds(window: usize, x: i32, y: i32) -> Option<String> {
+    aside(move || unsafe { field(window, x, y).ok().flatten()?.1.CurrentValue().ok().map(|v| v.to_string()) })
+}
+/// Puts text into the field at a point in place of what is there. True only if the field then holds it.
+pub fn fill(window: usize, x: i32, y: i32, text: &str) -> bool {
+    let text = text.to_string();
+    aside(move || unsafe {
+        let (_, value) = field(window, x, y).ok().flatten()?;
+        value.SetValue(&windows_core::BSTR::from(text.as_str())).ok()?;
+        // Some take it a moment later.
+        for _ in 0..10 {
+            if value.CurrentValue().ok()?.to_string() == text { return Some(true); }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        Some(false)
+    }).unwrap_or(false)
+}
+/// The field at a point that can be written in, or the one that what is there belongs to.
+unsafe fn field(window: usize, x: i32, y: i32) -> windows::core::Result<Option<(IUIAutomationElement, IUIAutomationValuePattern)>> {
+    let Some((uia, wants, mut e)) = find(window, x, y)? else { return Ok(None) };
+    let walk = uia.RawViewWalker()?;
+    for _ in 0..4 {
+        let kind = e.CachedControlType()?;
+        if [UIA_EditControlTypeId, UIA_ComboBoxControlTypeId, UIA_DocumentControlTypeId].contains(&kind) {
+            if e.CurrentIsPassword()?.as_bool() || !e.CurrentIsEnabled()?.as_bool() { return Ok(None); }
+            if let Ok(value) = e.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId) {
+                if !value.CurrentIsReadOnly()?.as_bool() { return Ok(Some((e, value))); }
+            }
+        }
+        let Ok(up) = walk.GetParentElementBuildCache(&e, &wants) else { break };
+        e = up;
+    }
+    Ok(None)
+}
+
+/// What is there, in words, or nothing if the program does not say.
+pub fn at(window: usize, x: i32, y: i32) -> Option<String> {
+    aside(move || {
+        let ask = || unsafe { look(window, x, y) }.ok().flatten();
+        // Edge and Chrome get their page ready only once somebody asks, and answer with a bare kind until then.
+        match ask() {
+            Some(a) if a.contains('"') => Some(a),
+            Some(_) => { std::thread::sleep(Duration::from_millis(400)); ask().filter(|a| a.contains('"')) }
+            None => None,
+        }
+    })
+}
+
+/// The smallest thing at a point.
+unsafe fn find(window: usize, x: i32, y: i32) -> windows::core::Result<Option<(IUIAutomation, IUIAutomationCacheRequest, IUIAutomationElement)>> {
     let began = Instant::now();
     let uia: IUIAutomation = CoCreateInstance(&CUIAutomation8, None, CLSCTX_INPROC_SERVER)?;
     let wants = uia.CreateCacheRequest()?;
@@ -47,7 +90,11 @@ unsafe fn look(window: usize, x: i32, y: i32) -> windows::core::Result<Option<St
             open.push(c);
         }
     }
-    let Some((_, e)) = best else { return Ok(None) };
+    Ok(best.map(|(_, e)| (uia, wants, e)))
+}
+
+unsafe fn look(window: usize, x: i32, y: i32) -> windows::core::Result<Option<String>> {
+    let Some((uia, wants, e)) = find(window, x, y)? else { return Ok(None) };
     // Text and pictures inside a button belong to it.
     let walk = uia.RawViewWalker()?;
     let mut e = e;
@@ -76,3 +123,46 @@ unsafe fn describe(e: &IUIAutomationElement) -> windows::core::Result<(String, b
     Ok((out, !said.is_empty()))
 }
 unsafe fn words(v: &VARIANT) -> Option<String> { let v = &v.Anonymous.Anonymous; (v.vt == VT_BSTR).then(|| v.Anonymous.bstrVal.to_string()) }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows_sys::Win32::UI::WindowsAndMessaging::*;
+
+    /// A window with a text field of Windows itself. It is far from every screen and never comes to the front.
+    fn window(password: bool) -> (usize, usize) {
+        let (tell, told) = mpsc::channel();
+        std::thread::spawn(move || unsafe {
+            let wide = |s: &str| s.encode_utf16().chain([0]).collect::<Vec<u16>>();
+            let (none, edit) = (std::ptr::null_mut(), wide("EDIT"));
+            let w = CreateWindowExW(WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW, wide("STATIC").as_ptr(), wide("fields").as_ptr(), WS_POPUP, -3000, 100, 400, 300, none, none, none, std::ptr::null());
+            let e = CreateWindowExW(0, edit.as_ptr(), wide("old words").as_ptr(), WS_CHILD | WS_VISIBLE | if password { ES_PASSWORD as u32 } else { 0 }, 50, 50, 300, 30, w, none, none, std::ptr::null());
+            ShowWindow(w, SW_SHOWNOACTIVATE);
+            tell.send((w as usize, e as usize)).unwrap();
+            let mut m = std::mem::zeroed();
+            while GetMessageW(&mut m, std::ptr::null_mut(), 0, 0) > 0 { TranslateMessage(&m); DispatchMessageW(&m); }
+        });
+        told.recv().unwrap()
+    }
+
+    #[test]
+    fn a_field_is_filled_and_tells_what_it_holds() {
+        let (w, e) = window(false);
+        let at = (-2900, 165);
+        assert_eq!(holds(w, at.0, at.1).as_deref(), Some("old words"));
+        assert!(fill(w, at.0, at.1, "Anthropic"));
+        assert_eq!(holds(w, at.0, at.1).as_deref(), Some("Anthropic"));
+        // The same by messages alone, for a program that does not answer.
+        crate::quiet::empty(e).unwrap();
+        crate::quiet::text(e, "Köln 2", Duration::from_millis(5)).unwrap();
+        std::thread::sleep(Duration::from_millis(100));
+        assert_eq!(holds(w, at.0, at.1).as_deref(), Some("Köln 2"));
+        assert_eq!(holds(w, -2990, 390), None, "there is no field");
+        assert!(!fill(w, -2990, 390, "x"));
+    }
+    #[test]
+    fn a_password_stays_unread() {
+        let (w, _) = window(true);
+        assert_eq!(holds(w, -2900, 165), None);
+    }
+}

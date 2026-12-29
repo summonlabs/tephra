@@ -50,6 +50,10 @@ pub fn computer_spoke(app: AppHandle) -> Result<(), String> {
     Ok(())
 }
 
+/// Whether the user wrote something that the model has not read. Codex hands it over with the answer to the next call.
+fn unread(spoke: Option<SystemTime>, told: SystemTime) -> bool { spoke.is_some_and(|at| at > told) }
+const UNREAD: &str = "Nothing was done: the user wrote to you while you were deciding this. Read that first. What they said last counts over anything older it does not fit with, also over earlier wishes that are not done yet. If this is still right after that, do it again. ";
+
 /// Turns the tools on or off, at once and for every session.
 #[tauri::command(async)]
 pub fn computer_switch(app: AppHandle, on: bool) -> Result<(), String> {
@@ -204,8 +208,10 @@ struct Computer {
     rounds: Rounds,
     /// Holds the model's mouse still after a move, until the picture is taken.
     resting: Option<quiet::Resting>,
-    /// Keeps the model's window from following the user's mouse, until the picture is taken.
-    aside: Option<quiet::Aside>,
+    /// Keeps the model's window from following the user's mouse while the model works in it.
+    lingering: Option<quiet::Lingering>,
+    /// When the model last got an answer. What the user wrote after that it has not read yet.
+    told: SystemTime,
     /// Tick timestamp of Tephra's own last foreground SendInput so yield_to_user ignores it.
     own_input: Option<u32>,
     /// Pending cursor restore `(orig, placed)` after a foreground hover, restored after screenshot.
@@ -886,13 +892,22 @@ impl Computer {
         let mut n = 0;
         // A menu or another window that lies over it would close if the front changed.
         let pointed: Vec<(i32, i32)> = actions.iter().filter_map(|a| [&a["from"], &a["to"], &a["target"]].into_iter().find_map(spot)).collect();
-        if w.looks && !share && !pointed.is_empty() && self.aside.is_none() && front() == window && pointed.iter().all(|p| under(window, *p) == window) {
+        if w.looks && !share && !pointed.is_empty() && self.lingering.is_none() && front() == window && pointed.iter().all(|p| under(window, *p) == window) {
             // What the user types in that moment would be lost, so their hands have to rest first.
             let began = Instant::now();
             while user_idle_ms(self.own_input) < RESTS && began.elapsed() < Duration::from_secs(3) { sleep(Duration::from_millis(20)); }
-            self.aside = quiet::Aside::begin(window);
-            if let Some(a) = &self.aside { self.own_input = a.tick; }
+            match quiet::Aside::begin(window) {
+                Ok(Some(aside)) => {
+                    self.own_input = aside.tick;
+                    self.lingering = Some(aside.linger());
+                }
+                Ok(None) => {}
+                Err(why) if game => return Ok(format!("It was not carried out: {why} ")),
+                Err(_) => {}
+            }
         }
+        // The action itself says where the mouse is.
+        if let Some(l) = &self.lingering { l.rests(None); }
         while n < actions.len() {
             if self.stopped.load(Ordering::Relaxed) { return Err("Stopped.".into()); }
             let a = &actions[n];
@@ -913,7 +928,7 @@ impl Computer {
                             self.used_front = true;
                             quiet::front_click(from, a["button"].as_str().unwrap_or("left"), same, millis(a, "duration_ms", PRESS)).map(|tick| { self.own_input = tick; })
                         } else {
-                            quiet::click(under(window, from), way, from, a["button"].as_str().unwrap_or("left"), same, millis(a, "duration_ms", PRESS))
+                            quiet::click(under(window, from), way, from, a["button"].as_str().unwrap_or("left"), same, millis(a, "duration_ms", PRESS), a["double"] == true)
                         }
                     } else if can_front_mouse(share, window, from, self.own_input) && owner(root(to.0, to.1)) == owner(window) {
                         if let Some((orig, placed)) = self.restore_cursor.take() { quiet::restore_cursor(orig, placed); }
@@ -950,23 +965,31 @@ impl Computer {
                         quiet::wheel(under(window, at), way, at, a["direction"].as_str().unwrap_or("down"), a["amount"].as_i64().unwrap_or(5) as i32)
                     }
                 }
-                "type_text" => quiet::text(target, a["text"].as_str().unwrap_or_default(), Duration::from_millis(KEY_GAP)),
+                "type_text" => {
+                    let words = a["text"].as_str().unwrap_or_default();
+                    // A field that takes its whole text from outside needs no keys at all.
+                    if a["replace"] == true && w.last.is_some_and(|(x, y)| ask::fill(under(window, (x, y)), x, y, words)) { Ok(()) }
+                    else {
+                        let ready = if a["replace"] == true { quiet::empty(target) } else { Ok(()) };
+                        ready.and_then(|_| quiet::text(target, words, Duration::from_millis(KEY_GAP)))
+                    }
+                }
                 "hold_key" => quiet::press(target, &[a["key"].as_str().unwrap_or_default().to_string()], Duration::from_millis(HOLD)),
                 "hotkey" => quiet::press(target, &a["keys"].as_array().into_iter().flatten().filter_map(Value::as_str).map(String::from).collect::<Vec<_>>(), Duration::from_millis(HOLD)),
                 other => Err(format!("{other} is not possible in a window of your own.")),
             };
-            if let Err(why) = done { self.aside = None; return Ok(format!("It was not carried out: {why} ")); }
+            if let Err(why) = done { return Ok(format!("It was not carried out: {why} ")); }
             n += 1;
             if n < actions.len() { sleep(GAP); }
         }
-        // After a click the user gets the front back at once. What shows under a mouse that only rests has to stay for the picture.
-        let rests = self.aside.is_some() && actions.last().is_some_and(|a| a["action"] == "move_pointer");
-        if !rests { self.aside = None; }
+        let end = Instant::now();
+        // What shows under a mouse that rests there takes a moment.
+        let rests = self.lingering.is_some() && actions.last().is_some_and(|a| a["action"] == "move_pointer");
+        self.lie();
         if !wait {
             sleep(GAP);
             return Ok(String::new());
         }
-        let end = Instant::now();
         let least = if rests || self.resting.is_some() || self.restore_cursor.is_some() { quiet::SHOWS } else { Duration::ZERO };
         loop {
             let done = self.settled(end, asked);
@@ -1011,6 +1034,39 @@ impl Computer {
 fn allowed(way: Way, share: bool) -> Way { if way == Way::Real && !share { Way::Held } else { way } }
 const KEEPS: &str = "This program may take only the user's real mouse, which the user keeps for themselves. Try its keys. If those do not do it either, tell the user that they can turn on \"Share my mouse\" in Tephra's Settings under \"Use this PC\". ";
 const BORROWS: &str = "This program takes only the user's real mouse, so Tephra borrows that for a moment at each action. Use steps to do several at once. ";
+/// A picture in another size. Made smaller, each pixel is the mean of those it stands for, which takes 4 ms for a window that
+/// fills a large screen, where the library takes 53.
+fn resized(raw: &[u8], wide: u32, high: u32, to_wide: u32, to_high: u32) -> Option<image::RgbImage> {
+    let (w, h, tw, th) = (wide as usize, high as usize, to_wide as usize, to_high as usize);
+    if raw.len() != w * h * 4 || raw.is_empty() || tw == 0 || th == 0 { return None; }
+    if tw >= w || th >= h {
+        let rgb = raw.chunks_exact(4).flat_map(|p| [p[2], p[1], p[0]]).collect();
+        let whole = image::RgbImage::from_raw(wide, high, rgb)?;
+        return Some(if (tw, th) == (w, h) { whole } else { image::imageops::resize(&whole, to_wide, to_high, image::imageops::FilterType::Triangle) });
+    }
+    let across: Vec<(usize, usize)> = (0..tw).map(|x| (x * w / tw, ((x + 1) * w).div_ceil(tw).min(w))).collect();
+    let mut out = vec![0u8; tw * th * 3];
+    let rows = th.div_ceil(4);
+    std::thread::scope(|s| for (n, part) in out.chunks_mut(rows * tw * 3).enumerate() {
+        let across = &across;
+        s.spawn(move || {
+            let mut sum = vec![0u32; w * 3];
+            for (j, line) in part.chunks_exact_mut(tw * 3).enumerate() {
+                let y = n * rows + j;
+                let (top, end) = (y * h / th, ((y + 1) * h).div_ceil(th).min(h));
+                sum.fill(0);
+                for row in top..end {
+                    for (s, p) in sum.chunks_exact_mut(3).zip(raw[row * w * 4..(row + 1) * w * 4].chunks_exact(4)) { s[0] += p[2] as u32; s[1] += p[1] as u32; s[2] += p[0] as u32; }
+                }
+                for (o, &(left, right)) in line.chunks_exact_mut(3).zip(across) {
+                    let all = ((right - left) * (end - top)) as u32;
+                    for (c, o) in o.iter_mut().enumerate() { *o = ((left..right).map(|x| sum[x * 3 + c]).sum::<u32>() / all) as u8; }
+                }
+            }
+        });
+    });
+    image::RgbImage::from_raw(to_wide, to_high, out)
+}
 /// Every so many pixels of a picture.
 fn thin(from: &[u8], wide: usize, high: usize, to_wide: usize, to_high: usize) -> Vec<u8> {
     let mut out = Vec::with_capacity(to_wide * to_high * 4);
@@ -1102,10 +1158,8 @@ impl Computer {
         let area = place(window);
         let (raw, rw, rh) = shown(window)?;
         let f = Frame::around([area[0], area[1], rw.max(1), rh.max(1)]);
-        let rgb = raw.chunks_exact(4).flat_map(|p| [p[2], p[1], p[0]]).collect();
-        let whole_img = image::RgbImage::from_raw(rw as u32, rh as u32, rgb).ok_or("the picture has the wrong size")?;
         let size = |n: i32| ((n as f64 / f.scale).round() as u32).max(1);
-        let shown_img = image::imageops::resize(&whole_img, size(rw), size(rh), image::imageops::FilterType::Triangle);
+        let shown_img = resized(&raw, rw as u32, rh as u32, size(rw), size(rh)).ok_or("the picture has the wrong size")?;
         let mut small = image::RgbImage::new(f.wide, f.high);
         let (left, top) = ((area[0] as f64 - f.x) / f.scale, (area[1] as f64 - f.y) / f.scale);
         image::imageops::replace(&mut small, &shown_img, left.round() as i64, top.round() as i64);
@@ -1497,10 +1551,12 @@ impl Computer {
         let mut why = String::new();
         // Whether a step that went wrong was carried out is not known, so only the ones after it are named as not done.
         let (mut done, mut unsure, mut settled) = (0, 0, true);
+        let asked = SystemTime::now();
         // Steps that belong together go to the controller at once: a click and what is typed there, or many clicks on one spot.
         while done < list.len() && why.is_empty() {
             if self.stopped.load(Ordering::Relaxed) { return Err("Stopped.".into()); }
             if !switch(&self.folder).exists() { return Err(OFF.into()); }
+            if unread(spoke(&self.folder), asked) { why = "the user wrote to you. ".into(); break; }
             if self.strayed(true)? { why = "the window was moved or has another size now. ".into(); break; }
             if let Some(window) = self.work.as_ref().filter(|w| w.way != Way::Real).map(|w| w.window) {
                 if self.yield_to_user(window, (done == 0).then_some(self.last_glance.as_ref()).flatten())? { why = "the user was using this window. ".into(); break; }
@@ -1538,6 +1594,7 @@ impl Computer {
             while !self.settled(end, asked) { sleep(Duration::from_millis(20)); }
         }
         let note = if done == list.len() { format!("All {done} steps done. ") } else { format!("Did {done} of {} steps, then stopped at step {}: {why}{}", list.len(), done + 1, not_done(&list[done + unsure..])) };
+        let note = match list[..done].last() { Some(a) if a["do"] == "type" => note + &self.arrived(a, None), _ => note };
         let mut now = self.show(&note)?;
         // What each click did, for a model that cannot tell it from the picture. What only showed up later was not in the last one.
         let clicks: Vec<_> = list[..done].iter().filter(|a| a["do"] == "click" && a["later"] != true)
@@ -1588,11 +1645,22 @@ impl Computer {
 
     fn run(&mut self, name: &str, a: &Value) -> Result<Value, String> {
         self.keep_watch();
-        let done = self.run_it(name, a);
-        (self.resting, self.aside) = (None, None);
+        // It is over once the user took the window back, or the model goes elsewhere.
+        let window = self.work.as_ref().map(|w| w.window);
+        if ["window", "work_in"].contains(&name) || !a["screen"].is_null() || self.lingering.as_ref().is_some_and(|l| !l.alive() || Some(l.window) != window) { self.lingering = None; }
+        let done = if name != "see" && unread(spoke(&self.folder), self.told) { self.show(UNREAD) } else { self.run_it(name, a) };
+        self.told = SystemTime::now();
+        self.resting = None;
+        if self.work.is_none() { self.lingering = None; }
+        self.lie();
         if let Some((orig, placed)) = self.restore_cursor.take() { quiet::restore_cursor(orig, placed); }
         self.keep_watch();
         done
+    }
+    /// Leaves the model's mouse where its last action was.
+    fn lie(&self) {
+        let (Some(l), Some(w)) = (&self.lingering, &self.work) else { return };
+        l.rests(w.last.map(|at| (under(w.window, at), at)));
     }
     fn keep_watch(&self) { *self.watched.lock().unwrap_or_else(|e| e.into_inner()) = (self.work.as_ref().map_or(0, |w| w.window), Some(Instant::now())); }
     fn run_it(&mut self, name: &str, a: &Value) -> Result<Value, String> {
@@ -1638,6 +1706,23 @@ impl Computer {
         Ok(done)
     }
 
+    /// Whether typed text is in its field, as far as the program tells or its window shows.
+    fn arrived(&self, a: &Value, before: Option<&(usize, Vec<u8>)>) -> String {
+        let Some(w) = self.work.as_ref().filter(|w| w.way != Way::Real) else { return String::new() };
+        let one = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ");
+        let words = one(a["text"].as_str().unwrap_or_default());
+        if let Some(holds) = w.last.and_then(|(x, y)| ask::holds(under(w.window, (x, y)), x, y)) {
+            let holds = one(&holds);
+            let short: String = holds.chars().take(200).collect();
+            return if holds.contains(&words) { format!("The field now holds \"{short}\". ") } else { format!("The text did not arrive as typed: the field holds \"{short}\". Click into it and type with replace. ") };
+        }
+        // A window that looks exactly as before has taken no text. One where other things move does not tell.
+        match (before, &self.after) {
+            (Some(b), Some(n)) if b.0 == n.0 && b.1 == n.1 => "Nothing in the window changed, so the text did not arrive. Click into the field first, then type. ".into(),
+            _ => String::new(),
+        }
+    }
+
     fn carry_out(&mut self, name: &str, a: &Value, pre: Option<&(usize, Vec<u8>)>) -> Result<Value, String> {
         if name != "see" && name != "wait" { self.step_back(); }
         if name != "window" { if let Some(window) = self.unasked(name, a)? { return self.take(window, TAKEN); } }
@@ -1679,6 +1764,7 @@ impl Computer {
                 }
                 if let (Some(before), Some(after)) = (&before, &after) { note += self.dulled(a, before, after, answered); note += self.learn(answered); } else { self.dull.2 = 0; }
                 self.after = after;
+                if name == "type" { note += &self.arrived(a, pre); }
                 done[1]["text"] = json!(note + done[1]["text"].as_str().unwrap_or_default());
                 let stuck = before.is_some() && (self.tried(a, answered) || self.dull.2 == 3);
                 self.closer(done, stuck, a)
@@ -1697,7 +1783,11 @@ impl Computer {
                 let target = self.point(a, "x", "y")?;
                 let hold = a["hold"].as_u64().unwrap_or(PRESS).clamp(PRESS, 10_000);
                 let note = match a["remember"].as_str().map(str::trim).filter(|n| !n.is_empty()) { Some(name) => self.remember(name, &target)?, None => String::new() };
-                Ok((json!({ "action": "drag", "from": target, "to": target, "button": a["button"].as_str().unwrap_or("left"), "duration_ms": hold, "steps": 2 }), a["count"].as_u64().unwrap_or(1).clamp(1, 3) as usize, note))
+                let count = a["count"].as_u64().unwrap_or(1).clamp(1, 3) as usize;
+                let mut action = json!({ "action": "drag", "from": target, "to": target, "button": a["button"].as_str().unwrap_or("left"), "duration_ms": hold, "steps": 2 });
+                // Several clicks in a row on one spot are single ones, unless a double click is asked for.
+                if count > 1 && self.work.as_ref().is_some_and(|w| w.way != Way::Real) { action["double"] = json!(true); }
+                Ok((action, count, note))
             }
             "move" => once(json!({ "action": "move_pointer", "target": self.point(a, "x", "y")? })),
             "drag" => once(json!({ "action": "drag", "from": self.point(a, "x", "y")?, "to": self.point(a, "to_x", "to_y")? })),
@@ -1706,7 +1796,16 @@ impl Computer {
                 let text = words("text")?;
                 if text.chars().count() > TYPED { return Err(format!("Type at most {TYPED} characters at a time.")); }
                 self.meant(a, &[])?;
-                once(json!({ "action": "type_text", "target": focused, "text": text, "interval_ms": KEY_GAP }))
+                let replace = a["replace"] == true;
+                // With the user's own keyboard the usual keys do it.
+                if replace && self.work.as_ref().is_none_or(|w| w.way == Way::Real) {
+                    let note = self.carry(json!({ "action": "hotkey", "target": focused, "keys": ["ctrl", "a"] }), 1)?;
+                    if !note.is_empty() { return Err(note); }
+                }
+                let mut action = json!({ "action": "type_text", "target": focused, "text": text, "interval_ms": KEY_GAP });
+                // The controller takes no words it does not know.
+                if replace && self.work.as_ref().is_some_and(|w| w.way != Way::Real) { action["replace"] = json!(true); }
+                once(action)
             }
             "press" => {
                 words("keys")?;
@@ -1734,6 +1833,7 @@ fn tools() -> Value {
     const LONG: &str = "A script that waits must begin with this line, or it is cut off after 10 seconds: // @exec: {\"yield_time_ms\": 130000}";
     let seconds = json!({ "type": "number", "description": "The longest to wait, up to 120" });
     let window = json!({ "type": "string", "description": "Part of the title of the window you mean. If it is behind another, it comes to the front and nothing is typed yet" });
+    let replace = json!({ "type": "boolean", "description": "True to put the text in place of all that is in the field, instead of selecting or deleting that first" });
     let tool = |name: &str, what: &str, args: Value, need: &[&str]| json!({
         "name": name,
         "description": format!("{what} Returns a picture of the screen afterwards, or why nothing was done: for (const c of result.content) c.type === 'image' ? image(c) : text(c.text). Of several in one script, only the last picture reaches you"),
@@ -1749,13 +1849,13 @@ fn tools() -> Value {
         tool("wait_and_press", &format!("Like wait, but presses remembered buttons by itself whenever they show up, and goes on waiting. A button is remembered by clicking it once with remember. {LONG}"), json!({ "seconds": seconds, "buttons": { "type": "array", "items": { "type": "string" }, "description": "Names given with remember" } }), &["seconds", "buttons"]),
         tool("steps", &format!("Does up to {STEPS} actions one after another and shows the screen once, at the end. Faster than one at a time. Every point is one in your last picture. It stops by itself and tells you where if something is not as you saw it. {LONG}"), json!({ "steps": { "type": "array", "minItems": 1, "maxItems": STEPS, "items": { "type": "object", "required": ["do"], "additionalProperties": false, "properties": {
             "do": { "type": "string", "enum": ["click", "type", "press", "scroll", "drag", "move"] }, "what": { "type": "string", "description": "For click: what is at that point, in a few words" }, "x": x, "y": y, "to_x": x, "to_y": y,
-            "button": { "type": "string", "enum": ["left", "right", "middle"] }, "count": { "type": "integer" }, "hold": { "type": "integer" }, "text": { "type": "string" }, "keys": { "type": "string" }, "window": window,
+            "button": { "type": "string", "enum": ["left", "right", "middle"] }, "count": { "type": "integer" }, "hold": { "type": "integer" }, "text": { "type": "string" }, "replace": replace, "keys": { "type": "string" }, "window": window,
             "direction": { "type": "string", "enum": ["up", "down", "left", "right"] }, "amount": { "type": "integer" },
             "later": { "type": "boolean", "description": "True if this only shows up or changes after an earlier step, so it looks different from your last picture" } } } } }), &["steps"]),
         tool("move", "Moves the mouse to a point without clicking, to find out what is there. Many programs then tell its name, its description, its value and whether it is switched off. Others show it in the picture.", json!({ "x": x, "y": y }), &["x", "y"]),
         tool("drag", "Drags from one point to another.", json!({ "x": x, "y": y, "to_x": x, "to_y": y }), &["x", "y", "to_x", "to_y"]),
         tool("scroll", "Scrolls at a point.", json!({ "x": x, "y": y, "direction": { "type": "string", "enum": ["up", "down", "left", "right"] }, "amount": { "type": "integer", "description": "Wheel steps, 5 if left out" } }), &["x", "y", "direction"]),
-        tool("type", "Types text into the window in front, where the cursor is.", json!({ "text": { "type": "string" }, "window": window }), &["text", "window"]),
+        tool("type", "Types text into the window in front, where the cursor is. Click into the field first.", json!({ "text": { "type": "string" }, "replace": replace, "window": window }), &["text", "window"]),
         tool("press", "Presses a key, or keys together.", json!({ "keys": { "type": "string", "description": "For example enter, ctrl+s, win+up (maximize) or alt+f4 (close)" }, "window": window }), &["keys", "window"]),
     ])
 }
@@ -1775,7 +1875,7 @@ pub fn serve(folder: PathBuf) {
         std::thread::spawn(move || { let of = folder.clone(); veil::serve(folder, watched, over, move || pointer::choice(&of).unseen) })
     };
     let (buttons, ways) = (load_buttons(&folder), load_ways(&folder));
-    let mut computer = Computer { folder, controller: None, work: None, ways, pointer: place.clone(), watched: watched.clone(), starting: None, seen: None, used: None, state: None, pending: None, running: running.clone(), stopped: Arc::default(), dull: (0.0, 0.0, 0), tries: Tries::default(), rounds: Rounds::default(), resting: None, aside: None, own_input: None, restore_cursor: None, used_front: false, last_glance: None, pre_glance: None, after: None, settle: Settle::new(960), restless: 0, moving: false, buttons };
+    let mut computer = Computer { folder, controller: None, work: None, ways, pointer: place.clone(), watched: watched.clone(), starting: None, seen: None, used: None, state: None, pending: None, running: running.clone(), stopped: Arc::default(), dull: (0.0, 0.0, 0), tries: Tries::default(), rounds: Rounds::default(), resting: None, lingering: None, told: SystemTime::now(), own_input: None, restore_cursor: None, used_front: false, last_glance: None, pre_glance: None, after: None, settle: Settle::new(960), restless: 0, moving: false, buttons };
     let stop = computer.stopped.clone();
     let answer_file = computer.folder.join(format!("{ANSWER}{}.json", std::process::id()));
     // Requests are read here while one is carried out, so that Stop reaches it at once.
@@ -1847,6 +1947,23 @@ mod tests {
         let at = |a: [i32; 4], x: f64, y: f64| { let f = Frame::around(a); ((a[2] as f64 * x + a[0] as f64 - f.x) / f.scale, (a[3] as f64 * y + a[1] as f64 - f.y) / f.scale) };
         let (one, two) = (at([0, 0, 2000, 1200], 0.3, 0.7), at([500, 90, 1000, 600], 0.3, 0.7));
         assert!((one.0 - two.0).abs() < 0.01 && (one.1 - two.1).abs() < 0.01);
+    }
+    #[test]
+    fn a_smaller_picture_keeps_its_places_and_colors() {
+        // Left half blue, right half red, as blue, green, red and nothing.
+        let raw: Vec<u8> = (0..90).flat_map(|_| (0..160).flat_map(|x| if x < 80 { [200, 0, 0, 0] } else { [0, 0, 200, 0] })).collect();
+        let p = super::resized(&raw, 160, 90, 70, 40).unwrap();
+        assert_eq!((p.dimensions(), p.get_pixel(5, 39).0, p.get_pixel(69, 0).0), ((70, 40), [0, 0, 200], [200, 0, 0]));
+        assert_eq!(super::resized(&raw, 160, 90, 160, 90).unwrap().get_pixel(159, 89).0, [200, 0, 0]);
+        assert_eq!(super::resized(&raw, 160, 90, 320, 180).unwrap().dimensions(), (320, 180));
+        assert!(super::resized(&raw, 161, 90, 70, 40).is_none());
+    }
+    #[test]
+    fn a_message_not_read_yet_comes_before_the_next_action() {
+        use super::{unread, Duration, SystemTime};
+        let told = SystemTime::now();
+        assert!(!unread(None, told) && !unread(Some(told - Duration::from_secs(1)), told));
+        assert!(unread(Some(told + Duration::from_millis(5)), told));
     }
     #[test]
     fn an_action_says_where_it_goes() {

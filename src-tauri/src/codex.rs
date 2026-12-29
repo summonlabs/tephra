@@ -40,8 +40,11 @@ const SCREEN: &str = " Only the mcp__computer tools see and use the user's scree
 is on. The user can switch it at any moment with Ctrl+U; while it is off the tools answer that. \
 You run in the window titled Tephra, and its Stop button ends your work.";
 
-fn instructions(screen: bool) -> String {
-    [INSTRUCTIONS, TOOL_NOTES, if cfg!(windows) { WINDOWS_NOTES } else { "" }, if screen { SCREEN } else { NO_SCREEN }].concat()
+/// The user talks to the model and to Tephra through the same microphone.
+const OWN: &str = " With the mcp__tephra tools you start, open and name the user's chats in Tephra and change some of its settings, when they ask for that.";
+
+fn instructions(screen: bool, own: bool) -> String {
+    [INSTRUCTIONS, TOOL_NOTES, if cfg!(windows) { WINDOWS_NOTES } else { "" }, if screen { SCREEN } else { NO_SCREEN }, if own { OWN } else { "" }].concat()
 }
 
 /// The user's own Codex. The native program inside an npm install starts faster than its Node wrapper.
@@ -83,7 +86,7 @@ pub fn command(codex: &Path) -> Command {
     cmd
 }
 
-fn catalog_entry(model: &Value, priority: usize, screen: bool) -> Option<Value> {
+fn catalog_entry(model: &Value, priority: usize, screen: bool, own: bool) -> Option<Value> {
     let id = model["id"].as_str()?;
     let context = model["context_length"].as_u64().unwrap_or(131_072);
     let efforts: Vec<&str> = model["reasoning"]["supported_efforts"]
@@ -133,18 +136,18 @@ fn catalog_entry(model: &Value, priority: usize, screen: bool) -> Option<Value> 
         "supports_reasoning_effort_updates": true,
         "tool_mode": "code_mode_only",
         "multi_agent_version": "v2",
-        "base_instructions": instructions(screen)
+        "base_instructions": instructions(screen, own)
     }))
 }
 
 /// Tephra keeps its own Codex home, so the user's Codex settings are never touched.
-fn write_home(home: &Path, models: &Value, model: &str, compact: Option<u64>, computer: Option<&Path>) -> Result<(), String> {
+fn write_home(home: &Path, models: &Value, model: &str, compact: Option<u64>, computer: Option<&Path>, own: Option<&Path>) -> Result<(), String> {
     let entries: Vec<Value> = models["data"]
         .as_array()
         .into_iter()
         .flatten()
         .enumerate()
-        .filter_map(|(i, m)| catalog_entry(m, i, computer.is_some()))
+        .filter_map(|(i, m)| catalog_entry(m, i, computer.is_some(), own.is_some()))
         .collect();
     let first = entries
         .iter()
@@ -182,12 +185,16 @@ memories = false
 
 [windows]
 sandbox = "unelevated"
-{computer}{guard}"#,
+{computer}{own}{guard}"#,
         base = crate::relay::address(),
         compact = compact.map(|n| format!("model_auto_compact_token_limit = {n}\n")).unwrap_or_default(),
         // Looking needs no answer from the user; everything else asks in the way the window decides.
         computer = computer.zip(std::env::current_exe().ok()).map(|(folder, exe)| format!(
             "\n[mcp_servers.computer]\ncommand = {}\nargs = [\"--computer\", {}]\nstartup_timeout_sec = 20\ntool_timeout_sec = 150\ndefault_tools_approval_mode = \"writes\"\n",
+            json!(exe.to_string_lossy()), json!(folder.to_string_lossy()))).unwrap_or_default(),
+        // The user asked for it in so many words, and can undo each of these in the window.
+        own = own.zip(std::env::current_exe().ok()).map(|(folder, exe)| format!(
+            "\n[mcp_servers.tephra]\ncommand = {}\nargs = [\"--own\", {}]\nstartup_timeout_sec = 20\ntool_timeout_sec = 30\ndefault_tools_approval_mode = \"approve\"\n",
             json!(exe.to_string_lossy()), json!(folder.to_string_lossy()))).unwrap_or_default(),
         guard = std::env::current_exe().map(|exe| crate::guard::settings(&exe)).unwrap_or_default(),
         model = first["slug"],
@@ -232,7 +239,8 @@ pub fn engine_start(app: AppHandle, engine: State<Engine>, name: String, version
     let (home, log) = if name == "main" { ("codex", "engine.log") } else { ("codex-trial", "trial.log") };
     let home = data.join(home);
     let computer = if computer && name == "main" { Some(crate::computer::folder(&app)?).filter(|f| f.is_dir()) } else { None };
-    write_home(&home, &models, &model, compact, computer.as_deref())?;
+    let own = if name == "main" { Some(crate::own::folder(&app)?) } else { None };
+    write_home(&home, &models, &model, compact, computer.as_deref(), own.as_deref())?;
     if name == "main" {
         let context = models["data"].as_array().into_iter().flatten().find(|m| m["id"] == model.as_str()).and_then(|m| m["context_length"].as_u64()).unwrap_or(131_072);
         crate::relay::set_room(compact.unwrap_or(context * 9 / 10) as usize);
@@ -296,13 +304,14 @@ mod tests {
     fn the_screen_is_offered_only_when_asked() {
         let home = Path::new(env!("CARGO_MANIFEST_DIR")).join("target/test-home");
         let models = json!({ "data": [{ "id": "m", "architecture": { "input_modalities": ["text", "image"] }, "reasoning": { "supported_efforts": ["low"], "default_effort": "low" } }] });
-        write_home(&home, &models, "m", None, None).unwrap();
+        write_home(&home, &models, "m", None, None, None).unwrap();
         assert!(!fs::read_to_string(home.join("config.toml")).unwrap().contains("mcp_servers"));
         let told = || fs::read_to_string(home.join("catalog.json")).unwrap().contains("You cannot see or use the user's screen here");
         assert!(told());
-        write_home(&home, &models, "m", Some(50_000), Some(Path::new("C:\\a b\\c"))).unwrap();
+        write_home(&home, &models, "m", Some(50_000), Some(Path::new("C:\\a b\\c")), Some(Path::new("C:\\o"))).unwrap();
         assert!(!told());
         let config = fs::read_to_string(home.join("config.toml")).unwrap();
+        assert!(config.contains("\n[mcp_servers.tephra]\n") && config.contains(r#"args = ["--own", "C:\\o"]"#));
         assert!(config.contains("\n[mcp_servers.computer]\n") && config.contains(r#"args = ["--computer", "C:\\a b\\c"]"#) && config.contains("\ndefault_tools_approval_mode = \"writes\"\n"));
     }
 }

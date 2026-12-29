@@ -24,6 +24,7 @@ mod spots;
 mod settle;
 mod tray;
 mod notify;
+mod own;
 mod patch;
 mod veil;
 mod windows;
@@ -36,6 +37,8 @@ fn main() {
     if let (Some("--computer"), Some(folder)) = (std::env::args().nth(1).as_deref(), std::env::args_os().nth(2)) {
         return computer::serve(folder.into());
     }
+    // And a third time, to let the model start chats and change settings in the window.
+    if let (Some("--own"), Some(folder)) = (std::env::args().nth(1).as_deref(), std::env::args_os().nth(2)) { return own::serve(folder.into()); }
     // It also does so before every command, to ask whether the command may run.
     if std::env::args().nth(1).as_deref() == Some("--guard") { return guard::serve(); }
     let context = tauri::generate_context!();
@@ -109,6 +112,8 @@ fn main() {
             links::forget_pages,
             links::explore,
             notify::notify,
+            own::own_listen,
+            own::own_answer,
             tray::tray,
             readout::readout,
             readout::readout_doing,

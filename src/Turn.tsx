@@ -4,6 +4,7 @@ import { Diff, fileName, openChanges, tally } from "./Changes";
 import { describe, plainCommand } from "./command";
 import { moveWords } from "./folders";
 import { onScreen } from "./computer";
+import { onOwn } from "./own";
 import { Markdown } from "./Markdown";
 import { Button } from "@opencode/ui/button";
 import { TextShimmer } from "@opencode/ui/text-shimmer";
@@ -42,6 +43,7 @@ export function doing(i: Item | undefined): string {
     case "webSearch": return "Searching the web";
     case "contextCompaction": return "Making room for more";
     case "mcpToolCall": if (i.server === "computer") return onScreen(i.tool, i.arguments);
+      if (i.server === "tephra") return onOwn(i.tool, i.arguments);
     // falls through
     case "dynamicToolCall": return `Using ${i.tool}`;
     default: return "Thinking";

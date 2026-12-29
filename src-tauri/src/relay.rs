@@ -15,6 +15,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::thread;
+use std::time::{Duration, Instant};
 
 /// Thoughts and remarks shorter than this are stubs, unless they are a whole sentence.
 const STUB: usize = 40;
@@ -92,6 +93,7 @@ fn pass(client: &TcpStream) -> io::Result<()> {
     // Codex gives only its compaction requests no tools.
     let compacting = request.as_ref().is_some_and(|r| r["tools"].as_array().is_none_or(|t| t.is_empty()));
     if let Some(r) = request.as_mut() {
+        rejoin(r, compacting, LONGEST);
         if tidy(r) | mark_read(r) | pass_on(r, compacting) | forget_pictures(r, ROOM.load(Ordering::Relaxed)) | same_start(r, compacting) {
             body = serde_json::to_vec(r)?;
         }
@@ -186,8 +188,39 @@ pub fn note(line: &str, folder: &Path) {
     }).collect();
     let mut answers = ANSWERS.lock().unwrap();
     // Without it, an older picture would pass for the one after this action.
-    if parts.is_empty() { answers.remove(session); } else { answers.insert(session.into(), parts); }
+    answers.insert(session.into(), parts);
 }
+
+/// How Codex begins the output of a script it did not wait for.
+const RUNNING: &str = "Script running with cell ID";
+/// An action takes 1 to 2 seconds. After this the model gets the message without a picture, as Codex meant it.
+const LONGEST: Duration = Duration::from_secs(4);
+
+/// Puts a message from the user and the picture of the action it came in the middle of back together.
+///
+/// Codex cuts an action short as soon as the user writes, and asks the model at once: with the message, but without the
+/// picture. The model then spent a step on asking for the picture, and went on with its old plan. Measured in a session of
+/// 15 minutes by voice: 15 of 34 messages. So the request waits for the action, which that message brings to its end, and
+/// its answer goes where it belongs, before the message.
+fn rejoin(request: &Value, compacting: bool, longest: Duration) {
+    let (Some(session), Some(items), false) = (request["prompt_cache_key"].as_str(), request["input"].as_array(), compacting) else { return };
+    let said = |i: &&Value| i["type"] == "message" && i["role"] == "user";
+    let news = items.iter().rev().take_while(said).count();
+    let Some(cut) = items.len().checked_sub(news + 1).map(|n| &items[n]).filter(|i| news > 0 && first(&i["output"]).is_some_and(|t| t.starts_with(RUNNING))) else { return };
+    let Some(id) = cut["call_id"].as_str() else { return };
+    // Only a script that does nothing after its one action is over with it.
+    let one = |i: &&Value| i["call_id"] == id && i["input"].as_str().is_some_and(|s| s.matches("tools.").count() == 1 && s.contains("tools.mcp__computer__"));
+    if !items.iter().any(|i| one(&i)) || ADDED.lock().unwrap().iter().any(|(k, _)| k == id) { return; }
+    let began = Instant::now();
+    let answer = loop {
+        if let Some(a) = ANSWERS.lock().unwrap().remove(session) { break a; }
+        if began.elapsed() >= longest { return; }
+        thread::sleep(Duration::from_millis(5));
+    };
+    if !answer.is_empty() { ADDED.lock().unwrap().push((id.into(), answer)); }
+}
+/// The first words of an output.
+fn first(output: &Value) -> Option<&str> { output.as_str().or_else(|| output[0]["text"].as_str()) }
 
 /// Gives the model the last answer of the screen tools if its script did not. Models forget to, and then need a second
 /// step just to look. True if the request was changed.
@@ -195,7 +228,7 @@ fn pass_on(request: &mut Value, compacting: bool) -> bool {
     let Some(session) = request["prompt_cache_key"].as_str().map(String::from) else { return false };
     let Some(items) = request["input"].as_array_mut() else { return false };
     let is_output = |i: &Value| i["type"].as_str().is_some_and(|t| t.ends_with("_call_output"));
-    let answer = ANSWERS.lock().unwrap().remove(&session);
+    let answer = ANSWERS.lock().unwrap().remove(&session).filter(|a| !a.is_empty());
     let mut added = ADDED.lock().unwrap();
     let fresh = items.iter().rposition(|i| !is_output(i)).map_or(0, |n| n + 1);
     if let (Some(answer), Some(id), false) = (answer, items.last().filter(|i| is_output(i)).and_then(|i| i["call_id"].as_str()), compacting) {
@@ -219,6 +252,8 @@ fn pass_on(request: &mut Value, compacting: bool) -> bool {
     let mut changed = false;
     for item in items.iter_mut().filter(|i| is_output(i)) {
         let Some((_, parts)) = added.iter().find(|(id, _)| item["call_id"] == id.as_str()) else { continue };
+        // With its answer there, a script that was cut short is over, and there is nothing to wait for.
+        if first(&item["output"]).is_some_and(|t| t.starts_with(RUNNING)) { item["output"] = json!([{"type": "input_text", "text": "Script completed\nOutput:\n"}]); }
         if let Value::String(s) = &item["output"] { item["output"] = json!([{"type": "input_text", "text": s}]); }
         if let Some(output) = item["output"].as_array_mut() { output.extend(parts.iter().cloned()); changed = true; }
     }
@@ -418,6 +453,41 @@ fn tidy(request: &mut Value) -> bool {
 
 #[cfg(test)]
 mod tests {
+    /// The request of 22:29:40 on 2026-12-28, in short.
+    #[test]
+    fn a_message_in_the_middle_of_an_action_comes_with_its_picture() {
+        let call = |id: &str, input: &str| json!({ "type": "custom_tool_call", "call_id": id, "name": "exec", "input": input });
+        let running = |id: &str| json!({ "type": "custom_tool_call_output", "call_id": id, "output": "Script running with cell ID 132\nWall time 0.6 seconds\nOutput:\n" });
+        let you = json!({ "type": "message", "role": "user", "content": [{ "type": "input_text", "text": "We don't have that money." }] });
+        let one = "const r = await tools.mcp__computer__click({x:325,y:137});\nfor (const c of r.content) c.type === 'image' ? image(c) : text(c.text);";
+        let request = |session: &str, id: &str, input: &str| json!({ "prompt_cache_key": session, "tools": [{}], "input": [call(id, input), running(id), you.clone()] });
+        let answer = vec![json!({ "type": "input_image", "image_url": "data:image/jpeg;base64,AA", "detail": "high" }), json!({ "type": "input_text", "text": "Your window. Window in front, which gets the keys: Game" })];
+        // The action ends a moment after the request.
+        let late = answer.clone();
+        let tool = thread::spawn(move || { thread::sleep(Duration::from_millis(120)); ANSWERS.lock().unwrap().insert("rejoin-a".into(), late); });
+        let (mut r, began) = (request("rejoin-a", "ra", one), Instant::now());
+        rejoin(&r, false, LONGEST);
+        assert!(began.elapsed() < Duration::from_secs(2));
+        tool.join().unwrap();
+        assert!(pass_on(&mut r, false));
+        let output = r["input"][1]["output"].clone();
+        assert_eq!((output[0]["text"].as_str().unwrap().starts_with("Script completed"), &output[1], &r["input"][2]), (true, &answer[0], &you));
+        // Every later request says the same, so the start of the prompt stays as it is.
+        let mut later = request("rejoin-a", "ra", one);
+        later["input"].as_array_mut().unwrap().push(json!({ "type": "message", "role": "assistant", "content": [{ "type": "output_text", "text": "All right." }] }));
+        rejoin(&later, false, LONGEST);
+        assert!(pass_on(&mut later, false));
+        assert_eq!(later["input"][1]["output"], output);
+        // A script with more to do is still running, and an action that takes too long is not waited for.
+        for (id, input) in [("rb", "await tools.mcp__computer__click({}); await tools.exec_command({});"), ("rc", one)] {
+            let mut r = request("rejoin-b", id, input);
+            let began = Instant::now();
+            rejoin(&r, false, Duration::from_millis(40));
+            assert!(began.elapsed() < Duration::from_millis(400) && !pass_on(&mut r, false));
+            assert!(r["input"][1]["output"].as_str().unwrap().starts_with(RUNNING));
+        }
+    }
+
     use super::*;
 
     #[test]

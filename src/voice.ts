@@ -8,9 +8,9 @@ import { sentence } from "./store";
 
 export type VoiceKind = "full" | "q5" | "nano";
 export const VOICE_MODELS = [
-  { value: "q5", label: "Cohere Transcribe 2 — Q5 (1.66 GB, recommended)" },
+  { value: "nano", label: "Cohere Transcribe 2 Nano — Q8 (528 MB, fastest, recommended)" },
+  { value: "q5", label: "Cohere Transcribe 2 — Q5 (1.66 GB)" },
   { value: "full", label: "Cohere Transcribe 2 — Q8 (2.35 GB)" },
-  { value: "nano", label: "Cohere Transcribe 2 Nano — Q8 (528 MB, fastest)" },
   { value: "custom", label: "Custom file (.gguf / .bin)…" },
 ];
 export const VOICE_SIZES: Record<string, number> = {
@@ -44,7 +44,7 @@ export const [voice, set] = createStore({
   stage: "" as Stage, free: false, done: 0, total: 0, rate: 0, seconds: 0, level: 0, wave: [] as number[], problem: "",
   /** What was heard so far and is not sent yet. */
   heard: "",
-  pick: "q5" as VoiceKind,
+  pick: "nano" as VoiceKind,
   downloading: "" as VoiceKind | "",
   info: null as VoiceInfo | null,
 });
@@ -55,7 +55,7 @@ export const speaking = () => voice.stage === "listening" || voice.stage === "wr
 const RATE = 16_000;
 const PIECE = 1024;
 /** Hands-free sends after this long without a voice, and waits longer when the words stop in the middle of a sentence. */
-const wait = (words: string) => ((unfinished(words) ? 3 : 1.3) * RATE) / PIECE;
+const wait = (words: string) => ((unfinished(words) ? 3 : 1) * RATE) / PIECE;
 /** How much was said. A new reading may change a word or a comma without anything new being said. */
 const size = (words: string) => words.replace(/[^\p{L}\p{N}]+/gu, "").length;
 /** Past this length the start of a recording is settled, so that each new reading stays quick. */
@@ -270,7 +270,7 @@ export async function talk(begin: () => Write, post: () => void, free = false) {
 }
 
 export async function getVoice(kind?: string) {
-  const target = (kind ?? voice.pick ?? "q5") as VoiceKind;
+  const target = (kind ?? voice.pick ?? "nano") as VoiceKind;
   set({ stage: "download", downloading: target, done: 0, total: 0, rate: 0, problem: "" });
   const progress = new Channel<[number, number]>();
   const track = rateTracker();
