@@ -1799,6 +1799,8 @@ impl Computer {
     /// Says what keys changed in the model's window where that is little, with a close-up in a game.
     fn keyed(&mut self, mut done: Value, before: &(usize, Vec<u8>), keys: &[(String, u64)]) -> Result<Value, String> {
         let (Some(wide), Some(game)) = (self.seen.as_ref().map(|s| (s.width, s.height)), self.work.as_ref().map(|w| w.game)) else { return Ok(done) };
+        // Keys that were never pressed changed nothing for another reason, which is said already.
+        if done[1]["text"].as_str().is_some_and(|t| t.contains("not carried out")) { return Ok(done); }
         // What the last key changed is drawn a moment later, and would pass for something that moves by itself.
         sleep(Duration::from_millis(120));
         let mut now = self.glance();

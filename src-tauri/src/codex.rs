@@ -287,6 +287,29 @@ pub fn engine_send(engine: State<Engine>, name: String, message: String) -> Resu
 mod tests {
     use super::*;
 
+    /// What `engine_start` sets up, for a play test without the window: Codex' home, and the relay with a real Basalt behind it.
+    /// Every line of its input is a report of Codex, as in `engine_start`. TRIAL_EXE is the Tephra whose tools are tried.
+    #[test]
+    #[ignore = "needs a Basalt with a model"]
+    fn a_session_for_a_trial() {
+        let env = |k: &str| std::env::var(k).unwrap_or_else(|_| panic!("{k} is missing"));
+        crate::basalt::basalt_address(env("BASALT")).unwrap();
+        let (home, tools, compact) = (PathBuf::from(env("TRIAL_HOME")), PathBuf::from(env("TRIAL_TOOLS")), std::env::var("TRIAL_COMPACT").ok().and_then(|n| n.parse().ok()));
+        let models = crate::basalt::basalt_models().unwrap();
+        let model = models["data"].as_array().unwrap().iter().find(|m| m["status"]["value"] == "loaded").unwrap_or(&models["data"][0]).clone();
+        let id = model["id"].as_str().unwrap();
+        write_home(&home, &models, id, compact, Some(&tools), None).unwrap();
+        let (file, me) = (home.join("config.toml"), std::env::current_exe().unwrap());
+        let config = fs::read_to_string(&file).unwrap().replace(&json!(me.to_string_lossy()).to_string(), &json!(env("TRIAL_EXE")).to_string());
+        fs::write(&file, config).unwrap();
+        crate::relay::set_room(compact.unwrap_or(model["context_length"].as_u64().unwrap_or(131_072) * 9 / 10) as usize);
+        eprintln!("READY {id}");
+        for line in std::io::stdin().lines().map_while(Result::ok) {
+            crate::early::used(&line);
+            crate::relay::note(&line, &tools);
+        }
+    }
+
     #[test]
     fn only_pictures_from_tools_are_left_out() {
         let picture = "/9j/".repeat(400);

@@ -678,17 +678,17 @@ mod tests {
             all
         };
         set_room(100_000);
-        crate::early::used(&json!({"method": "thread/tokenUsage/updated", "params": {"threadId": "long", "tokenUsage": {"last": {"totalTokens": 80000}}}}).to_string());
+        crate::early::used(&json!({"method": "thread/tokenUsage/updated", "params": {"threadId": "summed", "tokenUsage": {"last": {"totalTokens": 80000}}}}).to_string());
         let said = |t: &str| json!({"type": "message", "role": "user", "content": [{"type": "input_text", "text": t}]});
-        let mut r = json!({"prompt_cache_key": "long", "stream": true, "tools": [{"name": "t"}], "input": [said("play")]});
+        let mut r = json!({"prompt_cache_key": "summed", "stream": true, "tools": [{"name": "t"}], "input": [said("play")]});
         assert!(ask(&r).contains("working"));
         assert_eq!(asked.recv().unwrap()["input"].as_array().unwrap().len(), 1);
         let beside = asked.recv_timeout(Duration::from_secs(5)).expect("the summary begins by itself");
-        assert!(beside["input"].as_array().unwrap().len() == 2 && beside["tools"][0]["name"] == "t" && beside["named"] == "long-summary");
+        assert!(beside["input"].as_array().unwrap().len() == 2 && beside["tools"][0]["name"] == "t" && beside["named"] == "summed-summary");
         // The work goes on meanwhile.
         r["input"].as_array_mut().unwrap().push(said("go left"));
         assert!(ask(&r).contains("working"));
-        assert_eq!(asked.recv().unwrap()["named"], "long");
+        assert_eq!(asked.recv().unwrap()["named"], "summed");
         r["input"].as_array_mut().unwrap().push(said("Summarize"));
         r["tools"] = json!([]);
         let got = ask(&r);

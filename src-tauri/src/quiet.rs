@@ -15,6 +15,7 @@ use std::sync::Arc;
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::*;
 use windows_sys::Win32::Storage::Xps::{PrintWindow, PRINT_WINDOW_FLAGS};
+use windows_sys::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
 use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
@@ -566,12 +567,12 @@ fn code(key: &str) -> Option<(u16, bool)> {
     // One that needs Shift is typed, not pressed.
     (c.is_ascii() && found >= 0 && found >> 8 == 0).then_some((found as u16 & 0xff, false))
 }
-/// Presses one key. Programs ask the real keyboard about Ctrl, Alt and Shift, so keys together cannot be pressed this way.
+/// Presses one key, or keys together.
 /// Held longer, it repeats as a real one does. `enough` ends it early.
 pub fn press(target: usize, keys: &[String], hold: Duration, enough: &dyn Fn() -> bool) -> Result<(), String> {
     /// How long a keyboard waits before a key repeats, and how often it then does.
     const REPEATS: (Duration, Duration) = (Duration::from_millis(400), Duration::from_millis(33));
-    let [key] = keys else { return Err("Keys together, such as ctrl+s, cannot be pressed in a window of your own. To replace what is in a field, type with replace. For the rest use its menu or a button. The tool window moves and sizes it.".into()) };
+    let [key] = keys else { return chord(target, keys, hold) };
     let (key, extra) = code(key).ok_or(format!("There is no key named {key}."))?;
     let about = 1 | (unsafe { MapVirtualKeyW(key as u32, MAPVK_VK_TO_VSC) } as isize & 0xff) << 16 | (extra as isize) << 24;
     post(target, WM_KEYDOWN, key as usize, about)?;
@@ -603,6 +604,49 @@ pub fn front_press(window: usize, key: &str, hold: Duration, enough: &dyn Fn() -
     send(true);
     Ok(last_input_time())
 }
+/// Presses keys together, such as ctrl+a. A program asks Windows whether Ctrl is down at the moment it gets the other key, so for
+/// that moment it is down in the keyboard state of the program's own thread, which joining the two threads makes shared. The real
+/// keyboard, and what the user types elsewhere, are not touched. AutoHotkey sends keys to windows behind others in the same way.
+fn chord(target: usize, keys: &[String], hold: Duration) -> Result<(), String> {
+    let (last, held) = keys.split_last().ok_or("There is no key.")?;
+    let mut mods = vec![];
+    for k in held {
+        mods.push(match k.as_str() { "ctrl" | "control" => (VK_CONTROL, VK_LCONTROL), "shift" => (VK_SHIFT, VK_LSHIFT), "alt" => (VK_MENU, VK_LMENU),
+            "win" | "windows" | "cmd" | "meta" => return Err("The Windows key belongs to the user. The tool window opens, moves and sizes windows.".into()),
+            other => return Err(format!("Only ctrl, shift and alt go together with another key, not {other}.")) });
+    }
+    let (key, extra) = code(last).ok_or(format!("There is no key named {last}."))?;
+    let (ctrl, alt) = (mods.iter().any(|m| m.0 == VK_CONTROL), mods.iter().any(|m| m.0 == VK_MENU));
+    let scan = |k: u16| (unsafe { MapVirtualKeyW(k as u32, MAPVK_VK_TO_VSC) } as isize & 0xff) << 16;
+    // With Alt alone these are messages of another kind, and say that it is down.
+    let system = alt && !ctrl;
+    let (down, up, with) = if system { (WM_SYSKEYDOWN, WM_SYSKEYUP, 1isize << 29) } else { (WM_KEYDOWN, WM_KEYUP, 0) };
+    let about = |k: u16, extra: bool| 1 | scan(k) | (extra as isize) << 24 | with;
+    // Whether the program has taken everything that was sent to it so far.
+    let taken = || { let mut r = 0usize; unsafe { SendMessageTimeoutW(target as _, WM_NULL, 0, 0, SMTO_ABORTIFHUNG, 1000, &mut r); } };
+    unsafe {
+        let (me, it) = (GetCurrentThreadId(), GetWindowThreadProcessId(target as _, std::ptr::null_mut()));
+        if me == it || AttachThreadInput(me, it, 1) == 0 { return Err("That program does not take keys together in a window of your own.".into()); }
+        let mut was = [0u8; 256];
+        GetKeyboardState(was.as_mut_ptr());
+        let mut now = was;
+        for (m, left) in &mods { now[*m as usize] = 0x80; now[*left as usize] = 0x80; }
+        SetKeyboardState(now.as_ptr());
+        let mut done = Ok(());
+        for (m, _) in &mods { done = done.and_then(|_| post(target, down, *m as usize, about(*m, false))); }
+        done = done.and_then(|_| post(target, down, key as usize, about(key, extra)));
+        sleep(hold);
+        taken();
+        // It is let go whatever happened.
+        let end = post(target, up, key as usize, about(key, extra) | 0xC000_0000);
+        taken();
+        SetKeyboardState(was.as_ptr());
+        for (m, _) in mods.iter().rev() { let _ = post(target, if system { WM_SYSKEYUP } else { WM_KEYUP }, *m as usize, 1 | scan(*m) | 0xC000_0000); }
+        taken();
+        AttachThreadInput(me, it, 0);
+        done.and(end)
+    }
+}
 /// Where keys go in a window: to the part at the point that was used last.
 pub fn typing(window: usize, last: Option<(i32, i32)>) -> usize { last.map_or(window, |(x, y)| part(window, x, y)) }
 
@@ -612,8 +656,11 @@ mod tests {
     use std::sync::{mpsc, Mutex};
 
     static HEARD: Mutex<Vec<(u32, usize, isize)>> = Mutex::new(Vec::new());
+    /// How often a key other than Ctrl came while the program found Ctrl down.
+    static CTRL: AtomicUsize = AtomicUsize::new(0);
     unsafe extern "system" fn hear(window: windows_sys::Win32::Foundation::HWND, message: u32, w: usize, l: isize) -> isize {
-        if (WM_MOUSEFIRST..=WM_MOUSEHWHEEL).contains(&message) || matches!(message, WM_KEYDOWN | WM_KEYUP | WM_CHAR) { HEARD.lock().unwrap().push((message, w, l)); }
+        if (WM_MOUSEFIRST..=WM_MOUSEHWHEEL).contains(&message) || matches!(message, WM_KEYDOWN | WM_KEYUP | WM_CHAR | WM_SYSKEYDOWN | WM_SYSKEYUP) { HEARD.lock().unwrap().push((message, w, l)); }
+        if message == WM_KEYDOWN && w != VK_CONTROL as usize && unsafe { GetKeyState(VK_CONTROL as i32) } < 0 { CTRL.fetch_add(1, Ordering::Relaxed); }
         unsafe { DefWindowProcW(window, message, w, l) }
     }
     /// A window of our own that is never shown in front and writes down what it is told.
@@ -705,7 +752,18 @@ mod tests {
         press(w, &["down".into()], Duration::from_millis(10), &|| false).unwrap();
         let h = heard();
         assert_eq!((h[0].0, h[0].1, h[0].2 >> 24 & 1, h[1].0), (WM_KEYDOWN, VK_DOWN as usize, 1, WM_KEYUP));
-        assert!(press(w, &["ctrl".into(), "s".into()], Duration::ZERO, &|| false).is_err() && press(w, &["nokey".into()], Duration::ZERO, &|| false).is_err());
+        assert!(press(w, &["nokey".into()], Duration::ZERO, &|| false).is_err() && press(w, &["win".into(), "r".into()], Duration::ZERO, &|| false).is_err());
+        // Together with Ctrl the program finds it down while it takes the other key, and up again afterwards.
+        press(w, &["ctrl".into(), "s".into()], Duration::from_millis(30), &|| false).unwrap();
+        let h = heard();
+        assert_eq!(h.iter().map(|m| (m.0, m.1)).filter(|m| m.0 != WM_CHAR).collect::<Vec<_>>(), [(WM_KEYDOWN, VK_CONTROL as usize), (WM_KEYDOWN, b'S' as usize), (WM_KEYUP, b'S' as usize), (WM_KEYUP, VK_CONTROL as usize)]);
+        assert_eq!(CTRL.load(Ordering::Relaxed), 1, "Ctrl was down for that one key alone");
+        press(w, &["alt".into(), "left".into()], Duration::from_millis(30), &|| false).unwrap();
+        let h = heard();
+        assert!(h[1].0 == WM_SYSKEYDOWN && h[1].1 == VK_LEFT as usize && h[1].2 >> 29 & 1 == 1);
+        press(w, &["s".into()], Duration::from_millis(30), &|| false).unwrap();
+        assert_eq!(CTRL.load(Ordering::Relaxed), 1);
+        heard();
         assert_eq!(unsafe { GetForegroundWindow() }, front, "the front window stays");
         let (pixels, wide, high) = picture(w).unwrap();
         assert_eq!((wide, high, pixels.len()), (400, 300, 480_000));

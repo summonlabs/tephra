@@ -15,6 +15,8 @@ use std::time::Duration;
 /// tokens, and the writing 30 seconds, or longer beside the work.
 const AHEAD: usize = 40_000;
 const STEP: usize = 2_100;
+/// Steps by which the limit may come earlier than expected.
+const SPARE: usize = 3;
 /// So many entries later a summary is too old, and is written anew.
 const OLD: usize = 150;
 /// A summary longer than this, in characters, fills the session so much that the next one is soon due. It is then shortened once.
@@ -62,7 +64,9 @@ pub fn marks(request: &Value) -> Vec<u64> { request["input"].as_array().into_ite
 /// Whether the session will reach its limit soon. Old pictures are let go many at a time, after `left` more of them, and
 /// where that comes first the session gets shorter again instead.
 fn soon(used: usize, limit: usize, left: Option<usize>) -> bool {
-    limit > 0 && used + AHEAD.min(limit * 35 / 100) >= limit && left.is_none_or(|n| used + n * STEP >= limit)
+    // Codex counts the next picture before it is sent, and a step may be longer than most. In a play test on 2026-12-29 it asked at
+    // 60,062 of 62,000 tokens, three pictures before old ones would have gone.
+    limit > 0 && used + AHEAD.min(limit * 35 / 100) >= limit && left.is_none_or(|n| used + (n + SPARE) * STEP >= limit)
 }
 
 /// Whether to begin a summary after this request. `marks` are those of the request.
@@ -198,6 +202,7 @@ mod tests {
         // The sizes before a summary on 2026-12-29: at 82 thousand 11 pictures were left, and at 110 they went instead.
         assert!(!soon(60_000, 118_000, None) && soon(80_000, 118_000, None) && soon(80_000, 118_000, Some(30)));
         assert!(!soon(95_000, 118_000, Some(7)), "it gets shorter again first");
+        assert!(soon(51_500, 62_000, Some(3)), "Codex asks a little before its limit");
         assert!(!soon(95_000, 0, None));
     }
 
