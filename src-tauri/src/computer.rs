@@ -4,10 +4,10 @@
 use base64::{prelude::BASE64_STANDARD, Engine};
 use image::codecs::jpeg::JpegEncoder;
 use serde_json::{json, Value};
-use crate::{closeup::{self, Tries}, quiet::{self, Way}, rounds::{Act, Rounds}, settle::{self, Settle}, spots};
+use crate::{closeup::{self, Tries}, quiet::{self, Way}, rounds::{Act, Circles, Rounds}, settle::{self, Settle}, spots};
 use std::{collections::{BTreeMap, BTreeSet, HashSet}, fs, hash::{DefaultHasher, Hash, Hasher}, io::{BufRead, Write}, net::TcpListener, path::{Path, PathBuf}, process::{Child, Command, Stdio}, sync::{atomic::{AtomicBool, Ordering}, mpsc, Arc, Mutex}, thread::{sleep, JoinHandle}, time::{Duration, Instant, SystemTime}};
 use crate::patch::{change, shrink, Patch};
-use crate::{ask, pointer, veil, windows as places};
+use crate::{ask, clip, draw, edge, pointer, veil, windows as places};
 use tauri::{ipc::Channel, AppHandle, Manager};
 use ureq::tls::{Certificate, RootCerts, TlsConfig, TlsProvider};
 use windows_sys::Win32::{
@@ -16,8 +16,8 @@ use windows_sys::Win32::{
     System::{JobObjects::*, Threading::{OpenProcess, QueryFullProcessImageNameW, PROCESS_QUERY_LIMITED_INFORMATION}},
     UI::{
         HiDpi::{SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2},
-        Input::KeyboardAndMouse::{GetAsyncKeyState, SendInput, INPUT, INPUT_KEYBOARD, INPUT_MOUSE, KEYEVENTF_KEYUP, MOUSEEVENTF_LEFTUP, VK_CONTROL, VK_LBUTTON, VK_LWIN, VK_MBUTTON, VK_MENU, VK_RBUTTON, VK_SHIFT},
-        WindowsAndMessaging::{AllowSetForegroundWindow, GetWindow, GW_OWNER, GetGUIThreadInfo, GUITHREADINFO, GUI_INMOVESIZE, EnumWindows, IsIconic, IsWindowVisible, ShowWindowAsync, SW_MINIMIZE, SW_RESTORE, GetAncestor, GetClientRect, GA_ROOT, DrawIconEx, GetCursorInfo, GetCursorPos, SetCursorPos, GetForegroundWindow, GetIconInfo, CURSORINFO, CURSOR_SHOWING, DI_NORMAL, ICONINFO, MONITORINFOF_PRIMARY, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, IsWindow, SetForegroundWindow, WindowFromPoint, ASFW_ANY},
+        Input::KeyboardAndMouse::{GetAsyncKeyState, SendInput, INPUT, INPUT_KEYBOARD, INPUT_MOUSE, KEYEVENTF_KEYUP, MOUSEEVENTF_LEFTUP, VK_CONTROL, VK_ESCAPE, VK_LBUTTON, VK_LWIN, VK_MBUTTON, VK_MENU, VK_RBUTTON, VK_SHIFT},
+        WindowsAndMessaging::{AllowSetForegroundWindow, GetWindow, GW_OWNER, GetGUIThreadInfo, GUITHREADINFO, GUI_INMOVESIZE, EnumWindows, IsHungAppWindow, IsIconic, IsWindowVisible, ShowWindowAsync, SW_MINIMIZE, SW_RESTORE, GetAncestor, GetClientRect, GA_ROOT, DrawIconEx, GetCursorInfo, GetCursorPos, SetCursorPos, GetForegroundWindow, GetIconInfo, CURSORINFO, CURSOR_SHOWING, DI_NORMAL, ICONINFO, MONITORINFOF_PRIMARY, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, IsWindow, SetForegroundWindow, WindowFromPoint, ASFW_ANY},
     },
 };
 
@@ -54,6 +54,10 @@ pub fn computer_spoke(app: AppHandle) -> Result<(), String> {
     let _ = fs::remove_file(file.with_file_name("talks"));
     Ok(())
 }
+
+/// The titles of the open windows, whose names a voice may mean.
+#[tauri::command(async)]
+pub fn window_names() -> Vec<String> { windows().into_iter().map(title).filter(|t| t != "(no title)").take(60).collect() }
 
 /// Hands-free, the window says again and again that words are being heard. The model's hands rest meanwhile, so that it does
 /// not go on with what the user is just talking about.
@@ -160,6 +164,8 @@ pub const CLOSE_UP: &str = "is a close-up of the same screen around";
 /// The longest side of a picture for the model. Points come back in its pixels.
 /// Measured on Muse Glimmer: at 1600 it hits more small buttons than at 1920 and reads the picture a quarter faster.
 const LONGEST: u32 = 1600;
+/// Stands for text that is in its field already, so that nothing is left to do.
+const FILLED: &str = "filled";
 /// The wait between typed characters. Without one, Windows 11's Notepad writes the last character over and over.
 const KEY_GAP: u64 = 15;
 /// Every action starts from a picture the controller took itself, which it forgets after 30 seconds. Its picture from
@@ -174,7 +180,7 @@ const GAP: Duration = Duration::from_millis(60);
 /// How long a key is held, in milliseconds. A game looks at it once per frame and misses a shorter one.
 const HOLD: u64 = 80;
 /// How long a click is held.
-const PRESS: u64 = 150;
+const PRESS: u64 = 110;
 /// The most text typed at once, so that it ends well before the controller gives up after two minutes.
 const TYPED: usize = 2000;
 
@@ -227,6 +233,12 @@ struct Computer {
     dull: (f64, f64, u8),
     tries: Tries,
     stirs: crate::effect::Stirs,
+    /// What is drawn on the user's screen for them.
+    marks: draw::Shared,
+    /// Whether it goes in circles, and when that was last asked.
+    circles: (Circles, SystemTime),
+    /// When and where it did something last, for the edge around the monitor.
+    used_at: edge::Shared,
     /// Programs that take the arrows from the real keyboard, and those that do only while they are in front themselves.
     hard: BTreeSet<String>,
     bare: BTreeSet<String>,
@@ -313,7 +325,7 @@ fn act(name: &str, a: &Value) -> Act {
     let parts = a["steps"].as_array().map_or(one, |l| l);
     let (mut told, mut at) = (name.to_string(), vec![]);
     for p in parts {
-        for k in ["do", "keys", "text", "direction", "button"] { if let Some(w) = p[k].as_str() { told += &format!(" {w}"); } }
+        for k in ["do", "name", "keys", "text", "direction", "button"] { if let Some(w) = p[k].as_str() { told += &format!(" {w}"); } }
         for (x, y) in [("x", "y"), ("to_x", "to_y")] { at.extend(p[x].as_f64().zip(p[y].as_f64())); }
     }
     Act { name: told, at }
@@ -437,10 +449,16 @@ fn minimized(window: usize) -> bool { unsafe { IsIconic(window as _) != 0 } }
 fn named(words: &str) -> Option<usize> { windows().into_iter().find(|w| title(*w).to_lowercase().contains(words)) }
 /// The menus, lists and messages that belong to a window and lie over it, the front one first. Windows makes each a window of
 /// its own.
+/// Whether a window was opened by another one, or by one that was, such as the question whether to replace a file.
+fn belongs(window: usize, to: usize) -> bool {
+    let mut w = window;
+    for _ in 0..6 { w = unsafe { GetWindow(w as _, GW_OWNER) as usize }; if w == to { return true; } if w == 0 { return false; } }
+    false
+}
 fn popups(window: usize) -> Vec<usize> {
     let (id, [left, top, wide, high]) = (owner(window), place(window));
     windows().into_iter().filter(|w| *w != window && owner(*w) == id && !minimized(*w)
-        && (unsafe { GetWindow(*w as _, GW_OWNER) as usize == window } || quiet::class(*w) == "#32768")
+        && (belongs(*w, window) || quiet::class(*w) == "#32768")
         && { let r = place(*w); r[2] > 4 && r[3] > 4 && r[0] < left + wide && r[1] < top + high && r[0] + r[2] > left && r[1] + r[3] > top }).collect()
 }
 /// What a window shows, with what lies over it.
@@ -819,6 +837,8 @@ impl Computer {
         let way = allowed(known, pointer::choice(&self.folder).share);
         self.work = Some(Work { window, program, way, last: None, game: pointer::game(window, &path_of(window)), looks: pointer::game(window, &path_of(window)) });
         (self.seen, self.dull, self.settle, self.restless) = (None, (0.0, 0.0, 0), Settle::new(960), 0);
+        // A browser that has its page ready by the first click answers at once what is there.
+        if self.work.as_ref().is_some_and(|w| !w.game) { let [left, top, wide, high] = place(window); ask::wake(window, left + wide / 2, top + high / 2); }
         // From the first moment on, the user's mouse is kept from a game that follows it.
         let shielded = self.work.as_ref().is_some_and(|w| w.looks) && !pointer::choice(&self.folder).share && !minimized(window) && popups(window).is_empty();
         if shielded && front() != window { self.lingering = None; self.lingering = quiet::Aside::cover(window); }
@@ -1088,7 +1108,7 @@ impl Computer {
         loop {
             let done = self.settled(end, asked);
             if done && (end.elapsed() >= least || self.stopped.load(Ordering::Relaxed) || spoke(&self.folder).is_some_and(|at| at > asked)) { break; }
-            sleep(Duration::from_millis(20));
+            sleep(Duration::from_millis(5));
         }
         Ok(String::new())
     }
@@ -1126,8 +1146,9 @@ impl Computer {
 }
 /// The way a program may be used: never with the user's mouse, unless they share it.
 fn allowed(way: Way, share: bool) -> Way { if way == Way::Real && !share { Way::Held } else { way } }
-const KEEPS: &str = "This program may take only the user's real mouse, which the user keeps for themselves. Try its keys. If those do not do it either, tell the user that they can turn on \"Share my mouse\" in Tephra's Settings under \"Use this PC\". ";
-const BORROWS: &str = "This program takes only the user's real mouse, so Tephra borrows that for a moment at each action. Use steps to do several at once. ";
+const CIRCLES: &str = "NOT CARRIED OUT, because you are going in circles. Do not do this again, nor the same with other points. Look at what the picture really shows and compare it with what you believed: a step that you think failed may have worked, only otherwise than you expected, for example in another color. Then tell the user in one sentence what was in the way and what you do instead, and do that. ";
+const KEEPS: &str = "This program takes no clicks and few keys from your own mouse and keyboard. Use its buttons and fields with use_control, which works there. Only for what has no name, such as drawing on a canvas, it needs the user's real mouse: ask them to turn on \"Share my mouse\" in Tephra's Settings under \"Use this PC\", and do not turn it on yourself. ";
+const BORROWS: &str = "This program takes no clicks from your own mouse. Use its buttons, colors, menus and fields by name with use_control, which is quicker and needs no mouse, also if you clicked them earlier in this chat. Only for what has no name, such as drawing on a canvas, Tephra borrows the user's mouse for a moment at each action. ";
 /// A picture in another size. Made smaller, each pixel is the mean of those it stands for, which takes 4 ms for a window that
 /// fills a large screen, where the library takes 53.
 fn resized(raw: &[u8], wide: u32, high: u32, to_wide: u32, to_high: u32) -> Option<image::RgbImage> {
@@ -1250,7 +1271,14 @@ impl Computer {
             sleep(Duration::from_millis(400));
         }
         let area = place(window);
-        let (raw, rw, rh) = shown(window)?;
+        let (mut raw, mut rw, mut rh) = shown(window)?;
+        // A window that is just closing, or has just opened, is black for a moment.
+        for _ in 0..3 {
+            if raw.iter().any(|b| *b > 8 && *b != 255) { break; }
+            sleep(Duration::from_millis(80));
+            if unsafe { IsWindow(window as _) } == 0 { return self.see(None); }
+            (raw, rw, rh) = shown(window)?;
+        }
         let f = Frame::around([area[0], area[1], rw.max(1), rh.max(1)]);
         let size = |n: i32| ((n as f64 / f.scale).round() as u32).max(1);
         let shown_img = resized(&raw, rw as u32, rh as u32, size(rw), size(rh)).ok_or("the picture has the wrong size")?;
@@ -1384,8 +1412,10 @@ impl Computer {
     /// A picture with a remark in front of its text.
     fn show(&mut self, note: &str) -> Result<Value, String> {
         let moving = if std::mem::take(&mut self.moving) { "The screen was still changing when this picture was taken. " } else { "" };
+        // The picture of a frozen program looks as if all was well.
+        let frozen = if self.work.as_ref().is_some_and(|w| unsafe { IsHungAppWindow(w.window as _) } != 0) { "THIS PROGRAM IS FROZEN: Windows says that it does not respond. Nothing you do there arrives, and what it was just doing, such as saving, may not have happened. Tell the user. " } else { "" };
         let mut now = self.see(None)?;
-        now[1]["text"] = json!(format!("{note}{moving}{}", now[1]["text"].as_str().unwrap_or_default()));
+        now[1]["text"] = json!(format!("{note}{frozen}{moving}{}", now[1]["text"].as_str().unwrap_or_default()));
         Ok(now)
     }
 
@@ -1395,10 +1425,111 @@ impl Computer {
     /// Several at once cost the controller a single picture of the desktop, which takes it longer than most actions.
     fn carry_all(&mut self, actions: &[Value]) -> Result<String, String> { self.carry_all_wait(actions, true) }
     fn carry_all_wait(&mut self, actions: &[Value], wait: bool) -> Result<String, String> {
+        if let [a] = actions { if a["action"] == FILLED { return self.beside(|_| Ok(String::new())); } }
+        if let Some(at) = self.stubborn(actions) {
+            let list = self.mine_and_popups();
+            if ask::press_at(&list, at.0, at.1) { return self.beside(|_| Ok(String::new())); }
+        }
+        let spot = |a: &Value| Some((a["to"]["point"]["x"].as_f64()? as i32, a["to"]["point"]["y"].as_f64()? as i32));
+        if let (Some(w), Some(at)) = (self.work.as_mut(), actions.last().and_then(spot)) { w.last = Some(at); }
         let share = pointer::choice(&self.folder).share;
         // The user may have turned sharing off since.
         if let Some(w) = self.work.as_mut() { w.way = allowed(w.way, share); }
         match self.work.as_ref().map(|w| w.way) { None => self.really(actions), Some(Way::Real) => self.borrowing(actions), Some(_) => self.quietly(actions, wait) }
+    }
+    /// Whether a step is held back because the steps before it led nowhere. In a game the same screen comes back all the time.
+    fn circling(&mut self, words: &str) -> bool {
+        if self.work.as_ref().is_none_or(|w| w.game) { return false; }
+        if spoke(&self.folder).is_some_and(|at| at > self.circles.1) { self.circles.0.forget(); }
+        self.circles.1 = SystemTime::now();
+        self.circles.0.hold(words)
+    }
+    /// The window the model uses and what lies over it, such as an open menu or a message.
+    fn mine_and_popups(&self) -> Vec<usize> { let w = self.mine(); popups(w).into_iter().chain([w]).collect() }
+    /// Where a single click goes in a program that takes only the user's real mouse. Its buttons can often be pressed without any.
+    fn stubborn(&self, actions: &[Value]) -> Option<(i32, i32)> {
+        let w = self.work.as_ref().filter(|w| !w.game)?;
+        let real = self.ways.get(&w.program).copied().unwrap_or_else(|| quiet::guess(w.window)) == Way::Real;
+        let [a] = actions else { return None };
+        if !real || a["action"] != "drag" || a["from"] != a["to"] || a["button"] != "left" || a["duration_ms"].as_u64().is_some_and(|d| d > PRESS) { return None; }
+        Some((a["to"]["point"]["x"].as_f64()? as i32, a["to"]["point"]["y"].as_f64()? as i32))
+    }
+    /// Does something that needs neither mouse nor keys, and waits until the window has finished showing it.
+    fn beside(&mut self, f: impl FnOnce(&mut Self) -> Result<String, String>) -> Result<String, String> {
+        self.settle = self.settle.next();
+        let (gw, gp) = self.pre_glance.take().unwrap_or_else(|| self.glance());
+        self.settle.look(gw, gp, Instant::now());
+        let asked = SystemTime::now();
+        let said = f(self)?;
+        let end = Instant::now();
+        while !self.settled(end, asked) { sleep(Duration::from_millis(5)); }
+        Ok(said)
+    }
+    /// A list of what can be used in the window, with points of the last picture.
+    fn controls(&mut self, a: &Value) -> Result<Value, String> {
+        if self.seen.as_ref().is_none_or(|s| s.front != self.mine()) { self.see(None)?; }
+        let list = ask::controls(&self.mine_and_popups());
+        let s = self.seen.as_ref().ok_or("Look at the screen with see first.")?;
+        let find = a["find"].as_str().unwrap_or_default().to_lowercase();
+        let mut kinds: Vec<(String, Vec<String>)> = vec![];
+        for c in &list {
+            let (x, y) = ((c.at.0 as f64 - s.x) / s.scale, (c.at.1 as f64 - s.y) / s.scale);
+            if x < 0.0 || y < 0.0 || x >= s.width || y >= s.height || !find.is_empty() && !format!("{} {}", c.kind, c.name).to_lowercase().contains(&find) { continue; }
+            let short = |t: &str| if t.chars().count() > 60 { t.chars().take(60).chain("...".chars()).collect::<String>() } else { t.to_string() };
+            let mut one = format!("\"{}\" {x:.0},{y:.0}", short(&c.name));
+            if let Some(v) = &c.value { one += &format!(" = \"{}\"", short(v)); }
+            if c.on { one += " (on)"; }
+            if c.off { one += " (switched off)"; }
+            match kinds.iter_mut().find(|k| k.0 == c.kind) { Some(k) => k.1.push(one), None => kinds.push((c.kind.clone(), vec![one])) }
+        }
+        let text = if kinds.is_empty() { if find.is_empty() { "This program does not tell what is in its window, as most games do not. Use the picture and click.".to_string() } else { format!("Nothing here has \"{find}\" in its name. Call controls without find to see all.") } }
+            else { format!("In {}, with the middle of each in the last picture. Use them by name with use_control.\n{}", title(self.mine()), kinds.into_iter().map(|(k, l)| format!("{k}: {}", l.join("; "))).collect::<Vec<_>>().join("\n")) };
+        Ok(json!([{ "type": "text", "text": text }]))
+    }
+    /// Presses or fills something by its name.
+    fn use_control(&mut self, a: &Value) -> Result<Value, String> {
+        let said = match self.by_name(a, false)? { Ok(said) | Err(said) => said };
+        self.show(&said)
+    }
+    /// The same without a picture. The inner error is a reason why it was held back, the outer one why it could not be done.
+    fn by_name(&mut self, a: &Value, later: bool) -> Result<Result<String, String>, String> {
+        if self.seen.as_ref().is_none_or(|s| s.front != self.mine()) { self.see(None)?; }
+        let (name, kind, value) = (a["name"].as_str().unwrap_or_default(), a["kind"].as_str().unwrap_or_default(), a["value"].as_str());
+        let (windows, s) = (self.mine_and_popups(), self.seen.as_ref().ok_or("Look at the screen with see first.")?);
+        let list = ask::controls(&windows);
+        if list.is_empty() { return Err("This program does not tell what is in its window. Click at the point instead.".into()); }
+        let at = |c: &ask::Control| (((c.at.0 as f64 - s.x) / s.scale).round(), ((c.at.1 as f64 - s.y) / s.scale).round());
+        let near = a["x"].as_f64().zip(a["y"].as_f64());
+        let mut hits = ask::meant(&list, name, kind);
+        // With a window on top, such as one for saving, its Save is meant and not the one below it.
+        if let (true, Some(top)) = (hits.len() > 1, windows.first().filter(|w| **w != self.mine()).map(|w| place(*w))) {
+            let over: Vec<usize> = hits.iter().copied().filter(|n| { let p = list[*n].at; p.0 >= top[0] && p.1 >= top[1] && p.0 < top[0] + top[2] && p.1 < top[1] + top[3] }).collect();
+            if !over.is_empty() { hits = over; }
+        }
+        // Text goes into the field itself, not into the box around it.
+        if value.is_some() && kind.is_empty() && hits.len() > 1 { let edits: Vec<usize> = hits.iter().copied().filter(|n| ["edit", "document"].contains(&list[*n].kind.to_lowercase().as_str())).collect(); if !edits.is_empty() { hits = edits; } }
+        if let Some((x, y)) = near { hits.sort_by_key(|n| { let p = at(&list[*n]); ((p.0 - x).hypot(p.1 - y) * 10.0) as i64 }); hits.truncate(1); }
+        let c = match hits.as_slice() {
+            [] => return Err(format!("There is nothing called \"{name}\" here. Call controls to see what there is.")),
+            [one] => list[*one].clone(),
+            many => return Err(format!("{} things fit \"{name}\": {}. Give x and y of the one you mean as well.", many.len(), many.iter().take(12).map(|n| { let (c, p) = (&list[*n], at(&list[*n])); format!("{} \"{}\" at {}, {}", c.kind, c.name, p.0, p.1) }).collect::<Vec<_>>().join("; "))),
+        };
+        let (x, y) = at(&c);
+        // By its name a thing can also be pressed through a message that lies over it, which nobody with a mouse could do. What the
+        // model has not seen yet is shown first.
+        if !later && self.differs(&json!({ "x": x, "y": y })) { return Ok(Err(format!("{} \"{}\" was not used yet: that place looks different from your last picture, perhaps because something lies over it. Look at it now. If it is still right, do it again. ", c.kind, c.name))); }
+        if value.is_none() { if let Some(why) = self.careful(&json!({ "what": c.name, "x": x, "y": y })) { return Ok(Err(why)); } }
+        if let Some(w) = self.work.as_mut() {
+            w.last = Some(c.at);
+            *self.pointer.lock().unwrap_or_else(|e| e.into_inner()) = pointer::Place { window: w.window, at: c.at, game: w.game, moved: Some(Instant::now()), pressed: Some(Instant::now() + Duration::from_millis(60)) };
+        }
+        let said = self.beside(|_| Ok(match ask::work(&windows, &c, value) {
+            ask::Used::Done => format!("{} \"{}\" was used. ", c.kind, c.name),
+            ask::Used::Holds(v) => format!("{} \"{}\" now holds \"{}\". ", c.kind, c.name, v.chars().take(200).collect::<String>()),
+            ask::Used::Busy => format!("{} \"{}\" was used, and the program has not answered yet. ", c.kind, c.name),
+            ask::Used::No(why) => return Err(format!("{} \"{}\" was not used. {why}", c.kind, c.name)),
+        }))?;
+        Ok(Ok(said))
     }
     /// With the real mouse and keyboard, through the controller.
     fn really(&mut self, actions: &[Value]) -> Result<String, String> {
@@ -1458,7 +1589,7 @@ impl Computer {
                 // The controller has answered, so the clicks are over, seen or not.
                 Some(Ok(())) => {
                     let end = button.last.filter(|_| button.ups >= clicks).unwrap_or(began + takes);
-                    while !self.settled(end, asked) { sleep(Duration::from_millis(20)); }
+                    while !self.settled(end, asked) { sleep(Duration::from_millis(5)); }
                 }
             }
             break;
@@ -1471,6 +1602,8 @@ impl Computer {
 
     /// Whether the window has finished showing an action that ended at `end`. Stop and a message from the user end the wait.
     fn settled(&mut self, end: Instant, asked: SystemTime) -> bool {
+        #[cfg(feature = "trace")]
+        crate::trace::mark(crate::trace::Kind::End, end);
         if self.settle.due(Instant::now()) {
             let (window, now) = self.glance();
             self.settle.look(window, now, Instant::now());
@@ -1478,6 +1611,8 @@ impl Computer {
         let Some(how) = self.settle.done(end, Instant::now(), settle::limit(self.restless)) else {
             return self.stopped.load(Ordering::Relaxed) || spoke(&self.folder).is_some_and(|at| at > asked);
         };
+        #[cfg(feature = "trace")]
+        crate::trace::mark(crate::trace::Kind::Picture, Instant::now());
         self.moving = how == settle::End::Moving;
         self.restless = if self.moving { self.restless.saturating_add(1) } else { 0 };
         true
@@ -1525,6 +1660,7 @@ impl Computer {
         // A paused game may still blink, but it soon shows only what it has shown before. One that runs shows something new.
         let mut shown = HashSet::new();
         let mut fresh = Instant::now();
+        let mut ticking = Ticking::default();
         let (mut news, mut told) = (News::new(960), Instant::now());
         let (mut presses, mut idle, mut last): (Vec<&str>, usize, Option<(i32, i32)>) = (vec![], 0, None);
         let why = loop {
@@ -1535,7 +1671,10 @@ impl Computer {
             if window != first { break "another window came to the front"; }
             let mut sum = DefaultHasher::new();
             now.hash(&mut sum);
-            if shown.insert(sum.finish()) { fresh = Instant::now(); }
+            let looks = sum.finish();
+            if shown.insert(looks) { fresh = Instant::now(); }
+            // A progress that has run its course is what one waits for, however long the wait was meant to be.
+            if names.is_empty() && ticking.look(looks, Instant::now()) { break "what had been changing all along came to a stop"; }
             if spoke(&self.folder).is_some_and(|at| at > asked) { break "the user wrote to you"; }
             if talks(&self.folder) { (told, fresh) = (Instant::now(), Instant::now()); sleep(Duration::from_millis(50)); continue; }
             // A short wait is for something that loads, and over when the screen has come to rest. Long ones are for installs and
@@ -1658,6 +1797,13 @@ impl Computer {
             if let Some(window) = self.work.as_ref().filter(|w| w.way != Way::Real).map(|w| w.window) {
                 if self.yield_to_user(window, (done == 0).then_some(self.last_glance.as_ref()).flatten())? { why = "the user was using this window. ".into(); break; }
             }
+            if let Some(held) = list[done]["do"].as_str().filter(|d| ["click", "press"].contains(d)).and_then(|_| self.careful(&list[done])) { why = held; break; }
+            if list[done]["do"] == "use" {
+                // What an earlier step of this batch changed, such as a menu it opened, is no surprise.
+                let a = &list[done];
+                let named = json!({ "name": a["name"].as_str().or(a["what"].as_str()), "kind": a["kind"], "value": a["text"].as_str().or(a["value"].as_str()), "x": a["x"], "y": a["y"] });
+                match self.by_name(&named, a["later"] == true || done > 0) { Ok(Ok(_)) => { done += 1; last = None; settled = true; continue; } Ok(Err(held)) => { why = held; break; } Err(e) => { why = format!("{e} "); break; } }
+            }
             let (mut group, mut size, mut note) = (vec![], 0, String::new());
             let mut ends = vec![];
             for a in &list[done..] {
@@ -1666,6 +1812,10 @@ impl Computer {
                 let near = at.zip(last).is_some_and(|((x, y), (p, q))| (x - p).abs() < 40.0 && (y - q).abs() < 40.0);
                 // The same once more, such as ten clicks on a plus, has nothing new to wait for, whatever the model says.
                 let again = done + size > 0 && repeats(&list[done + size - 1], a);
+                if size > 0 && ["click", "press"].iter().any(|d| a["do"] == *d) && !again && self.waits_for(a) { break; }
+                if a["do"] == "use" { break; }
+                // Selecting what is in a field comes after the click into it, not while that still waits its turn.
+                if size > 0 && a["do"] == "type" && a["replace"] == true { break; }
                 if size > 0 && ((at.is_some() && !near) || (a["later"] == true && !again) || !a["remember"].is_null()) { break; }
                 if check_step(done + size, a, near) && self.differs(a) { why = "what is there looks different from your last picture (use later: true if an earlier step makes it show up or change). ".into(); break; }
                 let what = a["do"].as_str().unwrap_or_default();
@@ -1696,7 +1846,7 @@ impl Computer {
             let (gw, gp) = self.glance();
             self.settle.look(gw, gp, Instant::now());
             let (end, asked) = (Instant::now(), SystemTime::now());
-            while !self.settled(end, asked) { sleep(Duration::from_millis(20)); }
+            while !self.settled(end, asked) { sleep(Duration::from_millis(5)); }
         }
         let note = if done == list.len() { format!("All {done} steps done. ") } else { format!("Did {done} of {} steps, then stopped at step {}: {why}{}", list.len(), done + 1, not_done(&list[done + unsure..])) };
         let note = match list[..done].last() { Some(a) if a["do"] == "type" => note + &self.arrived(a, None), _ => note };
@@ -1756,10 +1906,11 @@ impl Computer {
 
     fn run(&mut self, name: &str, a: &Value) -> Result<Value, String> {
         self.keep_watch();
+        *self.used_at.lock().unwrap_or_else(|e| e.into_inner()) = (Some(SystemTime::now()), self.mine());
         // It is over once the user took the window back, or the model goes elsewhere.
         let window = self.work.as_ref().map(|w| w.window);
         if ["window", "work_in"].contains(&name) || !a["screen"].is_null() || self.lingering.as_ref().is_some_and(|l| !l.alive() || Some(l.window) != window) { self.lingering = None; }
-        let quiet = ["see", "wait", "wait_and_press"].contains(&name) || self.hush();
+        let quiet = ["see", "wait", "wait_and_press", "work_in", "point_out", "controls"].contains(&name) || self.hush();
         let done = if name != "see" && unread(spoke(&self.folder), self.told) { self.show(UNREAD) } else if !quiet { self.show(TALKING) } else { self.run_it(name, a) };
         self.told = SystemTime::now();
         self.resting = None;
@@ -1767,6 +1918,7 @@ impl Computer {
         self.lie();
         if let Some((orig, placed)) = self.restore_cursor.take() { quiet::restore_cursor(orig, placed); }
         self.keep_watch();
+        *self.used_at.lock().unwrap_or_else(|e| e.into_inner()) = (Some(SystemTime::now()), self.mine());
         done
     }
     /// Waits while the user is talking. False if they still are after a while.
@@ -1801,19 +1953,21 @@ impl Computer {
         let (Some(wide), Some(game)) = (self.seen.as_ref().map(|s| (s.width, s.height)), self.work.as_ref().map(|w| w.game)) else { return Ok(done) };
         // Keys that were never pressed changed nothing for another reason, which is said already.
         if done[1]["text"].as_str().is_some_and(|t| t.contains("not carried out")) { return Ok(done); }
-        // What the last key changed is drawn a moment later, and would pass for something that moves by itself.
-        sleep(Duration::from_millis(120));
+        // What the last key changed is drawn a moment later, and would pass for something that moves by itself. The wait before the
+        // picture has seen to that, and what it saw since tells what moves by itself.
+        let rested: Vec<Vec<u8>> = self.settle.rested().cloned().collect();
+        if rested.len() < 3 { sleep(Duration::from_millis(120)); }
         let mut now = self.glance();
         if now.0 != before.0 { return Ok(done); }
         let first = now.clone();
         if self.stirs.effect(&before.1, &first.1, 960).is_none() { self.stirs.forget(); return Ok(done); }
         // What moves by itself has to be known first.
-        loop {
+        if rested.len() >= 3 { for w in rested.windows(2) { self.stirs.watch(now.0, &w[1], &w[0], 960); } }
+        while !self.stirs.knows(now.0) {
             sleep(Duration::from_millis(70));
             let next = self.glance();
             self.stirs.watch(now.0, &now.1, &next.1, 960);
             now = next;
-            if self.stirs.knows(now.0) { break; }
         }
         let Some(mut places) = self.stirs.effect(&before.1, &first.1, 960) else { return Ok(done) };
         let (went, program) = (std::mem::take(&mut self.pressed), self.work.as_ref().map(|w| w.program.clone()).unwrap_or_default());
@@ -1840,19 +1994,96 @@ impl Computer {
         l.rests(w.last.map(|at| (under(w.window, at), at)));
     }
     fn keep_watch(&self) { *self.watched.lock().unwrap_or_else(|e| e.into_inner()) = (self.work.as_ref().map_or(0, |w| w.window), Some(Instant::now())); }
+    /// Whether a click is one that the user gets a moment to stop. In a game every other button would be one.
+    fn waits_for(&self, a: &Value) -> bool {
+        let what = a["what"].as_str().unwrap_or_default();
+        let risky = match a["keys"].as_str() { Some(keys) => draw::risky_keys(keys, what), None => draw::risky(what) };
+        risky && self.work.as_ref().is_none_or(|w| !w.game) && pointer::choice(&self.folder).careful
+    }
+    /// Shows the user what is about to be clicked and gives them a moment to stop it, by a word or with Esc. Says why if they did.
+    fn careful(&mut self, a: &Value) -> Option<String> {
+        const MOMENT: Duration = Duration::from_millis(2500);
+        if !self.waits_for(a) { return None; }
+        let keys = a["keys"].as_str();
+        let what: String = a["what"].as_str().filter(|w| !w.is_empty()).or(keys).unwrap_or_default().chars().take(34).collect();
+        // A key has no place of its own: the words then stand in the lower part of the window that gets it.
+        let at = if keys.is_some() {
+            let [left, top, wide, high] = place(self.work.as_ref().map_or_else(front, |w| w.window));
+            (left + wide / 2, top + high * 3 / 4)
+        } else { self.point(a, "x", "y").ok().and_then(|p| Some((p["point"]["x"].as_f64()? as i32, p["point"]["y"].as_f64()? as i32)))? };
+        let it = if keys.is_some() { "The key was not pressed" } else { "It was not clicked" };
+        self.draw(vec![draw::Mark { at, size: (68, 68), words: format!("{what}: say stop or press Esc") }], MOMENT);
+        let (began, asked) = (Instant::now(), SystemTime::now());
+        let mut heard = false;
+        while began.elapsed() < MOMENT || talks(&self.folder) && began.elapsed() < HEARS {
+            heard |= talks(&self.folder);
+            if self.stopped.load(Ordering::Relaxed) { break; }
+            if unread(spoke(&self.folder), asked) { self.draw(vec![], Duration::ZERO); return Some(format!("{it}: the user wrote to you in the moment before. Read that first. ")); }
+            if unsafe { GetAsyncKeyState(VK_ESCAPE as i32) } < 0 { self.draw(vec![], Duration::ZERO); return Some(format!("{it}: the user stopped it with Esc. Do not try it again unless they say so. ")); }
+            sleep(Duration::from_millis(20));
+        }
+        self.draw(vec![], Duration::ZERO);
+        // Words that were not for the model, such as a cough, do not stop it, but longer ones are waited for with a tool.
+        if heard && talks(&self.folder) { return Some(format!("{it}. {TALKING}")); }
+        None
+    }
+    fn draw(&self, marks: Vec<draw::Mark>, time: Duration) { *self.marks.lock().unwrap_or_else(|e| e.into_inner()) = (!marks.is_empty()).then(|| (Instant::now() + time, marks)); }
+    /// Draws rings with words on the user's screen.
+    fn point_out(&mut self, a: &Value) -> Result<Value, String> {
+        let list = a["marks"].as_array().map_or(&[][..], |l| l);
+        let scale = self.seen.as_ref().ok_or("Look at the screen with see first.")?.scale;
+        let mut marks = vec![];
+        for m in list.iter().take(draw::MOST) {
+            let p = self.point(m, "x", "y")?;
+            let real = |k: &str| m[k].as_f64().map(|n| (n * scale).round() as i32);
+            let at = (p["point"]["x"].as_f64().unwrap_or_default() as i32, p["point"]["y"].as_f64().unwrap_or_default() as i32);
+            let size = match (real("width"), real("height")) { (None, None) => (68, 68), (w, h) => (w.or(h).unwrap_or(68).clamp(16, 4000), h.or(w).unwrap_or(68).clamp(16, 4000)) };
+            marks.push(draw::Mark { at, size, words: m["text"].as_str().unwrap_or_default().to_string() });
+        }
+        let seconds = a["seconds"].as_f64().unwrap_or(8.0).clamp(1.0, 60.0);
+        let said = if marks.is_empty() { "What you had drawn is gone. ".to_string() } else { format!("{} shown on the user's screen for {seconds:.0} seconds. Your own pictures do not show it. ", if marks.len() == 1 { "The mark is".into() } else { format!("{} marks are", marks.len()) }) };
+        self.draw(marks, Duration::from_secs_f64(seconds));
+        self.show(&said)
+    }
+    /// Watches the model's window while something is done in it, for a model that takes clips.
+    fn watch(&self) -> Option<clip::Watching> {
+        let window = self.work.as_ref().map(|w| w.window).filter(|_| clip::allowed(&self.folder))?;
+        Some(clip::Watching::begin(move || shown(window).map_or_else(|_| vec![0; 960 * 540 * 4], |(p, wide, high)| thin(&p, wide as usize, high as usize, 960, 540))))
+    }
     fn run_it(&mut self, name: &str, a: &Value) -> Result<Value, String> {
-        if ["see", "work_in", "window", "wait", "wait_and_press"].contains(&name) { return self.carry_out(name, a, None); }
+        if ["wait", "wait_and_press"].contains(&name) {
+            let (before, watching) = (self.glance().1, self.watch());
+            let done = self.carry_out(name, a, None)?;
+            let after = self.glance().1;
+            return Ok(clipped(done, watching, &before, &after));
+        }
+        if ["see", "work_in", "window", "point_out", "controls"].contains(&name) { return self.carry_out(name, a, None); }
+        if name == "use_control" {
+            let _ = self.strayed(false)?;
+            let (window, shows) = self.glance();
+            let act = Act { name: format!("use {} {}", a["name"].as_str().unwrap_or_default(), a["value"].as_str().unwrap_or_default()), at: vec![] };
+            let words = self.rounds.before(&act, window, &shows).words(false);
+            if self.circling(&words) { return self.show(&format!("{CIRCLES}{words}")); }
+            let done = self.use_control(a);
+            let (window, shows) = self.after.take().unwrap_or_else(|| self.glance());
+            self.rounds.after(window, &shows);
+            let mut done = done?;
+            if !words.is_empty() { done[1]["text"] = json!(words + done[1]["text"].as_str().unwrap_or_default()); }
+            return Ok(done);
+        }
         if self.strayed(aim(name, a).is_some_and(|m| matches!(m, Aim::At(_))))? { return self.show(RESIZED); }
         if let Some(window) = self.work.as_ref().filter(|w| w.way != Way::Real).map(|w| w.window) {
             if self.yield_to_user(window, self.last_glance.as_ref())? {
                 return self.show("Nothing was done yet: the user was using this window, so look at what it shows now. ");
             }
         }
+        if ["click", "press"].contains(&name) { if let Some(why) = self.careful(a) { return self.show(&why); } }
         let mut act = act(name, a);
         if let Some(s) = &self.seen { for p in &mut act.at { *p = (p.0 / s.width, p.1 / s.height); } }
         let (window, shows) = self.glance();
         let seen = self.rounds.before(&act, window, &shows);
         let words = seen.words(name == "click");
+        if name != "move" && self.circling(&words) { return self.show(&format!("{CIRCLES}{words}")); }
         // What the program itself says is at the point, for a model that wants to know, or whose clicks do nothing.
         let point = if name == "move" || name == "click" && !words.is_empty() && seen.aims() { self.point(a, "x", "y").ok() } else { None };
         let there = |me: &Self| point.and_then(|p| {
@@ -1864,6 +2095,11 @@ impl Computer {
             return self.closer(now, name == "click" && seen.aims(), a);
         }
         let before = (window, shows);
+        #[cfg(feature = "trace")]
+        if let Some(w) = self.work.as_ref().map(|w| w.window) {
+            crate::trace::begin(&self.folder, name, move || shown(w).map_or_else(|_| vec![0; 960 * 540 * 4], |(p, wide, high)| thin(&p, wide as usize, high as usize, 960, 540)));
+        }
+        let watching = self.watch();
         self.pre_glance = Some(before.clone());
         self.after = None;
         let done_res = self.carry_out(name, a, Some(&before));
@@ -1877,10 +2113,16 @@ impl Computer {
             if name == "click" { "Clicking here is toggling this back and forth: the window now looks just as it did 2 clicks ago. " }
             else { "Repeating this is toggling it back and forth: the window now looks just as it did 2 actions ago. " }
         } else { "" };
+        // The last stroke of a batch counts too, whatever was picked before it.
+        let stroke = if name == "drag" { Some(a) } else { a["steps"].as_array().and_then(|l| l.last()).filter(|s| s["do"] == "drag") };
+        let words = match stroke.zip(self.seen.as_ref()) {
+            Some((d, s)) if self.work.is_some() && window == before.0 && blank(d, (s.width, s.height), &before.1, &shows) => words + UNSEEN,
+            _ => words,
+        };
         // One close-up may be there already.
         if name == "click" && (!words.is_empty() && seen.aims() || toggled) && done.as_array().is_some_and(|d| d.len() < 3) { done = self.closer(done, true, a)?; }
         if !words.is_empty() || !there.is_empty() || !toggle.is_empty() { done[1]["text"] = json!(there + &words + toggle + done[1]["text"].as_str().unwrap_or_default()); }
-        Ok(done)
+        Ok(clipped(done, watching, &before.1, &shows))
     }
 
     /// Whether typed text is in its field, as far as the program tells or its window shows.
@@ -1906,6 +2148,8 @@ impl Computer {
         match name {
             "see" => self.see(a["screen"].as_u64()),
             "window" => self.window(a),
+            "point_out" => self.point_out(a),
+            "controls" => self.controls(a),
             "work_in" => self.work_in(a["window"].as_str().unwrap_or_default()),
             "wait" => self.wait(a["seconds"].as_f64().unwrap_or(30.0), &[], a["through"] == true),
             "wait_and_press" => {
@@ -1979,6 +2223,10 @@ impl Computer {
                 if text.chars().count() > TYPED { return Err(format!("Type at most {TYPED} characters at a time.")); }
                 self.meant(a, &[])?;
                 let replace = a["replace"] == true;
+                // A field that takes its whole text from outside needs no keys, whoever's they are.
+                if replace { if let Some((w, (x, y))) = self.work.as_ref().filter(|w| w.way == Way::Real).and_then(|w| Some((w.window, w.last?))) {
+                    if ask::fill(under(w, (x, y)), x, y, text) { return once(json!({ "action": FILLED })); }
+                } }
                 // With the user's own keyboard the usual keys do it.
                 if replace && self.work.as_ref().is_none_or(|w| w.way == Way::Real) {
                     let note = self.carry(json!({ "action": "hotkey", "target": focused, "keys": ["ctrl", "a"] }), 1)?;
@@ -2008,6 +2256,39 @@ const MOVES: [&str; 8] = ["left", "right", "up", "down", "a", "d", "w", "s"];
 /// Which key a press means, and for how long.
 fn pressed(a: &Value) -> (String, u64) { (keys(a).join("+"), a["hold"].as_u64().unwrap_or(HOLD).clamp(HOLD, 10_000)) }
 
+const UNSEEN: &str = "Where you dragged, nothing looks different. It may have worked all the same, only in a color that does not show there, such as white on white: look which colors and options are set, and which color fills and which one draws lines. ";
+/// Whether a drag left nothing to be seen between its two points, in pictures of 960 x 540.
+fn blank(d: &Value, (wide, high): (f64, f64), before: &[u8], after: &[u8]) -> bool {
+    let at = |x: &str, y: &str| Some(((d[x].as_f64()? * 960.0 / wide) as usize, (d[y].as_f64()? * 540.0 / high) as usize));
+    let Some(((a, b), (c, e))) = at("x", "y").zip(at("to_x", "to_y")) else { return false };
+    let (left, right, top, low) = (a.min(c), a.max(c).min(959), b.min(e), b.max(e).min(539));
+    if right < left + 12 || low < top + 12 || before.len() != 960 * 540 * 4 || after.len() != before.len() { return false; }
+    // The mouse itself may be drawn at the end, so a few points do not count.
+    let other = (top..=low).flat_map(|y| (left..=right).map(move |x| (y * 960 + x) * 4)).filter(|i| (0..3).any(|k| before[i + k].abs_diff(after[i + k]) > 24)).count();
+    other < 40
+}
+/// Notices when something that changed again and again, such as a progress bar or a counter, has stopped.
+#[derive(Default)]
+struct Ticking { last: Option<u64>, ticks: Vec<Instant> }
+impl Ticking {
+    /// `looks` stands for what is shown now. True once it has been still for much longer than it ever was between two changes.
+    fn look(&mut self, looks: u64, now: Instant) -> bool {
+        if self.last.replace(looks).is_some_and(|l| l != looks) { self.ticks.push(now); }
+        let n = self.ticks.len();
+        if n < 5 { return false; }
+        let longest = self.ticks[n - 5..].windows(2).map(|w| w[1] - w[0]).max().unwrap_or_default();
+        now.duration_since(self.ticks[n - 1]) > (longest * 3).max(Duration::from_millis(2500))
+    }
+}
+/// Adds what was there only for a moment to an answer, if anything was.
+fn clipped(mut done: Value, watching: Option<clip::Watching>, before: &[u8], after: &[u8]) -> Value {
+    let Some((film, frames, last)) = watching.and_then(|w| w.end(before, after)) else { return done };
+    if let Some(list) = done.as_array_mut() {
+        list.push(json!({ "type": "text", "text": format!("{} of {frames} frame{} within {last:.1} seconds. The picture above shows how it ended.", clip::CLIP, if frames == 1 { "" } else { "s" }) }));
+        list.push(json!({ "type": "video", "mimeType": "video/avi", "data": BASE64_STANDARD.encode(film) }));
+    }
+    done
+}
 /// Whether a step is the one before it once more: the same key, or a click on the same spot.
 fn repeats(before: &Value, a: &Value) -> bool {
     let near = |k: &str| before[k].as_f64().zip(a[k].as_f64()).is_some_and(|(p, q)| (p - q).abs() <= 3.0);
@@ -2033,7 +2314,7 @@ fn tools() -> Value {
         "name": name,
         "description": format!("{what} Returns a picture of the screen afterwards, or why nothing was done: for (const c of result.content) c.type === 'image' ? image(c) : text(c.text). Of several in one script, only the last picture reaches you"),
         "inputSchema": { "type": "object", "properties": args, "required": need, "additionalProperties": false },
-        "annotations": { "readOnlyHint": matches!(name, "see" | "wait" | "work_in"), "openWorldHint": false }
+        "annotations": { "readOnlyHint": matches!(name, "see" | "wait" | "work_in" | "point_out" | "controls"), "openWorldHint": false }
     });
     json!([
         tool("see", "Looks at the user's real screen.", json!({ "screen": { "type": "integer", "description": "1 is the main screen. Left out: what you looked at last, a screen or your window." } }), &[]),
@@ -2042,16 +2323,21 @@ fn tools() -> Value {
         tool("click", "Clicks a point on the user's real screen.", json!({ "what": { "type": "string", "description": "What is at that point, in a few words. The user is asked with it" }, "x": x, "y": y, "button": { "type": "string", "enum": ["left", "right", "middle"] }, "count": { "type": "integer", "description": "2 for a double click" }, "hold": { "type": "integer", "description": "Milliseconds to keep the button down, up to 10000, for buttons that count on while they are held" }, "remember": { "type": "string", "description": "A name for this button, such as OK, if it will come back. wait_and_press then presses it by itself" } }), &["what", "x", "y"]),
         tool("wait", &format!("Waits until something visibly changes in the window in front, such as a message that opens. Ends after 3 seconds without anything new, and movement that goes on all the time is not new. {LONG}"), json!({ "seconds": seconds, "through": { "type": "boolean", "description": "True to wait longer although nothing new shows: 5 seconds, or with more than 30 seconds the whole time, for example for an install or a download" } }), &["seconds"]),
         tool("wait_and_press", &format!("Like wait, but presses remembered buttons by itself whenever they show up, and goes on waiting. A button is remembered by clicking it once with remember. {LONG}"), json!({ "seconds": seconds, "buttons": { "type": "array", "items": { "type": "string" }, "description": "Names given with remember" } }), &["seconds", "buttons"]),
-        tool("steps", &format!("Does up to {STEPS} actions one after another and shows the screen once, at the end. Faster than one at a time. Every point is one in your last picture. It stops by itself and tells you where if something is not as you saw it. {LONG}"), json!({ "steps": { "type": "array", "minItems": 1, "maxItems": STEPS, "items": { "type": "object", "required": ["do"], "additionalProperties": false, "properties": {
-            "do": { "type": "string", "enum": ["click", "type", "press", "scroll", "drag", "move"] }, "what": { "type": "string", "description": "For click: what is at that point, in a few words" }, "x": x, "y": y, "to_x": x, "to_y": y,
+        tool("steps", &format!("Does up to {STEPS} actions one after another and shows the screen once, at the end. Faster than one at a time: put in one call all that you know already, such as picking a color by name and then drawing with it. Every point is one in your last picture. It stops by itself and tells you where if something is not as you saw it. {LONG}"), json!({ "steps": { "type": "array", "minItems": 1, "maxItems": STEPS, "items": { "type": "object", "required": ["do"], "additionalProperties": false, "properties": {
+            "do": { "type": "string", "enum": ["use", "click", "type", "press", "scroll", "drag", "move"], "description": "use is use_control: with name, and text if something is put in" }, "name": { "type": "string", "description": "For use: the name of the button, color or field" }, "kind": { "type": "string" }, "what": { "type": "string", "description": "For click: what is at that point, in a few words. For press: what the key does, if it sends, submits or deletes something" }, "x": x, "y": y, "to_x": x, "to_y": y,
             "button": { "type": "string", "enum": ["left", "right", "middle"] }, "count": { "type": "integer" }, "hold": { "type": "integer", "description": "Milliseconds to keep the button or the key down" }, "text": { "type": "string" }, "replace": replace, "keys": { "type": "string" }, "window": window,
             "direction": { "type": "string", "enum": ["up", "down", "left", "right"] }, "amount": { "type": "integer" },
             "later": { "type": "boolean", "description": "True if this only shows up or changes after an earlier step, so it looks different from your last picture" } } } } }), &["steps"]),
         tool("move", "Moves the mouse to a point without clicking, to find out what is there. Many programs then tell its name, its description, its value and whether it is switched off. Others show it in the picture.", json!({ "x": x, "y": y }), &["x", "y"]),
+        tool("controls", "Lists what can be used in the window: buttons, colors, menus, fields, boxes, each with its name, its point in the last picture and how it stands. One look at it is quicker than moving over things to read their names. Browsers and most programs answer, games do not.", json!({ "find": { "type": "string", "description": "Only those with this in their name or kind" } }), &[]),
+        tool("use_control", "Presses a button, picks a color, opens a menu, ticks a box or fills a field by its name. Surer than a click, and it needs no mouse, so it works where clicks do nothing. For what you see in the picture you can use the name without calling controls first. To save or open a file, put its whole path into File name, instead of going through folders.", json!({ "name": { "type": "string", "description": "Its name, such as: Save" }, "kind": { "type": "string", "description": "Such as button or edit, if several have that name" },
+            "value": { "type": "string", "description": "The text or number to put in. Left out, it is pressed" }, "x": x, "y": y }), &["name"]),
+        tool("point_out", "Draws rings with a few words on the user's screen, to show them where something is or what you mean, for example when they ask how something is done. It clicks nothing, and clicks go through it.", json!({ "marks": { "type": "array", "maxItems": draw::MOST, "description": "What to mark. An empty list takes away what is drawn", "items": { "type": "object", "required": ["x", "y"], "additionalProperties": false, "properties": {
+            "x": number("The middle, in pixels from the left of the last picture"), "y": number("The middle, in pixels from the top of the last picture"), "width": number("How wide the thing is. Left out: a small circle"), "height": number("How high it is"), "text": { "type": "string", "description": "A few words under it" } } } }, "seconds": { "type": "number", "description": "How long it stays, 8 if left out" } }), &["marks"]),
         tool("drag", "Drags from one point to another.", json!({ "x": x, "y": y, "to_x": x, "to_y": y }), &["x", "y", "to_x", "to_y"]),
         tool("scroll", "Scrolls at a point.", json!({ "x": x, "y": y, "direction": { "type": "string", "enum": ["up", "down", "left", "right"] }, "amount": { "type": "integer", "description": "Wheel steps, 5 if left out" } }), &["x", "y", "direction"]),
         tool("type", "Types text into the window in front, where the cursor is. Click into the field first.", json!({ "text": { "type": "string" }, "replace": replace, "window": window }), &["text", "window"]),
-        tool("press", "Presses a key, or keys together.", json!({ "keys": { "type": "string", "description": "For example enter, ctrl+s, win+up (maximize) or alt+f4 (close)" }, "hold": { "type": "integer", "description": "Milliseconds to keep one key down, up to 10000, for what moves or turns as long as it is down. Left out: a short tap" }, "window": window }), &["keys", "window"]),
+        tool("press", "Presses a key, or keys together.", json!({ "keys": { "type": "string", "description": "For example enter, ctrl+s, win+up (maximize) or alt+f4 (close)" }, "what": { "type": "string", "description": "What it does, if it sends, submits or deletes something, such as: sends the message" }, "hold": { "type": "integer", "description": "Milliseconds to keep one key down, up to 10000, for what moves or turns as long as it is down. Left out: a short tap" }, "window": window }), &["keys", "window"]),
     ])
 }
 
@@ -2064,13 +2350,17 @@ pub fn serve(folder: PathBuf) {
     unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2); }
     let (place, over) = (pointer::Shared::default(), Arc::new(AtomicBool::new(false)));
     let drawing = { let (folder, place, over) = (folder.clone(), place.clone(), over.clone()); std::thread::spawn(move || pointer::serve(folder, place, over)) };
+    let marks = draw::Shared::default();
+    let marking = { let (folder, marks, over) = (folder.clone(), marks.clone(), over.clone()); std::thread::spawn(move || draw::serve(folder, marks, over)) };
+    let used_at = edge::Shared::default();
+    let edging = { let (folder, used, over) = (folder.clone(), used_at.clone(), over.clone()); std::thread::spawn(move || edge::serve(folder, used, over)) };
     let watched = veil::Watched::default();
     let watching = {
         let (folder, watched, over) = (folder.clone(), watched.clone(), over.clone());
         std::thread::spawn(move || { let of = folder.clone(); veil::serve(folder, watched, over, move || pointer::choice(&of).unseen) })
     };
     let (buttons, ways) = (load_buttons(&folder), load_ways(&folder));
-    let mut computer = Computer { folder, controller: None, work: None, ways, pointer: place.clone(), watched: watched.clone(), starting: None, seen: None, used: None, state: None, pending: None, running: running.clone(), stopped: Arc::default(), dull: (0.0, 0.0, 0), stirs: Default::default(), hard: Default::default(), bare: Default::default(), pressed: false, carried: None, tries: Tries::default(), rounds: Rounds::default(), resting: None, lingering: None, told: SystemTime::now(), own_input: None, restore_cursor: None, used_front: false, last_glance: None, pre_glance: None, after: None, settle: Settle::new(960), restless: 0, moving: false, buttons };
+    let mut computer = Computer { folder, controller: None, work: None, ways, pointer: place.clone(), watched: watched.clone(), starting: None, seen: None, used: None, state: None, pending: None, running: running.clone(), stopped: Arc::default(), dull: (0.0, 0.0, 0), stirs: Default::default(), marks: marks.clone(), used_at: used_at.clone(), circles: (Circles::default(), SystemTime::now()), hard: Default::default(), bare: Default::default(), pressed: false, carried: None, tries: Tries::default(), rounds: Rounds::default(), resting: None, lingering: None, told: SystemTime::now(), own_input: None, restore_cursor: None, used_front: false, last_glance: None, pre_glance: None, after: None, settle: Settle::new(960), restless: 0, moving: false, buttons };
     let stop = computer.stopped.clone();
     let answer_file = computer.folder.join(format!("{ANSWER}{}.json", std::process::id()));
     // Requests are read here while one is carried out, so that Stop reaches it at once.
@@ -2104,7 +2394,9 @@ pub fn serve(folder: PathBuf) {
                 Ok(match done {
                     Ok(content) => {
                         let _ = fs::write(&answer_file, content.to_string());
-                        json!({ "content": content })
+                        // Codex knows no clips. The relay takes them from that file.
+                        let known: Vec<&Value> = content.as_array().into_iter().flatten().filter(|c| c["type"] != "video" && !c["text"].as_str().is_some_and(|t| t.starts_with(clip::CLIP))).collect();
+                        json!({ "content": known })
                     }
                     Err(e) => json!({ "content": [{ "type": "text", "text": e }], "isError": true }),
                 })
@@ -2117,6 +2409,8 @@ pub fn serve(folder: PathBuf) {
     }
     over.store(true, Ordering::Relaxed);
     let _ = drawing.join();
+    let _ = marking.join();
+    let _ = edging.join();
     let _ = watching.join();
     let _ = fs::remove_file(&answer_file);
     *computer.running.lock().unwrap() = None;
@@ -2126,6 +2420,26 @@ pub fn serve(folder: PathBuf) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_stroke_that_cannot_be_seen_is_told() {
+        let (paper, d) = (vec![255u8; 960 * 540 * 4], json!({ "x": 200, "y": 200, "to_x": 600, "to_y": 500 }));
+        let with = |x0: usize, y0: usize, n: usize| { let mut p = paper.clone(); for y in y0..y0 + n { for x in x0..x0 + n { p[(y * 960 + x) * 4] = 0; } } p };
+        let same = |after: &[u8]| super::blank(&d, (1600.0, 900.0), &paper, after);
+        assert!(same(&paper) && same(&with(200, 200, 5)), "nothing, or only the mouse");
+        assert!(same(&with(700, 400, 60)), "something elsewhere is not the stroke");
+        assert!(!same(&with(200, 200, 30)));
+        assert!(!super::blank(&json!({ "x": 200, "y": 200, "to_x": 205, "to_y": 201 }), (1600.0, 900.0), &paper, &paper), "too short to tell");
+    }
+    #[test]
+    fn a_progress_that_stops_ends_the_wait() {
+        let t0 = Instant::now();
+        let run = |changes: &[u64], until: u64| { let mut t = super::Ticking::default(); (0..until / 100).find(|n| { let ms = n * 100; t.look(changes.iter().filter(|c| **c <= ms).count() as u64, t0 + Duration::from_millis(ms)) }).map(|n| n * 100) };
+        let every = |ms: u64, n: u64| (1..=n).map(|k| k * ms).collect::<Vec<_>>();
+        assert_eq!(run(&every(1000, 20), 60_000), Some(23_100), "three times its own pace after the last change");
+        assert_eq!(run(&every(1000, 200), 60_000), None, "while it goes on, so does the wait");
+        assert_eq!(run(&every(1000, 3), 60_000), None, "a few changes are no progress");
+        assert_eq!(run(&[&every(1000, 6)[..], &[14_000, 15_000]].concat(), 8_000), None);
+    }
     #[test]
     fn the_same_once_more_is_not_waited_for() {
         let click = |x: f64, later: bool| json!({ "do": "click", "x": x, "y": 463, "later": later });

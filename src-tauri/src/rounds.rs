@@ -92,6 +92,26 @@ impl Seen {
     }
 }
 
+/// Counts how often the model was told that it goes in circles. Words alone do not stop it: once it was told so eight times in a row and
+/// went on for five minutes.
+#[derive(Default)]
+pub struct Circles { told: usize, clean: usize }
+impl Circles {
+    /// So many times it is told, then a step is held back. So many steps without a word, and it is on its way again.
+    const MOST: usize = 3;
+    const FREE: usize = 6;
+    /// True if the step is not to be carried out. After that it may go on, and is held again sooner.
+    pub fn hold(&mut self, words: &str) -> bool {
+        if words.is_empty() { self.clean += 1; if self.clean >= Self::FREE { self.told = 0; } return false; }
+        (self.told, self.clean) = (self.told + 1, 0);
+        if self.told < Self::MOST { return false; }
+        self.told = 1;
+        true
+    }
+    /// The user said something, which may change everything.
+    pub fn forget(&mut self) { *self = Self::default(); }
+}
+
 #[derive(Default)]
 pub struct Rounds {
     past: VecDeque<Step>,
@@ -179,7 +199,8 @@ impl Rounds {
         };
         if news { (trips, vain) = (0, 0); }
         let spot = times.iter().filter(|n| self.past[**n].act.same(act)).count();
-        let seen = Seen { again: if news { 0 } else { times.len() }, nothing, back: if looks(act) { 0 } else { back }, spot, works, trips, vain,
+        // Hovering over one thing after another to read its name is no attempt that failed.
+        let seen = Seen { again: if news { 0 } else if looks(act) { spot.saturating_sub(1) } else { times.len() }, nothing, back: if looks(act) { 0 } else { back }, spot, works, trips, vain,
             told: self.told.as_ref().is_some_and(|(w, a)| *w == window && a.like(act)) };
         if vain >= TOLD { self.told = Some((window, act.clone())); }
         if !seen.enough() {
@@ -232,6 +253,16 @@ mod tests {
         }).collect()
     }
 
+    #[test]
+    fn going_in_circles_is_held_back_but_never_for_good() {
+        let mut c = Circles::default();
+        assert_eq!(["a", "a", "a", "a", "a", "a"].map(|w| c.hold(w)), [false, false, true, false, true, false]);
+        c.forget();
+        assert_eq!(["a", "a", "", "", "", "", "", "", "a", "a"].map(|w| c.hold(w)), [false; 10], "six good steps and all is forgotten");
+        assert!(c.hold("a"));
+        c.forget();
+        assert!(!c.hold("a"), "the user spoke");
+    }
     #[test]
     fn an_action_that_does_nothing_is_stopped_whatever_it_is() {
         for name in ["click", "press enter", "type abc", "scroll down", "drag", "steps click press a"] {

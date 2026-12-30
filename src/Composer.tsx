@@ -9,7 +9,7 @@ import { IconButton } from "@opencode/ui/icon-button";
 import { Pick, Tool } from "./parts";
 import { useFolder } from "./folders";
 import { computer, getComputer, switchComputer } from "./computer";
-import { MIC as HEARS, WEB } from "./bridge";
+import { Channel, invoke, MIC as HEARS, WEB } from "./bridge";
 import { fmtRate } from "./rate";
 import { settings } from "./settings";
 import { carryOut, MODES, type Offer, offers } from "./slash";
@@ -44,6 +44,13 @@ export function Composer() {
   const [text, setText] = createSignal("");
   const [images, setImages] = createSignal<string[]>([]);
   const [note, setNote] = createSignal("");
+  if (!WEB) {
+    // Esc twice in any program stops the model.
+    const calls = new Channel<string>();
+    calls.onmessage = (what) => { if (what === "stop") stop(); };
+    invoke("hotkey_events", { events: calls }).catch((e) => console.warn(e));
+    createEffect(() => { invoke("hotkey_works", { on: Object.values(state.sessions).some((s) => s?.turn) }).catch(() => {}); });
+  }
   const [files, setFiles] = createSignal<string[] | null>(null);
   const [at, setAt] = createSignal(0);
   let box!: HTMLTextAreaElement;

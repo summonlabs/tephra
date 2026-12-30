@@ -63,7 +63,11 @@ export const DEFAULTS = {
     /** Whether it goes on in a window that is minimized. */
     unseen: true,
     /** Whether it may move the user's own mouse: in a window both use, and for programs that take nothing else. */
-    share: false },
+    share: false,
+    /** Whether a click that cannot be taken back, such as Send or Delete, is shown first and waits a moment. */
+    careful: true,
+    /** Whether the monitor it works on has a glowing edge meanwhile. */
+    border: true },
   /** Lets the model see the screen and use the mouse and keyboard. */
   computer: false,
   brightness: 50,

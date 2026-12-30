@@ -4,15 +4,19 @@ mod ask;
 mod admin;
 mod basalt;
 mod chats;
+mod clip;
 mod closeup;
 mod codex;
 mod computer;
 mod context;
+mod draw;
 mod early;
+mod edge;
 mod effect;
 mod engines;
 mod folders;
 mod guard;
+mod hotkey;
 mod links;
 mod logs;
 mod pointer;
@@ -24,12 +28,20 @@ mod rounds;
 mod sealed;
 mod spots;
 mod settle;
+#[cfg(feature = "trace")]
+mod trace;
 mod tray;
 mod notify;
 mod own;
 mod patch;
 mod veil;
 mod windows;
+/// Tests that open windows take turns, as one looks at which window lies right behind another.
+#[cfg(test)]
+fn windows_of_a_test() -> std::sync::MutexGuard<'static, ()> {
+    static TURN: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    TURN.lock().unwrap_or_else(|e| e.into_inner())
+}
 mod voice;
 
 use tauri::{Manager, RunEvent};
@@ -85,6 +97,9 @@ fn main() {
             computer::computer_switch,
             computer::computer_spoke,
             computer::computer_hears,
+            computer::window_names,
+            hotkey::hotkey_events,
+            hotkey::hotkey_works,
             computer::computer_download,
             computer::computer_step_back,
             computer::computer_pointer,

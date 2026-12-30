@@ -38,9 +38,12 @@ const NO_SCREEN: &str = " You cannot see or use the user's screen here. The user
 /// The tools are there whether the switch is on or off, so it works in the middle of a piece of work.
 const SCREEN: &str = " Only the mcp__computer tools see and use the user's screen, whatever earlier messages say. They work while Use this PC \
 is on. The user can switch it at any moment with Ctrl+U; while it is off the tools answer that. \
-You run in the window titled Tephra, and its Stop button ends your work. \
+You run in the window titled Tephra, and its Stop button or Esc twice ends your work. When the user asks where something is or how it is done, show it with point_out. \
+In programs with buttons and fields use_control is surer and quicker than clicks. Before you say that something is done, compare the last picture with every part of what the user asked for, and after saving or sending look whether it really happened. When something you do comes back to the same state twice, that way is wrong: stop, say in one sentence what is in the way, and take another. \
 When the user wishes for something while you work, do it at the first place where it can be done, for example in a menu you are just passing, \
-and before anything you planned yourself. What they say later does not cancel it unless it speaks against it. If it has to wait, say so in a few words.";
+and before anything you planned yourself. \
+The user mostly speaks, and a program writes it down. A word that makes no sense was misheard, above all a name: take what sounds alike and fits what is on the screen, \
+and ask only if it matters and you cannot tell. What they say later does not cancel it unless it speaks against it. If it has to wait, say so in a few words.";
 
 /// The user talks to the model and to Tephra through the same microphone.
 const OWN: &str = " With the mcp__tephra tools you start, open and name the user's chats in Tephra and change some of its settings, when they ask for that.";
@@ -247,7 +250,11 @@ pub fn engine_start(app: AppHandle, engine: State<Engine>, name: String, version
         let context = models["data"].as_array().into_iter().flatten().find(|m| m["id"] == model.as_str()).and_then(|m| m["context_length"].as_u64()).unwrap_or(131_072);
         crate::relay::set_room(compact.unwrap_or(context * 9 / 10) as usize);
     }
-    if let Some(folder) = &computer { crate::computer::forget_answers(folder); crate::veil::mend(folder); }
+    if let Some(folder) = &computer {
+        crate::computer::forget_answers(folder);
+        crate::veil::mend(folder);
+        crate::clip::allow(folder, models["data"].as_array().and_then(|a| a.iter().find(|m| m["id"] == model.as_str())));
+    }
     let log = fs::File::create(data.join(log)).map_err(|e| e.to_string())?;
     let mut cmd = command(&codex);
     cmd.arg("app-server")
@@ -303,6 +310,7 @@ mod tests {
         let config = fs::read_to_string(&file).unwrap().replace(&json!(me.to_string_lossy()).to_string(), &json!(env("TRIAL_EXE")).to_string());
         fs::write(&file, config).unwrap();
         crate::relay::set_room(compact.unwrap_or(model["context_length"].as_u64().unwrap_or(131_072) * 9 / 10) as usize);
+        crate::clip::allow(&tools, Some(&model));
         eprintln!("READY {id}");
         for line in std::io::stdin().lines().map_while(Result::ok) {
             crate::early::used(&line);

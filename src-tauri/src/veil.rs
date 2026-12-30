@@ -182,6 +182,7 @@ mod tests {
 
     #[test]
     fn a_minimized_window_goes_on_unseen_and_comes_back() {
+        let _turn = crate::windows_of_a_test();
         let folder = std::env::temp_dir().join(format!("tephra-veil-{}", std::process::id())).join("v");
         std::fs::create_dir_all(&folder).unwrap();
         let w = window();

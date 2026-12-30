@@ -5,8 +5,9 @@ import { createStore } from "solid-js/store";
 import { chatter, hearing, unfinished } from "./hearing";
 import { rateTracker } from "./rate";
 import { withoutEcho } from "./echo";
+import { namesIn, withNames } from "./names";
 import { hush, spoken } from "./speak";
-import { hearsNow, sentence } from "./store";
+import { current, hearsNow, sentence } from "./store";
 
 export type VoiceKind = "full" | "q5" | "nano";
 export const VOICE_MODELS = [
@@ -115,6 +116,16 @@ const heed = (on = true) => {
   invoke("computer_hears", { on }).catch(() => {});
 };
 
+/** Names on the screen and in the chat, which the speech model may write as it hears them. */
+let names: string[] = ["Tephra", "Basalt"];
+async function learnNames() {
+  const titles = WEB ? [] : await invoke<string[]>("window_names").catch(() => []);
+  const said = (current()?.items ?? []).filter((i) => i.type === "agentMessage").slice(-12).map((i) => String(i.text ?? "")).join("\n");
+  // Of a title only what cannot be an ordinary word: STONKS, ChartBook.
+  const marks = titles.flatMap((t) => [...(t.match(/\b\p{Lu}{4,}\b/gu) ?? []), ...namesIn(t).filter((n) => /\p{Ll}\p{Lu}/u.test(n))]);
+  names = [...new Set(["Tephra", "Basalt", ...marks, ...namesIn(said)])].slice(0, 400);
+}
+
 let end: ((write: boolean) => void) | null = null;
 let hurry = false;
 
@@ -140,6 +151,7 @@ async function listen(begin: () => Write, post: () => void, free: boolean) {
   from.connect(ear);
   ear.connect(context.destination);
 
+  learnNames();
   let write: Write | null = null, settled = "", shown = "", on = true, keep = false, whole = false, most = 0, grew = 0;
   const text = (sound: Float32Array) => (sound.length < RATE / 3 ? Promise.resolve("") : invoke<string>("voice_text", sound.slice().buffer, { headers: { language: navigator.language.split("-")[0] } }));
   const read = async () => {
@@ -152,7 +164,7 @@ async function listen(begin: () => Write, post: () => void, free: boolean) {
       sound = sound.slice(cut);
       parts.splice(0, count, sound);
     }
-    const words = withoutEcho([settled, await text(sound)].filter(Boolean).join(" "), spoken());
+    const words = withNames(withoutEcho([settled, await text(sound)].filter(Boolean).join(" "), spoken()), names);
     if (words !== shown) { write((shown = words)); set("heard", words); }
     if (free && on && shown && !chatter(shown)) { hush(); heed(); }
   };
@@ -181,6 +193,7 @@ async function listen(begin: () => Write, post: () => void, free: boolean) {
         // Noise in the room may sound like a voice for ever, but it adds no words.
         const stuck = !!shown && from - grew >= wait(shown) + RATE / PIECE;
         if (on && (stuck || (over() && (whole || asked || failed)))) {
+          learnNames();
           if (failed) set("problem", failed); else if (shown && !asked && chatter(shown)) (write as Write | null)?.(""); else if (shown) post();
           parts = parts.slice(-8); settled = shown = ""; set("heard", ""); most = 0; grew = count; write = null; whole = voiced.spoken = hurry = false;
         }

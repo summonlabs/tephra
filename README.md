@@ -130,13 +130,15 @@ Pin the chats you come back to, and archive the ones you are done with. They fol
 Press Ctrl+M or Ctrl+D, or the mic, to start, and again to stop. The words appear as you speak, and nothing is sent until you send
 it. Esc throws them away.
 
-Press Ctrl+H, or the button beside the mic, to talk hands-free: the mic stays on and each message is sent when you pause, a little later if you stop in the middle of a sentence. While you talk, the model clicks and presses nothing. Press Ctrl+H again, or End, to stop.
+Press Ctrl+H, or the button beside the mic, to talk hands-free: the mic stays on and each message is sent when you pause, a little later if you stop in the middle of a sentence. While you talk, the model clicks and presses nothing. Press Ctrl+H again, or End, to stop. Esc twice stops the model at its work, whatever program you are in.
 
 Talk while the model works, too. Your words reach it together with a fresh picture of its window, and an action it had planned before it heard you is not carried out. A series of clicks or a key it holds stops at your first words, and the model learns how far it came.
 
 You can also talk to Tephra itself: "start a new chat", "open my budget chat", "call this one Trading", "put the numbers in the middle right". The model starts, opens and names chats and changes a few settings: chat detail, thinking, the on-screen numbers and chat, the speech model, when a chat is summed up, and the context length, which Basalt takes at its next start. Each change shows above the message box with **Undo**. Full access, administrator rights, sharing your mouse, linking phones and deleting chats stay in your hands.
 
 By default Tephra downloads [Cohere Transcribe 2 Nano](https://huggingface.co/CohereLabs/cohere-transcribe-2.0-nano) (528 MB, fastest) once, with [Cohere Transcribe 2](https://huggingface.co/CohereLabs/cohere-transcribe-2.0) as `Q5_K_M` (1.66 GB) or `Q8_0` (2.35 GB), or any local [transcribe.cpp](https://github.com/handy-computer/transcribe.cpp) `.gguf` or `whisper.cpp` `.bin` model selectable right when you first click the mic or under **Settings → Voice**. It writes 14 languages (using the one Windows is set to), stays warm while you talk, and unloads when you stop so the GPU stays free for Basalt.
+
+Names the speech model does not know, such as those of your windows and of what the chat is about, are put right by their sound.
 
 With **Settings → Voice → Talk back**, Tephra reads its answers aloud while you talk hands-free, with a voice Windows already has. It stops as soon as you say something. It is off at first, and works best with headphones.
 
@@ -160,6 +162,11 @@ virtual machine.
 - **You can move and resize its window** while it works. The model always gets it in a picture of the same size.
 - **Share the window in front.** Off unless you want it, for playing or working in the same window together. Turn on **Share my mouse** under **Settings > Use this PC**. When the model's window is then in front and your hand is off the mouse for half a second, clicks, drags, hovers and scrolls go straight to the window natively—so games and apps that read the real cursor respond smoothly. Tephra puts your cursor back only if you have not moved it, ignores its own clicks, and switches right back to silent background messages the moment the window goes behind others, is covered, or you move the mouse.
 - **Your mouse and the game do not fight.** While the model plays a game that is in front, moving your mouse over it does nothing. One click in the game goes through and gives it back to you.
+- **It sees what happens in between.** With a model that watches video, such as Muse Glimmer 1.5 in Basalt, a message that flashes up during an action is shown to it as a short clip.
+- **You see when it works.** The monitor it works on has a glowing edge for as long as it does. You can switch that off.
+- **It knows the buttons by name.** Most programs tell Windows what they hold: every button, color, menu and field. The model reads that at once and uses them by name, also in a window behind others, without your mouse. Games and canvases do not tell, there it looks and clicks.
+- **It shows you.** Ask where something is, and it draws a ring around it on your screen.
+- **Send and Delete wait.** A click or key that cannot be taken back is marked on the screen and waits 2.5 seconds. Say stop or press Esc. You can switch that off.
 - **Shortcuts, too.** In its own window the model presses keys together, such as Ctrl+R or Alt+Left, without touching your keyboard.
 - **It brings windows to you.** Ask it to open a game, bring it to the front or let it fill the screen. It is not bound to one window, and leaves it when you mean the rest of the PC.
 - **Your own input wins.** If you click or type inside the model's window yourself, Tephra pauses until you finish (1.2 s idle) or switch away, then shows the model a fresh picture before it acts again. A brief mouse nudge that changes nothing lets the model go straight on without wasting a turn.

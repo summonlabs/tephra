@@ -308,7 +308,7 @@ impl Aside {
                 // is always over it, so without a shield each little movement of theirs would fight with the model's mouse.
                 let inside = client(aside.window);
                 // Other windows may have come between them.
-                let above = !fronted && unsafe { GetWindow(aside.stand as _, GW_HWNDNEXT) } as usize != aside.window;
+                let above = !fronted && !right_above(aside.stand, aside.window);
                 if inside != covers || above { shield(aside.stand, inside, if fronted { 0 } else { aside.window }); covers = inside; }
                 // Their click goes through and gives them the window.
                 if TAKEN.load(Ordering::Relaxed) { break; }
@@ -353,6 +353,16 @@ fn client(window: usize) -> [i32; 4] {
     unsafe { GetClientRect(window as _, &mut r); ClientToScreen(window as _, &mut p); }
     if r.right <= 0 || r.bottom <= 0 { NOWHERE } else { [p.x, p.y, r.right, r.bottom] }
 }
+/// Whether nothing that can be seen lies between the two. Windows gives every window an invisible helper that may.
+fn right_above(stand: usize, window: usize) -> bool {
+    let mut next = stand;
+    for _ in 0..200 {
+        next = unsafe { GetWindow(next as _, GW_HWNDNEXT) } as usize;
+        if next == window { return true; }
+        if next == 0 || unsafe { IsWindowVisible(next as _) } != 0 { return false; }
+    }
+    false
+}
 /// Lays the invisible window over a place, or takes it away again: above all others, or right above one, so that what lies over
 /// that one stays in reach.
 fn shield(stand: usize, [x, y, wide, high]: [i32; 4], above: usize) {
@@ -362,6 +372,13 @@ fn shield(stand: usize, [x, y, wide, high]: [i32; 4], above: usize) {
         if !after.is_null() && GetWindowLongPtrW(after, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST != 0 { after = HWND_TOP; }
         if after as usize == stand { after = GetWindow(stand as _, GW_HWNDPREV); }
         SetWindowPos(stand as _, after, x, y, wide, high, SWP_NOACTIVATE | SWP_NOOWNERZORDER);
+        // With a window that is always on top right over the game, there is none to go behind, and Windows raises nothing for a
+        // program that is not in front. The game then goes below the shield: the two only change places.
+        if above != 0 && after == HWND_TOP && !right_above(stand, above) {
+            const STAY: u32 = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER;
+            SetWindowPos(stand as _, above as _, 0, 0, 0, 0, STAY);
+            SetWindowPos(above as _, stand as _, 0, 0, 0, 0, STAY | SWP_ASYNCWINDOWPOS);
+        }
     }
 }
 /// Whether the user clicked in the window that is shielded.
@@ -534,7 +551,10 @@ pub fn front_wheel(at: (i32, i32), direction: &str, steps: i32) -> Result<Option
 
 /// Types text into the part that was used last.
 pub fn text(target: usize, words: &str, gap: Duration) -> Result<(), String> {
-    for c in words.encode_utf16() {
+    // The field of Windows 11's Notepad makes a new line only for the key, not for its letter.
+    let by_key = class(target).to_lowercase().starts_with("richedit");
+    for c in words.replace("\r\n", "\n").encode_utf16() {
+        if c == 10 && by_key { press(target, &["enter".to_string()], Duration::from_millis(12), &|| false)?; sleep(gap * 2); continue; }
         post(target, WM_CHAR, if c == 10 { 13 } else { c as usize }, 1)?;
         sleep(gap);
     }
@@ -549,6 +569,8 @@ pub fn empty(target: usize) -> Result<(), String> {
         post(target, EM_SETSEL, 0, -1)?;
         return post(target, WM_CLEAR, 0, 0);
     }
+    // In a cell of LibreOffice what is typed takes the place of what was there, and the key that deletes opens a window.
+    if kind.starts_with("sal") { return Ok(()); }
     let press = |key: &str| press(target, &[key.to_string()], Duration::from_millis(12), &|| false);
     press("end")?;
     for _ in 0..80 { press("backspace")?; sleep(Duration::from_millis(6)); }
@@ -663,6 +685,44 @@ mod tests {
         if message == WM_KEYDOWN && w != VK_CONTROL as usize && unsafe { GetKeyState(VK_CONTROL as i32) } < 0 { CTRL.fetch_add(1, Ordering::Relaxed); }
         unsafe { DefWindowProcW(window, message, w, l) }
     }
+    /// The windows that can be seen between one and another behind it.
+    fn between(upper: usize, lower: usize) -> Vec<usize> {
+        let mut list = vec![];
+        let mut next = unsafe { GetWindow(upper as _, GW_HWNDNEXT) } as usize;
+        while next != 0 && next != lower { if unsafe { IsWindowVisible(next as _) } != 0 { list.push(next); } next = unsafe { GetWindow(next as _, GW_HWNDNEXT) } as usize; }
+        if next == 0 { list.push(0); }
+        list
+    }
+    /// The shield belongs right above the game. Above the user's other windows it would take the clicks meant for them.
+    #[test]
+    fn the_shield_stays_behind_what_lies_over_the_game() {
+        let _turn = crate::windows_of_a_test();
+        let game = window();
+        let (browser, notes) = (window(), window());
+        for w in [game, browser, notes] { unsafe { ShowWindow(w as _, SW_SHOWNOACTIVATE); SetWindowPos(w as _, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE); } }
+        let s = stand().unwrap();
+        let cover = Aside::cover(game).unwrap();
+        for _ in 0..3 {
+            sleep(Duration::from_millis(150));
+            assert_eq!((between(s, game), between(browser, s), between(notes, browser)), (vec![], vec![], vec![]), "notes, browser, shield, game");
+            // The user brings the other one to the front, and then the shield is still in its place.
+            unsafe { SetWindowPos(s as _, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE); }
+        }
+        drop(cover);
+        // The user clicked a small window that is always on top, with nothing else over the game. Windows then does not always raise the
+        // shield, as Tephra is not the program in front.
+        for w in [browser, notes] { unsafe { ShowWindow(w as _, SW_HIDE); } }
+        unsafe { ShowWindow(notes as _, SW_SHOWNOACTIVATE); SetWindowPos(notes as _, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE); }
+        let second = window();
+        unsafe { ShowWindow(second as _, SW_SHOWNOACTIVATE); }
+        assert!(between(second, s).is_empty() || !between(second, s).contains(&0), "the game lies over where the shield is");
+        let cover = Aside::cover(second).unwrap();
+        sleep(Duration::from_millis(200));
+        assert!(between(s, second).is_empty(), "right above the game");
+        assert_eq!(unsafe { GetWindowLongPtrW(s as _, GWL_EXSTYLE) } as u32 & WS_EX_TOPMOST, 0, "and not always on top itself");
+        drop(cover);
+        for w in [game, second, notes] { unsafe { ShowWindow(w as _, SW_HIDE); } }
+    }
     /// A window of our own that is never shown in front and writes down what it is told.
     fn window() -> usize {
         let (tell, told) = mpsc::channel();
@@ -683,6 +743,7 @@ mod tests {
 
     #[test]
     fn a_window_is_used_without_the_mouse() {
+        let _turn = crate::windows_of_a_test();
         let w = window();
         let mouse = || { let mut p = POINT { x: 0, y: 0 }; unsafe { GetCursorPos(&mut p); } (p.x, p.y) };
         let (front, _) = (unsafe { GetForegroundWindow() }, mouse());
@@ -731,7 +792,7 @@ mod tests {
         // Behind another window it lies right above the game, and goes once the user has clicked.
         let cover = Aside::cover(w).unwrap();
         sleep(Duration::from_millis(200));
-        assert_eq!((unsafe { GetWindow(s as _, GW_HWNDNEXT) } as usize, frame(s), cover.alive(), cover.fronted), (w, inside, true, false));
+        assert_eq!((between(s, w), frame(s), cover.alive(), cover.fronted), (vec![], inside, true, false));
         assert_eq!(unsafe { GetForegroundWindow() }, front, "nothing comes to the front");
         heard();
         send(WM_MOUSEMOVE, 0);
@@ -785,6 +846,7 @@ mod tests {
     #[test]
     #[ignore]
     fn a_program_in_front_follows_the_models_mouse() {
+        let _turn = crate::windows_of_a_test();
         let (tell, told) = mpsc::channel();
         std::thread::spawn(move || unsafe {
             let name: Vec<u16> = "tephra front test\0".encode_utf16().collect();
@@ -826,6 +888,7 @@ mod tests {
     /// A key that reaches the invisible window goes on to the program it stands in for.
     #[test]
     fn a_key_pressed_meanwhile_is_not_lost() {
+        let _turn = crate::windows_of_a_test();
         static KEYS: AtomicUsize = AtomicUsize::new(0);
         unsafe extern "system" fn count(w: HWND, message: u32, a: WPARAM, l: LPARAM) -> LRESULT {
             if message == WM_KEYDOWN && a == VK_SPACE as usize { KEYS.fetch_add(1, Ordering::Relaxed); }

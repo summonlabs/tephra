@@ -21,9 +21,13 @@ pub struct Choice {
     pub unseen: bool,
     /// Whether Tephra may move the user's own mouse for the model: in a window both use, and for programs that take nothing else.
     pub share: bool,
+    /// Whether a click that cannot be taken back is shown first and waits a moment.
+    pub careful: bool,
+    /// Whether the monitor it works on has a glowing edge meanwhile.
+    pub border: bool,
 }
 impl Default for Choice {
-    fn default() -> Self { Choice { own: true, show: true, color: "#ff6a2b".into(), outline: "#ffffff".into(), name: "Tephra".into(), size: 100, games: false, recorded: false, unseen: true, share: false } }
+    fn default() -> Self { Choice { own: true, show: true, color: "#ff6a2b".into(), outline: "#ffffff".into(), name: "Tephra".into(), size: 100, games: false, recorded: false, unseen: true, share: false, careful: true, border: true } }
 }
 pub fn file(folder: &Path) -> PathBuf { folder.with_file_name("pointer.json") }
 pub fn choice(folder: &Path) -> Choice { std::fs::read(file(folder)).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default() }
@@ -96,7 +100,7 @@ const EDGE: i32 = 4;
 /// The arrow, with its tip at 0, 0.
 const ARROW: [(f64, f64); 7] = [(0.0, 0.0), (0.0, 17.0), (3.9, 13.3), (6.6, 19.5), (9.2, 18.4), (6.6, 12.3), (12.0, 12.3)];
 
-fn color(hex: &str) -> [u8; 3] {
+pub fn color(hex: &str) -> [u8; 3] {
     let n = hex.strip_prefix('#').filter(|h| h.len() == 6).and_then(|h| u32::from_str_radix(h, 16).ok()).unwrap_or(0xff6a2b);
     [(n >> 16) as u8, (n >> 8) as u8, n as u8]
 }
@@ -154,7 +158,7 @@ pub fn paint(c: &Choice, press: f64) -> (Vec<u8>, i32, i32) {
 }
 
 /// How much of each pixel some words cover.
-fn words(name: &str, height: i32) -> (Vec<u8>, i32, i32) {
+pub fn words(name: &str, height: i32) -> (Vec<u8>, i32, i32) {
     let wide = |s: &str| s.encode_utf16().chain([0]).collect::<Vec<u16>>();
     unsafe {
         let dc = CreateCompatibleDC(std::ptr::null_mut());

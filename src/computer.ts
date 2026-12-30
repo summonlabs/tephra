@@ -61,9 +61,12 @@ export function onScreen(tool: string, a: any = {}): string {
     case "type": return `Type “${short(a.text)}”${where}`;
     case "press": return `Press ${short(a.keys)}${where}`;
     case "scroll": return `Scroll ${short(a.direction)}`;
+    case "controls": return "Read what is in the window";
+    case "use_control": return a.value !== undefined ? `Put “${short(a.value)}” into ${short(a.name)}` : `Use ${short(a.name)}`;
+    case "point_out": return "Point something out on the screen";
     case "move": return "Move the mouse";
     case "drag": return "Drag with the mouse";
-    case "steps": return (a.steps ?? []).map((s: any) => onScreen(s.do, s)).join(", then ");
+    case "steps": return (a.steps ?? []).map((s: any) => s.do === "use" ? onScreen("use_control", { name: s.name ?? s.what, value: s.text ?? s.value }) : onScreen(s.do, s)).join(", then ");
     default: return `Use ${tool}`;
   }
 }

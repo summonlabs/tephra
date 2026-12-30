@@ -195,10 +195,12 @@ function OwnMouse() {
   );
   return (
     <div class="card">
+      <Toggle name="Wait before Send and Delete" hint="A click or key that cannot be taken back is shown first and waits 2.5 seconds. Say stop or press Esc to keep it from happening. Not in games." on={p().careful} set={(v) => change("pointer", "careful", v)} />
+      <Toggle name="Glowing edge around the monitor" hint="Around the monitor the model works on, for as long as it works. In the cursor's color." on={p().border} set={(v) => change("pointer", "border", v)} />
       <Toggle name="A mouse of its own" hint="The model works in one window, also behind others, and you keep your mouse and keyboard. Off, it uses yours." on={p().own} set={(v) => change("pointer", "own", v)} />
       <Show when={p().own}>
         <Toggle name="Go on when minimized" hint="Minimize the window it works in, and it goes on unseen. Click it in the taskbar to bring it back. Off, it waits until the window is open again." on={p().unseen} set={(v) => change("pointer", "unseen", v)} />
-        <Toggle name="Share my mouse" hint="For playing or working in the same window together. While that window is in front and your hand is still, the model clicks with your mouse and puts it back. Some programs, such as Paint, need this. Off, your mouse is never moved." on={p().share} set={(v) => change("pointer", "share", v)} />
+        <Toggle name="Share my mouse" hint="For playing or working in the same window together. While that window is in front and your hand is still, the model clicks with your mouse and puts it back. Drawing in some programs, such as Paint, needs this. Off, your mouse is never moved." on={p().share} set={(v) => change("pointer", "share", v)} />
         <Toggle name="Show its cursor in apps" hint="Where the model is in its window. Off, it works just the same and nothing is drawn." on={p().show} set={(v) => change("pointer", "show", v)} />
         <Show when={p().show}>
           <Color name="Cursor color" key="color" />

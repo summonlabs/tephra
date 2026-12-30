@@ -1,6 +1,6 @@
 [package]
 name = "tephra"
-version = "2.13.0"
+version = "3.0.0"
 edition = "2021"
 license = "MIT"
 rust-version = "1.93"
@@ -23,6 +23,10 @@ tauri-plugin-dialog = "2"
 transcribe-cpp = { version = "0.6.0", default-features = false }
 ureq = { version = "3", default-features = false, features = ["native-tls"] }
 x25519-dalek = { version = "3", default-features = false, features = ["static_secrets"] }
+
+[features]
+# Keeps what windows showed after each action, for trying out rules. Never in a program that is given out.
+trace = []
 
 # Tephra itself is compiled in many parts at once, which is much faster. The libraries stay as they are.
 [profile.release]

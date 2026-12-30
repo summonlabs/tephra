@@ -122,8 +122,22 @@ fn pass(client: &TcpStream) -> io::Result<()> {
     let beside = ours && !session.is_empty() && several();
     let plain = head.clone();
     if beside { head += &format!("{SESSION}: {session}\r\n"); }
+    let films = request.as_ref().is_some_and(|r| body.windows(13).any(|w| w == b"\"input_video\"") && r["input"].is_array());
+    if films && NO_FILMS.load(Ordering::Relaxed) { if let Some(r) = request.as_mut() { without_films(r); body = serde_json::to_vec(r)?; } }
     let mut basalt = send(&head, &body)?;
     let _ = client.set_nodelay(true);
+    // A Basalt without FFmpeg refuses every request with a clip, so from then on it gets none.
+    if films && !NO_FILMS.load(Ordering::Relaxed) && !compacting {
+        let mut start = [0; 12];
+        basalt.read_exact(&mut start)?;
+        let mut refusal = start.to_vec();
+        if &start[9..] == b"400" { basalt.read_to_end(&mut refusal)?; }
+        if refusal.len() > 12 && String::from_utf8_lossy(&refusal).to_lowercase().contains("video") {
+            NO_FILMS.store(true, Ordering::Relaxed);
+            if let Some(r) = request.as_mut() { without_films(r); body = serde_json::to_vec(r)?; }
+            basalt = send(&head, &body)?;
+        } else { (&*client).write_all(&refusal)?; }
+    }
     // A compaction too big for the context must be cut to fit, or Codex drops a single old item and asks again,
     // hundreds of times.
     if let Some(request) = request.as_mut().filter(|_| compacting) {
@@ -211,6 +225,14 @@ fn several() -> bool {
     many
 }
 
+/// Whether this Basalt was found not to take clips.
+static NO_FILMS: AtomicBool = AtomicBool::new(false);
+fn without_films(request: &mut Value) {
+    for p in request["input"].as_array_mut().into_iter().flatten().filter_map(|i| i.get_mut("output")).filter_map(Value::as_array_mut).flatten().filter(|p| p["type"] == "input_video") {
+        *p = json!({"type": "input_text", "text": "[a clip that could not be shown]"});
+    }
+}
+
 /// How the summary begins that Codex puts after a compaction.
 const SUMMARY: &str = "Another language model started to solve this problem and produced a summary";
 const READ: &str = "[Older than the summary below, and already acted on then. The summary tells what was done since. Wishes for the whole of the work still hold.]";
@@ -265,6 +287,7 @@ pub fn note(line: &str, folder: &Path) {
     let parts: Vec<Value> = content.as_array().into_iter().flatten().filter_map(|c| match c["type"].as_str()? {
         "image" => Some(json!({"type": "input_image", "image_url": format!("data:{};base64,{}", c["mimeType"].as_str()?, c["data"].as_str()?), "detail": "high"})),
         "text" => Some(json!({"type": "input_text", "text": c["text"]})),
+        "video" => Some(json!({"type": "input_video", "video_url": format!("data:{};base64,{}", c["mimeType"].as_str()?, c["data"].as_str()?)})),
         _ => None,
     }).collect();
     let mut answers = ANSWERS.lock().unwrap();
@@ -321,14 +344,17 @@ fn pass_on(request: &mut Value, compacting: bool) -> bool {
             Value::Array(parts) => parts.iter().any(|p| p["type"] == "input_image" || (!has_picture && text(p).is_some_and(|s| said.iter().any(|t| s.contains(t))))),
             _ => false,
         });
-        if !shown && !added.iter().any(|(k, _)| k == id) { added.push((id.into(), answer)); }
+        // A clip never comes from the script, as Codex does not know of it.
+        let clip = answer.iter().position(|p| p["type"] == "input_video").map(|n| answer[n.saturating_sub(1)..=n].to_vec());
+        if !added.iter().any(|(k, _)| k == id) { if !shown { added.push((id.into(), answer)); } else if let Some(clip) = clip { added.push((id.into(), clip)); } }
     }
     // The oldest pictures are let go. Their place stays, so that the count of pictures does not change.
-    let pictures = |parts: &[Value]| parts.iter().filter(|p| p["type"] == "input_image" && p["image_url"] != "").count();
+    let kept = |p: &Value| p["type"] == "input_image" && p["image_url"] != "" || p["type"] == "input_video" && p["video_url"] != "";
+    let pictures = |parts: &[Value]| parts.iter().filter(|p| kept(p)).count();
     let mut over = added.iter().map(|(_, p)| pictures(p)).sum::<usize>().saturating_sub(HELD);
     for (_, parts) in added.iter_mut() {
         if over == 0 { break; }
-        for p in parts.iter_mut().filter(|p| p["type"] == "input_image" && p["image_url"] != "") { p["image_url"] = json!(""); over = over.saturating_sub(1); }
+        for p in parts.iter_mut().filter(|p| kept(p)) { let k = if p["type"] == "input_video" { "video_url" } else { "image_url" }; p[k] = json!(""); over = over.saturating_sub(1); }
     }
     let mut changed = false;
     for item in items.iter_mut().filter(|i| is_output(i)) {
@@ -367,7 +393,7 @@ fn forget_pictures(request: &mut Value, room: usize) -> bool {
     for parts in items.iter_mut().filter_map(|i| i.get_mut("output")).filter_map(Value::as_array_mut) {
         // Other pictures, such as ones the user asked it to look at, have no such line after them.
         let says = |n: usize, what: &str| parts[n]["type"] == "input_image" && parts.get(n + 1).and_then(|t| t["text"].as_str()).is_some_and(|t| t.contains(what));
-        let kinds: Vec<(bool, bool)> = (0..parts.len()).map(|n| (says(n, crate::computer::IN_FRONT), says(n, crate::computer::CLOSE_UP))).collect();
+        let kinds: Vec<(bool, bool)> = (0..parts.len()).map(|n| (says(n, crate::computer::IN_FRONT), says(n, crate::computer::CLOSE_UP) || parts[n]["type"] == "input_video")).collect();
         let mut shown: Vec<Vec<&mut Value>> = vec![];
         for (p, (screen, near)) in parts.iter_mut().zip(kinds) {
             if screen { shown.push(vec![p]); } else if let (true, Some(with)) = (near, shown.last_mut()) { with.push(p); }
@@ -384,7 +410,7 @@ fn forget_pictures(request: &mut Value, room: usize) -> bool {
     let gone = || json!({"type": "input_text", "text": "[an older picture of the screen, no longer kept]"});
     for p in screens.into_iter().take(old).flatten() { *p = gone(); }
     // Whatever was let go is never sent as a picture: Basalt refuses the whole request for one without an address.
-    for p in items.iter_mut().filter_map(|i| i.get_mut("output")).filter_map(Value::as_array_mut).flatten().filter(|p| p["type"] == "input_image" && p["image_url"] == "") {
+    for p in items.iter_mut().filter_map(|i| i.get_mut("output")).filter_map(Value::as_array_mut).flatten().filter(|p| p["type"] == "input_image" && p["image_url"] == "" || p["type"] == "input_video" && p["video_url"] == "") {
         *p = gone();
         changed = true;
     }
@@ -786,6 +812,15 @@ mod tests {
         let mut r = ask("two", vec![call("c"), shown.clone()]);
         assert!(!pass_on(&mut r, false));
         assert_eq!(r["input"][1], shown);
+        // The clip that belongs to it is added all the same, as Codex never saw it, and goes together with its picture.
+        let film = |n: usize| json!([{"type": "image", "mimeType": "image/jpeg", "data": format!("{}{n:04}", "A".repeat(1000))}, {"type": "text", "text": line(n)}, {"type": "text", "text": crate::clip::CLIP}, {"type": "video", "mimeType": "video/avi", "data": "UklGRg"}]);
+        std::fs::write(folder.join("answer-1.json"), film(7).to_string()).unwrap();
+        note(&json!({"method": "item/completed", "params": {"threadId": "film", "item": {"type": "mcpToolCall", "server": "computer", "result": {"content": [{"type": "image", "mimeType": "image/jpeg", "data": format!("{}…x…", "A".repeat(1000))}, {"type": "text", "text": line(7)}]}}}}).to_string(), &folder);
+        let mut r = ask("film", vec![call("f"), out("f", json!([{"type": "input_image", "image_url": "x"}, {"type": "input_text", "text": line(7)}]))]);
+        assert!(pass_on(&mut r, false));
+        assert_eq!(r["input"][1]["output"].as_array().unwrap()[2..], [json!({"type": "input_text", "text": crate::clip::CLIP}), json!({"type": "input_video", "video_url": "data:video/avi;base64,UklGRg"})]);
+        without_films(&mut r);
+        assert_eq!(r["input"][1]["output"][3]["type"], "input_text");
         // A compaction gets none, and none is left for later.
         act("two", 3);
         assert!(!pass_on(&mut ask("two", vec![call("d"), out("d", json!("x"))]), true));
