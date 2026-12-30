@@ -283,7 +283,15 @@ impl Aside {
     /// Stays for as long as the model works in the window, and gives the front back once the user moves their mouse in it or
     /// goes to another window. Their keys reach the program meanwhile. Changing over for every single click made the game miss
     /// some of them, and its own cursor jumped to the user's mouse after each. From behind it had taken 88 steps without a miss.
-    pub fn linger(self) -> Lingering {
+    pub fn linger(self) -> Lingering { self.stay(true) }
+    /// The same for a game that can be seen but is behind another window: the shield lies right above it, and nothing comes to the
+    /// front. Windows tells such a game of the user's movements as well.
+    pub fn cover(window: usize) -> Option<Lingering> {
+        let stand = stand()?;
+        FOLLOWS.store(window, Ordering::Relaxed);
+        Some(Aside { window, stand, tick: None }.stay(false))
+    }
+    fn stay(self, fronted: bool) -> Lingering {
         let (window, over, alive, place) = (self.window, Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(true)), Place::default());
         let (ends, lives, at) = (over.clone(), alive.clone(), place.clone());
         let thread = std::thread::spawn(move || {
@@ -293,11 +301,14 @@ impl Aside {
             let mut n = 0u32;
             TAKEN.store(false, Ordering::Relaxed);
             let (mut covers, mut rested) = ([0; 4], Instant::now());
-            while !ends.load(Ordering::Relaxed) && front() == aside.stand && unsafe { IsWindow(aside.window as _) } != 0 {
+            let goes_on = || if fronted { front() == aside.stand } else { front() != aside.window && unsafe { IsIconic(aside.window as _) } == 0 };
+            while !ends.load(Ordering::Relaxed) && goes_on() && unsafe { IsWindow(aside.window as _) } != 0 {
                 // Windows tells a window of every movement over it, also one behind. In a game that fills the screen the user's mouse
                 // is always over it, so without a shield each little movement of theirs would fight with the model's mouse.
                 let inside = client(aside.window);
-                if inside != covers { shield(aside.stand, inside); covers = inside; }
+                // Other windows may have come between them.
+                let above = !fronted && unsafe { GetWindow(aside.stand as _, GW_HWNDNEXT) } as usize != aside.window;
+                if inside != covers || above { shield(aside.stand, inside, if fronted { 0 } else { aside.window }); covers = inside; }
                 // Their click goes through and gives them the window.
                 if TAKEN.load(Ordering::Relaxed) { break; }
                 if at.lock().unwrap_or_else(|e| e.into_inner()).is_none() { rested = Instant::now(); }
@@ -310,17 +321,17 @@ impl Aside {
                 n += 1;
                 sleep(Duration::from_millis(15));
             }
-            shield(aside.stand, NOWHERE);
+            shield(aside.stand, NOWHERE, 0);
             lives.store(false, Ordering::Relaxed);
         });
-        Lingering { window, over, alive, place, thread: Some(thread) }
+        Lingering { window, fronted, over, alive, place, thread: Some(thread) }
     }
 }
 fn holds([left, top, wide, high]: [i32; 4], (x, y): (i32, i32)) -> bool { x >= left && y >= top && x < left + wide && y < top + high }
 /// The part of a window the mouse rests in, and where.
 type Place = Arc<std::sync::Mutex<Option<(usize, (i32, i32))>>>;
 /// The model's own mouse in a window that would follow the user's. Dropping this gives the window back first.
-pub struct Lingering { pub window: usize, over: Arc<AtomicBool>, alive: Arc<AtomicBool>, place: Place, thread: Option<std::thread::JoinHandle<()>> }
+pub struct Lingering { pub window: usize, /** Whether the shield is the window in front, which takes real keys for the game. */ pub fronted: bool, over: Arc<AtomicBool>, alive: Arc<AtomicBool>, place: Place, thread: Option<std::thread::JoinHandle<()>> }
 impl Lingering {
     pub fn alive(&self) -> bool { self.alive.load(Ordering::Relaxed) }
     /// Where the mouse rests between two actions, or that one is under way, which says itself where it is.
@@ -341,8 +352,17 @@ fn client(window: usize) -> [i32; 4] {
     unsafe { GetClientRect(window as _, &mut r); ClientToScreen(window as _, &mut p); }
     if r.right <= 0 || r.bottom <= 0 { NOWHERE } else { [p.x, p.y, r.right, r.bottom] }
 }
-/// Lays the invisible window over a place, or takes it away again.
-fn shield(stand: usize, [x, y, wide, high]: [i32; 4]) { unsafe { SetWindowPos(stand as _, HWND_TOP, x, y, wide, high, SWP_NOACTIVATE | SWP_NOOWNERZORDER); } }
+/// Lays the invisible window over a place, or takes it away again: above all others, or right above one, so that what lies over
+/// that one stays in reach.
+fn shield(stand: usize, [x, y, wide, high]: [i32; 4], above: usize) {
+    unsafe {
+        let mut after = if above == 0 { HWND_TOP } else { GetWindow(above as _, GW_HWNDPREV) };
+        // Beside one that is always on top it would become one as well.
+        if !after.is_null() && GetWindowLongPtrW(after, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST != 0 { after = HWND_TOP; }
+        if after as usize == stand { after = GetWindow(stand as _, GW_HWNDPREV); }
+        SetWindowPos(stand as _, after, x, y, wide, high, SWP_NOACTIVATE | SWP_NOOWNERZORDER);
+    }
+}
 /// Whether the user clicked in the window that is shielded.
 static TAKEN: AtomicBool = AtomicBool::new(false);
 /// The window that the invisible one stands in for. A key the user presses in that moment is meant for it.
@@ -648,7 +668,7 @@ mod tests {
         FOLLOWS.store(w, Ordering::Relaxed);
         TAKEN.store(false, Ordering::Relaxed);
         let inside = client(w);
-        shield(s, inside);
+        shield(s, inside, 0);
         assert_eq!(frame(s), inside);
         heard();
         let send = |m: u32, held: usize| { unsafe { SendMessageW(s as _, m, held, pair(60, 40)); } sleep(Duration::from_millis(60)); };
@@ -660,7 +680,20 @@ mod tests {
         let h = heard();
         assert_eq!((kinds(&h), h[0].2), (vec![WM_LBUTTONDOWN, WM_LBUTTONUP], pair(60, 40)));
         assert!(TAKEN.load(Ordering::Relaxed));
-        shield(s, NOWHERE);
+        shield(s, NOWHERE, 0);
+        // Behind another window it lies right above the game, and goes once the user has clicked.
+        let cover = Aside::cover(w).unwrap();
+        sleep(Duration::from_millis(200));
+        assert_eq!((unsafe { GetWindow(s as _, GW_HWNDNEXT) } as usize, frame(s), cover.alive(), cover.fronted), (w, inside, true, false));
+        assert_eq!(unsafe { GetForegroundWindow() }, front, "nothing comes to the front");
+        heard();
+        send(WM_MOUSEMOVE, 0);
+        send(WM_LBUTTONDOWN, LEFT);
+        send(WM_LBUTTONUP, 0);
+        sleep(Duration::from_millis(200));
+        assert_eq!(kinds(&heard()), [WM_LBUTTONDOWN, WM_LBUTTONUP]);
+        assert!(!cover.alive() && frame(s)[0] == NOWHERE[0]);
+        drop(cover);
         FOLLOWS.store(0, Ordering::Relaxed);
         press(w, &["a".into()], Duration::from_millis(700), &|| false).unwrap();
         let h = heard();

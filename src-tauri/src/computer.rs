@@ -17,7 +17,7 @@ use windows_sys::Win32::{
     UI::{
         HiDpi::{SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2},
         Input::KeyboardAndMouse::{GetAsyncKeyState, SendInput, INPUT, INPUT_KEYBOARD, INPUT_MOUSE, KEYEVENTF_KEYUP, MOUSEEVENTF_LEFTUP, VK_CONTROL, VK_LBUTTON, VK_LWIN, VK_MBUTTON, VK_MENU, VK_RBUTTON, VK_SHIFT},
-        WindowsAndMessaging::{AllowSetForegroundWindow, GetWindow, GW_OWNER, GetGUIThreadInfo, GUITHREADINFO, GUI_INMOVESIZE, EnumWindows, IsIconic, IsWindowVisible, ShowWindowAsync, SW_RESTORE, GetAncestor, GetClientRect, GA_ROOT, DrawIconEx, GetCursorInfo, GetCursorPos, SetCursorPos, GetForegroundWindow, GetIconInfo, CURSORINFO, CURSOR_SHOWING, DI_NORMAL, ICONINFO, MONITORINFOF_PRIMARY, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, IsWindow, SetForegroundWindow, WindowFromPoint, ASFW_ANY},
+        WindowsAndMessaging::{AllowSetForegroundWindow, GetWindow, GW_OWNER, GetGUIThreadInfo, GUITHREADINFO, GUI_INMOVESIZE, EnumWindows, IsIconic, IsWindowVisible, ShowWindowAsync, SW_MINIMIZE, SW_RESTORE, GetAncestor, GetClientRect, GA_ROOT, DrawIconEx, GetCursorInfo, GetCursorPos, SetCursorPos, GetForegroundWindow, GetIconInfo, CURSORINFO, CURSOR_SHOWING, DI_NORMAL, ICONINFO, MONITORINFOF_PRIMARY, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, IsWindow, SetForegroundWindow, WindowFromPoint, ASFW_ANY},
     },
 };
 
@@ -820,8 +820,9 @@ impl Computer {
         self.work = Some(Work { window, program, way, last: None, game: pointer::game(window, &path_of(window)), looks: pointer::game(window, &path_of(window)) });
         (self.seen, self.dull, self.settle, self.restless) = (None, (0.0, 0.0, 0), Settle::new(960), 0);
         // From the first moment on, the user's mouse is kept from a game that follows it.
-        let shielded = self.work.as_ref().is_some_and(|w| w.looks) && !pointer::choice(&self.folder).share && front() == window && popups(window).is_empty();
-        if shielded { if let Ok(Some(aside)) = quiet::Aside::begin(window) { self.own_input = aside.tick; self.lingering = Some(aside.linger()); } }
+        let shielded = self.work.as_ref().is_some_and(|w| w.looks) && !pointer::choice(&self.folder).share && !minimized(window) && popups(window).is_empty();
+        if shielded && front() != window { self.lingering = None; self.lingering = quiet::Aside::cover(window); }
+        else if shielded { self.lingering = None; if let Ok(Some(aside)) = quiet::Aside::begin(window) { self.own_input = aside.tick; self.lingering = Some(aside.linger()); } }
         self.show(&format!("{note}You work in {} by yourself now, with your own mouse. {}", title(window), if way == Way::Real { BORROWS } else if known == Way::Real { KEEPS } else { "" }))
     }
 
@@ -851,9 +852,41 @@ impl Computer {
     }
 
     /// Opens a program if it is not open, puts its window where it is wanted, and gives it to the model.
+    /// Shows Tephra's own window or minimizes it. Others may have Tephra in their title as well, so it is told by its program.
+    fn tephra(&mut self, a: &Value) -> Result<Value, String> {
+        let own = || windows().into_iter().find(|w| title(*w) == "Tephra" && ours(*w));
+        if a["minimize"] == true {
+            if let Some(w) = own() { unsafe { ShowWindowAsync(w as _, SW_MINIMIZE); } sleep(Duration::from_millis(400)); }
+            return self.show("Tephra's window is minimized. ");
+        }
+        if own().is_none() {
+            // It is hidden beside the clock. Starting Tephra again brings it back.
+            std::env::current_exe().and_then(|exe| Command::new(exe).spawn()).map_err(text)?;
+            for _ in 0..40 { if own().is_some() { break; } sleep(Duration::from_millis(100)); }
+        }
+        let w = own().ok_or("Tephra's window did not come. Ask the user to click its icon beside the clock.")?;
+        self.lingering = None;
+        let came = bring(w);
+        if a["maximize"] == true { places::fill(w); }
+        // What it shows is on the screen, not in the window the model worked in.
+        self.work = None;
+        self.seen = None;
+        let middle = { let r = place(w); (r[0] + r[2] / 2, r[1] + r[3] / 2) };
+        let screen = screens().iter().position(|s| middle.0 >= s[0] && middle.0 < s[0] + s[2] && middle.1 >= s[1] && middle.1 < s[1] + s[3]).unwrap_or(0) + 1;
+        let mut now = self.see(Some(screen as u64))?;
+        now[1]["text"] = json!(format!("{} To go on in a game or program, call work_in. {}", if came { "Tephra's own window is in front now." } else { "Windows did not let Tephra come to the front." }, now[1]["text"].as_str().unwrap_or_default()));
+        Ok(now)
+    }
     fn window(&mut self, a: &Value) -> Result<Value, String> {
         let words = a["window"].as_str().unwrap_or_default().trim().to_lowercase();
         if words.is_empty() { return Err("window is missing.".into()); }
+        if ["tephra", "tephra app", "tephra window", "the tephra window"].contains(&words.as_str()) { return self.tephra(a); }
+        if a["minimize"] == true {
+            let window = named(&words).filter(|w| !ours(*w)).ok_or(format!("No open window has \"{words}\" in its title."))?;
+            unsafe { ShowWindowAsync(window as _, SW_MINIMIZE); }
+            sleep(Duration::from_millis(400));
+            return self.show(&format!("{} is minimized. ", title(window)));
+        }
         let find = || {
             let fits: Vec<usize> = windows().into_iter().filter(|w| title(*w).to_lowercase().contains(&words) && !ours(*w)).collect();
             fits.iter().copied().find(|w| title(*w).to_lowercase().starts_with(&words)).or(fits.first().copied())
@@ -931,6 +964,8 @@ impl Computer {
         let pointed: Vec<(i32, i32)> = actions.iter().filter_map(|a| [&a["from"], &a["to"], &a["target"]].into_iter().find_map(spot)).collect();
         let bare = self.bare.contains(&w.program) && actions.iter().any(|a| a["action"] == "hold_key" && MOVES.contains(&a["key"].as_str().unwrap_or_default()));
         if bare { self.lingering = None; }
+        // A game that lies behind another window but can be seen gets the user's movements as well.
+        if w.looks && !share && self.lingering.as_ref().is_none_or(|l| !l.alive()) && front() != window && !minimized(window) { self.lingering = quiet::Aside::cover(window); }
         if w.looks && !share && !bare && self.lingering.is_none() && front() == window && pointed.iter().all(|p| under(window, *p) == window) {
             // What the user types in that moment would be lost, so their hands have to rest first.
             let began = Instant::now();
@@ -1018,7 +1053,7 @@ impl Computer {
                     }
                 }
                 // Such a game asks whether an arrow is down on the real keyboard. With the shield in front the key goes nowhere but there.
-                "hold_key" if (w.looks || self.hard.contains(&w.program)) && MOVES.contains(&a["key"].as_str().unwrap_or_default()) && (self.lingering.as_ref().is_some_and(|l| l.alive()) || front() == window && user_idle_ms(self.own_input) >= RESTS) => {
+                "hold_key" if (w.looks || self.hard.contains(&w.program)) && MOVES.contains(&a["key"].as_str().unwrap_or_default()) && (self.lingering.as_ref().is_some_and(|l| l.fronted && l.alive()) || front() == window && user_idle_ms(self.own_input) >= RESTS) => {
                     let key = a["key"].as_str().unwrap_or_default();
                     quiet::front_press(window, key, millis(a, "duration_ms", HOLD), &enough).map(|tick| { self.own_input = tick; self.pressed = true; sleep(APART); })
                 }
@@ -2001,7 +2036,7 @@ fn tools() -> Value {
     json!([
         tool("see", "Looks at the user's real screen.", json!({ "screen": { "type": "integer", "description": "1 is the main screen. Left out: what you looked at last, a screen or your window." } }), &[]),
         tool("work_in", "Gives you one open window to work in by yourself, with a mouse of your own, also when it is behind others. The user goes on using their mouse and keyboard meanwhile. Call this first for any job in one app or game. Pictures and points are then of that window alone. You are not bound to it: when the user means the PC, another program or what lies around the window, leave with see and a screen number, or go on in another window with work_in or window.", json!({ "window": { "type": "string", "description": "Part of the window's title" } }), &["window"]),
-        tool("window", "Opens a program by its name if it is not open, and moves, sizes or maximizes its window on any screen or brings it to the front, without the user's mouse. This is the way whenever the user speaks of the window itself, for example that it is hidden behind another or should fill the screen. You then work in that window, as after work_in.", json!({ "window": { "type": "string", "description": "The program's name, or part of the window's title" }, "screen": { "type": "integer", "description": "The screen it goes to" }, "x": { "type": "number", "description": "Its left edge, in pixels of a picture of that screen. Left out: in the middle" }, "y": { "type": "number", "description": "Its top edge, likewise" }, "width": { "type": "number" }, "height": { "type": "number" }, "front": { "type": "boolean", "description": "True to bring it in front of all others, when the user wants to see it" }, "maximize": { "type": "boolean", "description": "True to let it fill the screen" } }), &["window"]),
+        tool("window", "Opens a program by its name if it is not open, and moves, sizes or maximizes its window on any screen or brings it to the front, without the user's mouse. This is the way whenever the user speaks of the window itself, for example that it is hidden behind another or should fill the screen. \"Tephra\" is this app itself, not Claude or another window with that word in its title. You then work in that window, as after work_in.", json!({ "window": { "type": "string", "description": "The program's name, or part of the window's title" }, "screen": { "type": "integer", "description": "The screen it goes to" }, "x": { "type": "number", "description": "Its left edge, in pixels of a picture of that screen. Left out: in the middle" }, "y": { "type": "number", "description": "Its top edge, likewise" }, "width": { "type": "number" }, "height": { "type": "number" }, "front": { "type": "boolean", "description": "True to bring it in front of all others, when the user wants to see it" }, "maximize": { "type": "boolean", "description": "True to let it fill the screen" }, "minimize": { "type": "boolean", "description": "True to put it away into the taskbar" } }), &["window"]),
         tool("click", "Clicks a point on the user's real screen.", json!({ "what": { "type": "string", "description": "What is at that point, in a few words. The user is asked with it" }, "x": x, "y": y, "button": { "type": "string", "enum": ["left", "right", "middle"] }, "count": { "type": "integer", "description": "2 for a double click" }, "hold": { "type": "integer", "description": "Milliseconds to keep the button down, up to 10000, for buttons that count on while they are held" }, "remember": { "type": "string", "description": "A name for this button, such as OK, if it will come back. wait_and_press then presses it by itself" } }), &["what", "x", "y"]),
         tool("wait", &format!("Waits until something visibly changes in the window in front, such as a message that opens. Ends after 3 seconds without anything new, and movement that goes on all the time is not new. {LONG}"), json!({ "seconds": seconds, "through": { "type": "boolean", "description": "True to wait longer although nothing new shows: 5 seconds, or with more than 30 seconds the whole time, for example for an install or a download" } }), &["seconds"]),
         tool("wait_and_press", &format!("Like wait, but presses remembered buttons by itself whenever they show up, and goes on waiting. A button is remembered by clicking it once with remember. {LONG}"), json!({ "seconds": seconds, "buttons": { "type": "array", "items": { "type": "string" }, "description": "Names given with remember" } }), &["seconds", "buttons"]),
