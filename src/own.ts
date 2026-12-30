@@ -3,8 +3,9 @@
 // phones and removing chats are not here, so that a misheard sentence or words on a page can never switch them.
 import { Channel, invoke } from "./bridge";
 import { createSignal } from "solid-js";
-import { change, CORNERS, settings, VIEWS } from "./settings";
-import { choose, current, currentModel, newSession, open, rename, type Session, sentence, state, submit } from "./store";
+import { change, clampTokens, compactLimit, CORNERS, most, settings, VIEWS } from "./settings";
+import { choose, current, currentModel, goOnAfter, newSession, open, rename, restartSoon, type Session, sentence, state, submit } from "./store";
+import { SPEAKS } from "./speak";
 import { chooseVoice, refreshVoice, VOICE_NAMES } from "./voice";
 
 type Done = { words: string; undo: () => unknown };
@@ -34,7 +35,9 @@ export function pickByName<T extends { title: string }>(all: T[], name: string):
   throw `Several chats fit: ${part.slice(0, 12).map((s) => s.title).join("; ")}. Ask the user which one.`;
 }
 
-type Choice = { now: () => string; can: () => { value: string; label: string }[]; set: (v: string) => unknown };
+type Choice = { now: () => string; can: () => { value: string; label: string }[]; set: (v: string) => unknown;
+  /** A number of tokens that is not in the list, if any will do. */
+  number?: (n: number) => number; /** When it counts, if not at once. */ later?: string };
 const YES = [{ value: "on", label: "On" }, { value: "off", label: "Off" }];
 const plain = (all: string[]) => all.map((value) => ({ value, label: value }));
 const readout = (name: "on" | "feed" | "corner" | "place", v: unknown) => change("readout", name as any, v as any);
@@ -48,9 +51,19 @@ const SETTINGS: Record<string, Choice> = {
 };
 /** The settings and, of the speech models, those that are here. Another one would be a download, which is up to the user. */
 async function offered(): Promise<Record<string, Choice>> {
-  const info = await refreshVoice();
-  if (!info?.installed.length) return SETTINGS;
-  return { ...SETTINGS, "speech model": { now: () => info.active, can: () => info.installed.map((value) => ({ value, label: VOICE_NAMES[value] ?? value })), set: (v) => chooseVoice(v) } };
+  const info = await refreshVoice(), model = currentModel(), context = model?.context_length ?? 0;
+  const tokens = (all: number[]) => all.map((n) => ({ value: String(n), label: `${n.toLocaleString("en-US")} tokens` }));
+  const always: Record<string, Choice> = { ...SETTINGS };
+  if (SPEAKS) always["talk back"] = { now: () => (settings.speak.on ? "on" : "off"), can: () => YES, set: (v) => change("speak", "on", v === "on") };
+  if (context) {
+    always["compaction"] = { now: () => String(compactLimit(context) ?? most(context)), can: () => tokens([0.5, 0.6, 0.7, 0.8, 0.9].map((p) => clampTokens(context * p, context))), number: (n) => clampTokens(n, context),
+      set: (v) => { change({ compactBy: "tokens", compactAt: Number(v) }); restartSoon(); }, later: "It counts as soon as your work here is done, as Tephra then starts its engine again. End your work now" };
+    const own = (await invoke<{ id: string; tokens: number | null }[]>("basalt_contexts", { id: model.id }).catch(() => []) ?? []).find((m) => m.id === model.id);
+    if (own) always["context length"] = { now: () => String(own.tokens ?? context), can: () => tokens([32_768, 65_536, 131_072, 262_144]), number: (n) => Math.round(Math.min(1 << 20, Math.max(8192, n))),
+      set: (v) => invoke("set_basalt_context", { id: model.id, tokens: Number(v) }), later: "It is saved, and Basalt takes it when the user starts Basalt again, which only they can do. Tell them so and end your work now" };
+  }
+  if (!info?.installed.length) return always;
+  return { ...always, "speech model": { now: () => info.active, can: () => info.installed.map((value) => ({ value, label: VOICE_NAMES[value] ?? value })), set: (v) => chooseVoice(v) } };
 }
 export function pickValue(can: { value: string; label: string }[], value: string) {
   const want = same(value), found = can.find((c) => same(c.value) === want || same(c.label) === want);
@@ -96,11 +109,18 @@ const DEEDS: Record<string, (a: any) => string | Promise<string>> = {
     if (!a.value) return Object.entries(all).filter(([name]) => !a.name || same(name) === same(a.name)).map(([name, c]) => `${name}: ${c.now() || "its own choice"}. Can be ${c.can().map((v) => (v.label.toLowerCase() === v.value ? v.value : `${v.value} (${v.label})`)).join(", ")}`).join("\n") || `There is no such setting for you. There are: ${Object.keys(all).join(", ")}.`;
     const name = Object.keys(all).find((n) => same(n) === same(String(a.name ?? "")));
     if (!name) throw `You cannot change that. You can change: ${Object.keys(all).join(", ")}. All others are for the user, in Settings.`;
-    const c = all[name], to = pickValue(c.can(), String(a.value)), was = c.now(), shown = { ...settings.readout };
+    const c = all[name], wanted = Number(String(a.value).replace(/[,\s_]|tokens/gi, "").replace(/k$/i, "000"));
+    const free = c.number && wanted > 0 ? String(c.number(wanted)) : "";
+    const to = free ? { value: free, label: `${Number(free).toLocaleString("en-US")} tokens` } : pickValue(c.can(), String(a.value)), was = c.now(), shown = { ...settings.readout };
     if (to.value === was) return `${name} is ${was} already.`;
     await c.set(to.value);
     // Turning the chat on turns the numbers on with it, so both go back together.
     tell(`${name[0].toUpperCase()}${name.slice(1)}: ${to.label}`, () => (name.startsWith("on-screen") ? change("readout", { on: shown.on, feed: shown.feed, corner: shown.corner, place: shown.place }) : c.set(was)));
+    if (c.later) {
+      const then = String(a.then ?? "").trim(), s = asker();
+      if (then && s) goOnAfter(s.id, then);
+      return `${name} is ${to.value} from the next start on. ${c.later}.${then && s ? " Your work goes on by itself after that." : ""}`;
+    }
     return `${name} is now ${to.value}${name === "thinking" ? ", from the next message on" : ""}. The user can undo it.`;
   },
 };

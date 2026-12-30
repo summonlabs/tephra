@@ -9,6 +9,7 @@ import { notify } from "./notify";
 import { onScreen } from "./computer";
 import { isThere, lookAt, remember, where } from "./folders";
 import { change, compactLimit, settings } from "./settings";
+import { say } from "./speak";
 
 export type Mode = "ask" | "auto" | "full";
 export type Item = { id: string; type: string; [key: string]: any };
@@ -179,8 +180,11 @@ function onEvent(method: string, p: any, id?: number | string) {
       return;
     case "turn/diff/updated":
       return void diffs.set(t, p.diff);
-    case "item/started":
     case "item/completed":
+      // Only the chat that is open is heard, and only while the user talks as well.
+      if (p.item.type === "agentMessage" && settings.speak.on && t === state.active && handsFree()) say(p.item.text ?? "");
+    // falls through
+    case "item/started":
       return putItem(t, { ...p.item, turnId: p.turnId });
     case "item/agentMessage/delta":
     case "item/plan/delta":
@@ -326,6 +330,7 @@ export async function connect() {
     await loadSessions();
     remember();
     await land();
+    goOn().catch((e) => console.warn(e));
   } catch (e) {
     if (!reading) await readChats().catch((why) => console.warn("chats cannot be read yet", why));
     // What Windows says about a program that is not running helps nobody.
@@ -349,6 +354,20 @@ export async function followModel() {
 }
 
 export const restartSoon = far("restartSoon", () => set("restart", true));
+/** What a chat goes on with once the restart that the model itself asked for is over. */
+let goesOn: { id: string; words: string; at: number } | null = null;
+export const goOnAfter = (id: string, words: string) => { goesOn = { id, words, at: Date.now() }; };
+async function goOn() {
+  const g = goesOn;
+  goesOn = null;
+  // The user may have gone on to other things long ago.
+  if (!g || Date.now() - g.at > 900_000 || !state.sessions[g.id] || state.sessions[g.id].turn) return;
+  if (state.active !== g.id) await openHere(g.id);
+  await submitHere(g.words);
+}
+/** Set by voice.ts, which needs this file. */
+export let handsFree = () => false;
+export const hearsNow = (f: () => boolean) => { handsFree = f; };
 
 const compacting = new Set<string>();
 /** Sessions to compact as soon as their work is finished. */
@@ -749,6 +768,7 @@ function showSent(id: string, text: string, images: string[]) {
 const unshow = (id: string) => state.sessions[id] && set("sessions", id, "items", (i) => i.filter((x) => !x.local));
 
 async function submitHere(text: string, images: string[] = []) {
+  goesOn = null;
   let s = current(), made = false;
   if (!s) {
     const folder = state.folder;

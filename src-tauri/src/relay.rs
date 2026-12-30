@@ -8,12 +8,12 @@
 //! action when the model's script did not pass it on.
 use base64::{engine::general_purpose::STANDARD, Engine};
 use serde_json::{json, Value};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
 use std::path::Path;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -45,6 +45,8 @@ fn serve(mut client: TcpStream) {
         let body = format!("{{\"error\":{{\"message\":{}}}}}", Value::from(format!("Basalt is not answering: {e}")));
         let _ = write!(client, "HTTP/1.1 502 Bad Gateway\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
     }
+    // Whatever way that ended, the one that watches for Codex to hang up still holds the line open.
+    let _ = client.shutdown(Shutdown::Both);
 }
 
 fn pass(client: &TcpStream) -> io::Result<()> {
@@ -92,12 +94,34 @@ fn pass(client: &TcpStream) -> io::Result<()> {
     let mut request = if ours && !packed { serde_json::from_slice::<Value>(&body).ok() } else { None };
     // Codex gives only its compaction requests no tools.
     let compacting = request.as_ref().is_some_and(|r| r["tools"].as_array().is_none_or(|t| t.is_empty()));
+    let marks = request.as_ref().map(crate::early::marks).unwrap_or_default();
+    let session = request.as_ref().and_then(|r| r["prompt_cache_key"].as_str()).unwrap_or_default().to_string();
+    // When Codex hangs up, as it does on Stop, Basalt must see that at once and stop working. Only a prompt it is still reading is
+    // read to its end: Codex also hangs up for every word of the user, and the next request would have to read it all again.
+    let line = Arc::new(Line { gone: AtomicBool::new(false), begun: AtomicBool::new(compacting || session.is_empty()), basalt: Mutex::new(None) });
+    let watch = line.clone();
+    thread::spawn(move || {
+        let _ = io::copy(&mut from, &mut io::sink());
+        watch.gone.store(true, Ordering::SeqCst);
+        if watch.begun.load(Ordering::SeqCst) { watch.cut(); }
+    });
+    let mut reading = if session.is_empty() { None } else { Some(Reading::begin(&session, &line.gone)) };
+    if line.gone.load(Ordering::SeqCst) { return Ok(()); }
+    if compacting { reading = None; }
+    if compacting {
+        let done = request.as_ref().and_then(|r| crate::early::ready(&session, &marks, r["input"].as_array()?));
+        if let Some(words) = done { return crate::early::answer(&mut &*client, &words, crate::early::size(&session)); }
+    }
     if let Some(r) = request.as_mut() {
         rejoin(r, compacting, LONGEST);
         if tidy(r) | mark_read(r) | pass_on(r, compacting) | forget_pictures(r, ROOM.load(Ordering::Relaxed)) | same_start(r, compacting) {
             body = serde_json::to_vec(r)?;
         }
     }
+    // Basalt then keeps a session in its own slot, and what is written beside it goes to another.
+    let beside = ours && !session.is_empty() && several();
+    let plain = head.clone();
+    if beside { head += &format!("{SESSION}: {session}\r\n"); }
     let mut basalt = send(&head, &body)?;
     let _ = client.set_nodelay(true);
     // A compaction too big for the context must be cut to fit, or Codex drops a single old item and asks again,
@@ -118,16 +142,73 @@ fn pass(client: &TcpStream) -> io::Result<()> {
             basalt = send(&head, &serde_json::to_vec(request)?)?;
         }
     }
-    // When Codex hangs up, as it does on Stop, Basalt must see that at once and stop working.
-    let gone = basalt.try_clone()?;
-    thread::spawn(move || {
-        let _ = io::copy(&mut from, &mut io::sink());
-        let _ = gone.shutdown(Shutdown::Both);
-    });
+    *line.basalt.lock().unwrap() = Some(basalt.try_clone()?);
+    if line.gone.load(Ordering::SeqCst) && line.begun.load(Ordering::SeqCst) { return Ok(()); }
     let mut to = client;
-    let _ = io::copy(&mut basalt, &mut to);
+    let room = ROOM.load(Ordering::Relaxed);
+    let mut early = request.filter(|r| !compacting && beside && crate::early::wanted(&session, &marks, room, left(r, room)));
+    let (mut buf, mut tail) = ([0u8; 16384], vec![]);
+    loop {
+        let n = match basalt.read(&mut buf) { Ok(0) | Err(_) => break, Ok(n) => n };
+        if to.write_all(&buf[..n]).is_err() { line.gone.store(true, Ordering::SeqCst); }
+        if line.begun.load(Ordering::SeqCst) {
+            if line.gone.load(Ordering::SeqCst) { break; }
+            continue;
+        }
+        const ANSWERS: &[u8] = b"response.output_item.added";
+        tail.extend_from_slice(&buf[..n]);
+        if tail.windows(ANSWERS.len()).any(|w| w == ANSWERS) {
+            line.begun.store(true, Ordering::SeqCst);
+            reading = None;
+            if line.gone.load(Ordering::SeqCst) { break; }
+            // The summary begins once the prompt was read, so that it does not hold up this answer.
+            if let Some(r) = early.take() {
+                let head = format!("{plain}{SESSION}: {session}-summary\r\n");
+                crate::early::begin(&session, marks.clone(), r, move |b| send(&head, b));
+            }
+        }
+        tail.drain(..tail.len().saturating_sub(ANSWERS.len()));
+    }
+    drop(reading);
+    line.cut();
     let _ = client.shutdown(Shutdown::Both);
     Ok(())
+}
+
+/// One request on its way: whether Codex hung up, and whether the answer has begun.
+struct Line { gone: AtomicBool, begun: AtomicBool, basalt: Mutex<Option<TcpStream>> }
+impl Line { fn cut(&self) { if let Some(b) = self.basalt.lock().unwrap().as_ref() { let _ = b.shutdown(Shutdown::Both); } } }
+
+/// The sessions whose prompt Basalt is reading now. The next request of one waits for that, and then has little left to read.
+/// Measured on 2026-12-29: six short remarks within 17 seconds let the same 59,000 tokens be begun anew each time, for 30 seconds.
+static READS: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
+static READ_ON: Condvar = Condvar::new();
+struct Reading(String);
+impl Reading {
+    fn begin(session: &str, gone: &AtomicBool) -> Self {
+        const LONGEST: Duration = Duration::from_secs(40);
+        let began = Instant::now();
+        let mut reads = READS.lock().unwrap();
+        while reads.contains(session) && !gone.load(Ordering::SeqCst) && began.elapsed() < LONGEST { reads = READ_ON.wait_timeout(reads, Duration::from_millis(50)).unwrap().0; }
+        // One that is no longer wanted leaves the place to the one it waited for.
+        if gone.load(Ordering::SeqCst) { return Reading(String::new()); }
+        reads.insert(session.into());
+        Reading(session.into())
+    }
+}
+impl Drop for Reading { fn drop(&mut self) { READS.lock().unwrap().remove(&self.0); READ_ON.notify_all(); } }
+
+/// The header by which Basalt knows the requests of one session.
+const SESSION: &str = "x-session-id";
+/// Whether Basalt takes more than one request at a time. Asked again now and then, as it may have been started anew.
+fn several() -> bool {
+    static KNOWN: Mutex<Option<(Instant, String, bool)>> = Mutex::new(None);
+    let base = crate::basalt::base();
+    let mut known = KNOWN.lock().unwrap();
+    if let Some((at, from, many)) = known.as_ref() { if at.elapsed() < Duration::from_secs(20) && *from == base { return *many; } }
+    let many = crate::basalt::basalt_slots().is_ok_and(|s| s.as_array().is_some_and(|s| s.len() > 1));
+    *known = Some((Instant::now(), base, many));
+    many
 }
 
 /// How the summary begins that Codex puts after a compaction.
@@ -263,6 +344,16 @@ fn pass_on(request: &mut Value, compacting: bool) -> bool {
 /// Tokens a picture of the screen takes.
 const SCREEN: usize = 2000;
 
+/// The most pictures of the screen that a session keeps, and how many go at once.
+fn kept(room: usize) -> (usize, usize) { let most = (room * 6 / 10 / SCREEN).clamp(8, 60); (most, most - most / 4) }
+/// How many more pictures it takes until old ones go. None for a session that has none.
+fn left(request: &Value, room: usize) -> Option<usize> {
+    // Those that went have their words in place of the picture.
+    let n = request["input"].as_array()?.iter().filter_map(|i| i["output"].as_array()).filter(|p| p.iter().any(|t| t["text"].as_str().is_some_and(|t| t.contains(crate::computer::IN_FRONT)))).count();
+    let (most, step) = kept(room);
+    (n > 0).then(|| most + n.saturating_sub(most).div_ceil(step) * step + 1 - n)
+}
+
 /// Of the pictures one script brings, only the last stays: the others show steps on the way.
 ///
 /// A model that uses the PC gets a picture after every step, and would have to compact after some forty of them. Once
@@ -288,8 +379,7 @@ fn forget_pictures(request: &mut Value, room: usize) -> bool {
         }
         screens.push(last);
     }
-    let most = (room * 6 / 10 / SCREEN).clamp(8, 60);
-    let step = most - most / 4;
+    let (most, step) = kept(room);
     let old = if room == 0 { 0 } else { screens.len().saturating_sub(most).div_ceil(step) * step };
     let gone = || json!({"type": "input_text", "text": "[an older picture of the screen, no longer kept]"});
     for p in screens.into_iter().take(old).flatten() { *p = gone(); }
@@ -538,7 +628,107 @@ mod tests {
     }
 
     #[test]
+    fn a_long_session_is_summed_up_while_the_work_goes_on() {
+        use std::sync::mpsc;
+        let summary = "What the user wants and how things stand. ".repeat(9);
+        let basalt = TcpListener::bind("127.0.0.1:0").unwrap();
+        crate::basalt::basalt_address(format!("http://{}", basalt.local_addr().unwrap())).unwrap();
+        let (tell, asked) = mpsc::channel::<Value>();
+        let words = summary.clone();
+        thread::spawn(move || for client in basalt.incoming().flatten() {
+            let (tell, words) = (tell.clone(), words.clone());
+            thread::spawn(move || {
+                let mut from = BufReader::new(client.try_clone().unwrap());
+                let (mut first, mut length, mut named) = (String::new(), 0, String::new());
+                from.read_line(&mut first).unwrap();
+                loop {
+                    let mut l = String::new();
+                    if from.read_line(&mut l).unwrap() == 0 || l == "\r\n" { break; }
+                    if let Some(n) = l.to_ascii_lowercase().strip_prefix("content-length:") { length = n.trim().parse().unwrap(); }
+                    if let Some(n) = l.strip_prefix("x-session-id:") { named = n.trim().into(); }
+                }
+                let mut body = vec![0; length];
+                from.read_exact(&mut body).unwrap();
+                let out = if first.contains("/slots") { "[{\"id\":0},{\"id\":1}]".to_string() } else {
+                    let mut body: Value = serde_json::from_slice(&body).unwrap();
+                    body["named"] = json!(named);
+                    let last = body["input"].as_array().unwrap().last().unwrap()["content"][0]["text"].as_str().unwrap_or_default().to_string();
+                    tell.send(body).unwrap();
+                    if last == "slow" {
+                        write!(&client, "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\ndata: {{\"type\":\"response.created\"}}\n\n").unwrap();
+                        from.get_ref().set_read_timeout(Some(Duration::from_millis(500))).unwrap();
+                        let cut = from.read(&mut [0; 1]).is_ok();
+                        tell.send(json!({"cut": cut})).unwrap();
+                        let _ = write!(&client, "data: {{\"type\":\"response.output_item.added\"}}\n\n");
+                        thread::sleep(Duration::from_millis(100));
+                        return;
+                    }
+                    let said = if last.starts_with("Write a handoff") { thread::sleep(Duration::from_millis(300)); words } else { "working".into() };
+                    format!("data: {{\"type\":\"response.output_item.added\"}}\n\ndata: {}\n\n", json!({"type": "response.completed", "response": {"output": [{"type": "message", "content": [{"type": "output_text", "text": said}]}]}}))
+                };
+                let _ = write!(&client, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{out}", out.len());
+            });
+        });
+        let ask = |r: &Value| {
+            let mut to = TcpStream::connect(address().trim_start_matches("http://")).unwrap();
+            let body = r.to_string();
+            write!(to, "POST /v1/responses HTTP/1.1\r\nHost: x\r\nContent-Length: {}\r\n\r\n{body}", body.len()).unwrap();
+            let mut all = String::new();
+            to.read_to_string(&mut all).unwrap();
+            all
+        };
+        set_room(100_000);
+        crate::early::used(&json!({"method": "thread/tokenUsage/updated", "params": {"threadId": "long", "tokenUsage": {"last": {"totalTokens": 80000}}}}).to_string());
+        let said = |t: &str| json!({"type": "message", "role": "user", "content": [{"type": "input_text", "text": t}]});
+        let mut r = json!({"prompt_cache_key": "long", "stream": true, "tools": [{"name": "t"}], "input": [said("play")]});
+        assert!(ask(&r).contains("working"));
+        assert_eq!(asked.recv().unwrap()["input"].as_array().unwrap().len(), 1);
+        let beside = asked.recv_timeout(Duration::from_secs(5)).expect("the summary begins by itself");
+        assert!(beside["input"].as_array().unwrap().len() == 2 && beside["tools"][0]["name"] == "t" && beside["named"] == "long-summary");
+        // The work goes on meanwhile.
+        r["input"].as_array_mut().unwrap().push(said("go left"));
+        assert!(ask(&r).contains("working"));
+        assert_eq!(asked.recv().unwrap()["named"], "long");
+        r["input"].as_array_mut().unwrap().push(said("Summarize"));
+        r["tools"] = json!([]);
+        let got = ask(&r);
+        set_room(0);
+        assert!(got.contains(summary.trim()) && got.contains("- The user said: go left") && !got.contains("said: Summarize"), "{got}");
+        assert!(asked.recv_timeout(Duration::from_millis(200)).is_err(), "Basalt is not asked again");
+        // Codex hangs up while the prompt is read, three times in a row. It is read once, and only the last request goes on.
+        let give = |t: &str| {
+            let mut to = TcpStream::connect(address().trim_start_matches("http://")).unwrap();
+            let body = json!({"prompt_cache_key": "read", "stream": true, "tools": [{"name": "t"}], "input": [said(t)]}).to_string();
+            write!(to, "POST /v1/responses HTTP/1.1\r\nHost: x\r\nContent-Length: {}\r\n\r\n{body}", body.len()).unwrap();
+            to
+        };
+        let first = give("slow");
+        thread::sleep(Duration::from_millis(100));
+        drop(first);
+        let second = give("never mind");
+        thread::sleep(Duration::from_millis(100));
+        drop(second);
+        let mut last = String::new();
+        give("last").read_to_string(&mut last).unwrap();
+        assert!(last.contains("working"));
+        let got: Vec<Value> = std::iter::from_fn(|| asked.recv_timeout(Duration::from_millis(200)).ok()).collect();
+        assert_eq!(got.iter().map(|b| b["cut"].as_bool().map_or_else(|| b["input"][0]["content"][0]["text"].as_str().unwrap().to_string(), |c| c.to_string())).collect::<Vec<_>>(), ["slow", "false", "last"]);
+    }
+    /// Stands between a trial and a real Basalt at BASALT, until its input ends. Every line of it is a report of Codex, or a number,
+    /// which is the size a session may have.
+    #[test]
+    #[ignore = "needs a Basalt with a model"]
+    fn a_relay_for_a_trial() {
+        crate::basalt::basalt_address(std::env::var("BASALT").unwrap()).unwrap();
+        eprintln!("RELAY {}", address());
+        for line in std::io::stdin().lines().map_while(Result::ok) {
+            match line.trim().parse() { Ok(n) => set_room(n), Err(_) => crate::early::used(&line) }
+        }
+    }
+    #[test]
     fn old_pictures_go_many_at_a_time() {
+        let shows = |n: usize| json!({"input": (0..n).map(|_| json!({"output": [{"type": "input_text", "text": crate::computer::IN_FRONT}]})).collect::<Vec<_>>()});
+        assert_eq!([0, 10, 24, 25, 42, 43].map(|n| super::left(&shows(n), 80_000)), [None, Some(15), Some(1), Some(18), Some(1), Some(18)]);
         let look = |n: usize| json!({"type": "custom_tool_call_output", "call_id": n, "output": [{"type": "input_text", "text": "Script completed"}, {"type": "input_image", "image_url": n}, {"type": "input_text", "text": format!("Screen 1 of 1, 9 x 9 pixels. {} x", crate::computer::IN_FRONT)}]});
         let photo = json!({"type": "custom_tool_call_output", "call_id": "p", "output": [{"type": "input_image", "image_url": "photo"}]});
         // Which pictures are left after so many looks, with a room for 24 of them.

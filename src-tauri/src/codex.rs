@@ -38,7 +38,9 @@ const NO_SCREEN: &str = " You cannot see or use the user's screen here. The user
 /// The tools are there whether the switch is on or off, so it works in the middle of a piece of work.
 const SCREEN: &str = " Only the mcp__computer tools see and use the user's screen, whatever earlier messages say. They work while Use this PC \
 is on. The user can switch it at any moment with Ctrl+U; while it is off the tools answer that. \
-You run in the window titled Tephra, and its Stop button ends your work.";
+You run in the window titled Tephra, and its Stop button ends your work. \
+When the user wishes for something while you work, do it at the first place where it can be done, for example in a menu you are just passing, \
+and before anything you planned yourself. What they say later does not cancel it unless it speaks against it. If it has to wait, say so in a few words.";
 
 /// The user talks to the model and to Tephra through the same microphone.
 const OWN: &str = " With the mcp__tephra tools you start, open and name the user's chats in Tephra and change some of its settings, when they ask for that.";
@@ -258,6 +260,7 @@ pub fn engine_start(app: AppHandle, engine: State<Engine>, name: String, version
     let stdout = child.stdout.take().unwrap();
     std::thread::spawn(move || {
         for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+            crate::early::used(&line);
             if let Some(folder) = &computer { crate::relay::note(&line, folder); }
             if events.send(slim(line)).is_err() {
                 return;

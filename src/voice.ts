@@ -4,7 +4,9 @@ import { Channel, invoke, WEB } from "./bridge";
 import { createStore } from "solid-js/store";
 import { chatter, hearing, unfinished } from "./hearing";
 import { rateTracker } from "./rate";
-import { sentence } from "./store";
+import { withoutEcho } from "./echo";
+import { hush, spoken } from "./speak";
+import { hearsNow, sentence } from "./store";
 
 export type VoiceKind = "full" | "q5" | "nano";
 export const VOICE_MODELS = [
@@ -49,6 +51,7 @@ export const [voice, set] = createStore({
   info: null as VoiceInfo | null,
 });
 export const setVoicePick = (k: VoiceKind) => set("pick", k);
+hearsNow(() => voice.stage === "listening" && voice.free);
 export const speaking = () => voice.stage === "listening" || voice.stage === "writing";
 
 /** The model wants 16,000 samples a second. */
@@ -149,9 +152,9 @@ async function listen(begin: () => Write, post: () => void, free: boolean) {
       sound = sound.slice(cut);
       parts.splice(0, count, sound);
     }
-    const words = [settled, await text(sound)].filter(Boolean).join(" ");
+    const words = withoutEcho([settled, await text(sound)].filter(Boolean).join(" "), spoken());
     if (words !== shown) { write((shown = words)); set("heard", words); }
-    if (free && on && shown && !chatter(shown)) heed();
+    if (free && on && shown && !chatter(shown)) { hush(); heed(); }
   };
 
   hurry = false;
@@ -186,6 +189,7 @@ async function listen(begin: () => Write, post: () => void, free: boolean) {
     }
   })();
   await ended;
+  hush();
   end = null;
   clearInterval(clock);
   ear.onaudioprocess = null;

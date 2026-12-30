@@ -51,6 +51,12 @@ pub fn put(window: usize, [x, y, wide, high]: [i32; 4]) {
         for _ in 0..2 { SetWindowPos(window as _, std::ptr::null_mut(), x, y, wide, high, SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS); sleep(Duration::from_millis(350)); }
     }
 }
+/// Fills the screen the window is on. It comes to the front with that.
+pub fn fill(window: usize) {
+    unsafe { ShowWindowAsync(window as _, SW_MAXIMIZE); }
+    for _ in 0..40 { if unsafe { IsZoomed(window as _) } != 0 { break; } sleep(Duration::from_millis(50)); }
+    sleep(Duration::from_millis(350));
+}
 /// How a screen lies to the main one, in words.
 pub fn lies(main: [i32; 4], s: [i32; 4]) -> String {
     let side = if s[0] >= main[0] + main[2] { "to the right of screen 1" } else if s[0] + s[2] <= main[0] { "to the left of screen 1" } else if s[1] >= main[1] + main[3] { "below screen 1" } else { "above screen 1" };

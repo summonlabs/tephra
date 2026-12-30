@@ -14,6 +14,7 @@ import { forget, remote, switchPhone, switchRemote } from "./remote";
 import { goBack, runUpdate, update } from "./update";
 import { VOICE_MODELS, VOICE_NAMES, VOICE_SHORT, VOICE_SIZES, fmtVoiceSize, chooseVoice, getVoice, pickCustomVoice, refreshVoice, removeVoice, voice } from "./voice";
 import { fmtRate } from "./rate";
+import { hush, say, SPEAKS, voiceNames } from "./speak";
 import { Copy } from "./chat";
 
 /** `line` keeps what is set on the right, also beside a long name. */
@@ -312,6 +313,12 @@ function Voice() {
             <Button onClick={() => removeVoice(id).catch((e) => setError(sentence(e)))}>Remove</Button>
           </Row>
         )}</For>
+        <Show when={SPEAKS}>
+          <Toggle name="Talk back" hint="Hands-free, reads answers aloud. Say something and it stops." on={settings.speak.on} set={(v) => { change("speak", "on", v); if (v) say("I will read my answers to you like this."); else hush(); }} />
+          <Show when={settings.speak.on && voiceNames().length > 1}>
+            <Row name="Voice"><Pick label="Voice" value={settings.speak.voice} choices={[{ value: "", label: "Windows' own choice" }, ...voiceNames().map((value) => ({ value, label: value.replace(/^Microsoft /, "").replace(/ - .*/, "") }))]} onPick={(v) => { change("speak", "voice", v); hush(); say("This is how I sound."); }} /></Row>
+          </Show>
+        </Show>
         <Show when={error()}><p class="error">{error()}</p></Show>
       </div>
     </Group>

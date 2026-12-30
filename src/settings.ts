@@ -53,6 +53,8 @@ export const DEFAULTS = {
     feed: false, place: "" as "" | "above" | "below" | "left" | "right", wide: 420, high: 260, size: 100, shade: 60,
     /** Whether recordings show both, for a demo. The model then sees them as well. */
     recorded: false },
+  /** Reads answers aloud while the user talks hands-free, with one of Windows' voices. The speed is in percent. */
+  speak: { on: false, voice: "", rate: 110 },
   checker: false,
   /** Opens the session used last instead of the start screen. */
   reopen: false,
@@ -108,12 +110,12 @@ const migrateReadout = (r: any) => {
   return { ...base, order, off: [...off] };
 };
 const saved = JSON.parse(localStorage.settings ?? "{}");
-export const [settings, put] = createStore({ ...DEFAULTS, ...saved, bar: { ...DEFAULTS.bar, ...saved.bar }, readout: migrateReadout(saved.readout), pointer: { ...DEFAULTS.pointer, ...saved.pointer } });
+export const [settings, put] = createStore({ ...DEFAULTS, ...saved, bar: { ...DEFAULTS.bar, ...saved.bar }, readout: migrateReadout(saved.readout), pointer: { ...DEFAULTS.pointer, ...saved.pointer }, speak: { ...DEFAULTS.speak, ...saved.speak } });
 
 /** What each device keeps for itself: how the chat looks there. */
 export const OWN = ["view", "zoom", "brightness", "sidebar", "bare", "panel"] as const;
 /** What another device may not change. */
-const LOCKED = ["moved", "ids", "readout", "pointer", "tray", "remote", "phone", "devices"];
+const LOCKED = ["speak", "moved", "ids", "readout", "pointer", "tray", "remote", "phone", "devices"];
 const keep = (...args: any[]) => {
   (put as any)(...args);
   localStorage.settings = JSON.stringify(unwrap(settings));

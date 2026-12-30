@@ -151,7 +151,12 @@ const RIGHT: usize = 2;
 const MIDDLE: usize = 16;
 
 /// Presses at one point and lets go at another, both on the desktop, with the points in between.
-fn stroke(window: usize, way: Way, from: (i32, i32), to: (i32, i32), button: &str, hold: Duration, double: bool) -> Result<(), String> {
+/// Waits, unless there is a reason to go on at once.
+fn wait_or(time: Duration, enough: &dyn Fn() -> bool) {
+    let end = Instant::now() + time;
+    while let Some(left) = end.checked_duration_since(Instant::now()).filter(|l| !l.is_zero()) { if enough() { return; } sleep(left.min(Duration::from_millis(15))); }
+}
+fn stroke(window: usize, way: Way, from: (i32, i32), to: (i32, i32), button: &str, hold: Duration, double: bool, enough: &dyn Fn() -> bool) -> Result<(), String> {
     let (down, up, twice, held) = match button {
         "right" => (WM_RBUTTONDOWN, WM_RBUTTONUP, WM_RBUTTONDBLCLK, RIGHT),
         "middle" => (WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MBUTTONDBLCLK, MIDDLE),
@@ -166,7 +171,7 @@ fn stroke(window: usize, way: Way, from: (i32, i32), to: (i32, i32), button: &st
     for n in 0..=steps {
         let along = |a: i32, b: i32| if steps == 0 { a } else { a + ((b - a) as i64 * n as i64 / steps as i64) as i32 };
         let p = (along(from.0, to.0), along(from.1, to.1));
-        if way == Way::Held { keep(target, p.0, p.1, held, each)?; } else { if n > 0 { post(target, WM_MOUSEMOVE, held, at(p))?; } sleep(each); }
+        if way == Way::Held { keep(target, p.0, p.1, held, each)?; } else { if n > 0 { post(target, WM_MOUSEMOVE, held, at(p))?; } wait_or(each, enough); }
     }
     // The button must come up again whatever happened, or the program thinks it is held for ever.
     let mut done = post(target, up, 0, at(to));
@@ -197,15 +202,17 @@ fn choose(menu: usize, at: (i32, i32), take: bool) -> Result<(), String> {
 const APART: Duration = Duration::from_millis(100);
 /// `double` says whether every second click is the second half of a double click. Of four quick clicks
 /// that were sent as two double ones, a game counted two.
-pub fn click(window: usize, way: Way, at: (i32, i32), button: &str, count: usize, hold: Duration, double: bool) -> Result<(), String> {
-    if class(window) == "#32768" { return choose(window, at, true); }
+/// Returns how many of the clicks were carried out. `enough` ends them early, and lets go of a button that is held.
+pub fn click(window: usize, way: Way, at: (i32, i32), button: &str, count: usize, hold: Duration, double: bool, enough: &dyn Fn() -> bool) -> Result<usize, String> {
+    if class(window) == "#32768" { return choose(window, at, true).map(|_| count); }
     for n in 0..count.max(1) {
+        if n > 0 && enough() { return Ok(n); }
         if n > 0 && !double { sleep(APART); }
-        stroke(window, way, at, at, button, hold, double && n % 2 == 1)?;
+        stroke(window, way, at, at, button, hold, double && n % 2 == 1, enough)?;
     }
-    Ok(())
+    Ok(count.max(1))
 }
-pub fn drag(window: usize, way: Way, from: (i32, i32), to: (i32, i32), time: Duration) -> Result<(), String> { stroke(window, way, from, to, "left", time, false) }
+pub fn drag(window: usize, way: Way, from: (i32, i32), to: (i32, i32), time: Duration) -> Result<(), String> { stroke(window, way, from, to, "left", time, false, &|| false) }
 pub fn hover(window: usize, way: Way, at: (i32, i32)) -> Result<(), String> {
     if class(window) == "#32768" { return choose(window, at, false); }
     let target = part(window, at.0, at.1);
@@ -248,7 +255,7 @@ pub fn wheel(window: usize, way: Way, at: (i32, i32), direction: &str, steps: i3
 /// Lets a window that is in front follow the model's mouse instead of the user's.
 ///
 /// Many programs, games above all, look up where the real mouse is in every frame, but only while their window is the one in
-/// front. Behind another they go by the messages they get. So for as long as this lives, a window of one invisible point is
+/// front. Behind another they go by the messages they get. So for as long as this lives, an invisible window is
 /// the one in front. The program stays where it is and as visible as before, and the user's mouse is not touched.
 /// Read from GameMaker's own code: in front it calls `GetCursorPos`, otherwise it takes the point of the last message.
 pub struct Aside { window: usize, stand: usize, pub tick: Option<u32> }
@@ -284,9 +291,18 @@ impl Aside {
             let aside = self;
             let still = cursor_pos();
             let mut n = 0u32;
+            TAKEN.store(false, Ordering::Relaxed);
+            let (mut covers, mut rested) = ([0; 4], Instant::now());
             while !ends.load(Ordering::Relaxed) && front() == aside.stand && unsafe { IsWindow(aside.window as _) } != 0 {
+                // Windows tells a window of every movement over it, also one behind. In a game that fills the screen the user's mouse
+                // is always over it, so without a shield each little movement of theirs would fight with the model's mouse.
+                let inside = client(aside.window);
+                if inside != covers { shield(aside.stand, inside); covers = inside; }
+                // Their click goes through and gives them the window.
+                if TAKEN.load(Ordering::Relaxed) { break; }
+                if at.lock().unwrap_or_else(|e| e.into_inner()).is_none() { rested = Instant::now(); }
                 let mouse = cursor_pos();
-                if mouse != still && mouse.is_some_and(|p| holds(frame(aside.window), p)) { break; }
+                if rested.elapsed() > IDLE && mouse != still && mouse.is_some_and(|p| holds(frame(aside.window), p)) { break; }
                 if n % 10 == 0 {
                     let at = at.lock().unwrap_or_else(|e| e.into_inner());
                     if let Some((target, p)) = *at { let _ = post(target, WM_MOUSEMOVE, 0, within(target, p.0, p.1)); }
@@ -294,6 +310,7 @@ impl Aside {
                 n += 1;
                 sleep(Duration::from_millis(15));
             }
+            shield(aside.stand, NOWHERE);
             lives.store(false, Ordering::Relaxed);
         });
         Lingering { window, over, alive, place, thread: Some(thread) }
@@ -315,12 +332,41 @@ impl Drop for Lingering {
         if let Some(t) = self.thread.take() { let _ = t.join(); }
     }
 }
+/// After this long without an action, the user's mouse is no longer kept from the window.
+const IDLE: Duration = Duration::from_secs(60);
+const NOWHERE: [i32; 4] = [-32000, -32000, 1, 1];
+/// The inside of a window on the desktop, without its title bar and edges, which stay the user's.
+fn client(window: usize) -> [i32; 4] {
+    let (mut r, mut p) = (unsafe { std::mem::zeroed::<RECT>() }, POINT { x: 0, y: 0 });
+    unsafe { GetClientRect(window as _, &mut r); ClientToScreen(window as _, &mut p); }
+    if r.right <= 0 || r.bottom <= 0 { NOWHERE } else { [p.x, p.y, r.right, r.bottom] }
+}
+/// Lays the invisible window over a place, or takes it away again.
+fn shield(stand: usize, [x, y, wide, high]: [i32; 4]) { unsafe { SetWindowPos(stand as _, HWND_TOP, x, y, wide, high, SWP_NOACTIVATE | SWP_NOOWNERZORDER); } }
+/// Whether the user clicked in the window that is shielded.
+static TAKEN: AtomicBool = AtomicBool::new(false);
 /// The window that the invisible one stands in for. A key the user presses in that moment is meant for it.
 static FOLLOWS: AtomicUsize = AtomicUsize::new(0);
 unsafe extern "system" fn pass_on(w: HWND, message: u32, a: WPARAM, l: LPARAM) -> LRESULT {
     if [WM_KEYDOWN, WM_KEYUP, WM_SYSKEYDOWN, WM_SYSKEYUP].contains(&message) {
         let to = FOLLOWS.load(Ordering::Relaxed);
         if to != 0 { let _ = post(to, message, a, l); }
+        return 0;
+    }
+    // What the user clicks is meant for the window below, at the same point of the desktop. Mere movements are kept from it.
+    let clicks = [WM_LBUTTONDOWN, WM_LBUTTONUP, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEWHEEL];
+    if clicks.contains(&message) || message == WM_MOUSEMOVE {
+        let to = FOLLOWS.load(Ordering::Relaxed);
+        let held = a & (LEFT | RIGHT | MIDDLE) != 0;
+        if to != 0 && (message != WM_MOUSEMOVE || held) {
+            let mut p = POINT { x: (l & 0xffff) as i16 as i32, y: (l >> 16 & 0xffff) as i16 as i32 };
+            if message != WM_MOUSEWHEEL { unsafe { ClientToScreen(w, &mut p); } }
+            let target = part(to, p.x, p.y);
+            let _ = post(target, message, a, if message == WM_MOUSEWHEEL { l } else { within(target, p.x, p.y) });
+            // It is theirs once they let go of the button, so that the whole click arrives.
+            unsafe { if [WM_LBUTTONDOWN, WM_RBUTTONDOWN, WM_MBUTTONDOWN].contains(&message) { SetCapture(w); } }
+            if [WM_LBUTTONUP, WM_RBUTTONUP, WM_MBUTTONUP, WM_MOUSEWHEEL].contains(&message) { unsafe { ReleaseCapture(); } TAKEN.store(true, Ordering::Relaxed); }
+        }
         return 0;
     }
     unsafe { DefWindowProcW(w, message, a, l) }
@@ -352,9 +398,11 @@ fn stand() -> Option<usize> {
             let mut c: WNDCLASSW = std::mem::zeroed();
             c.lpfnWndProc = Some(pass_on);
             c.lpszClassName = name.as_ptr();
+            c.hCursor = LoadCursorW(std::ptr::null_mut(), IDC_ARROW);
             RegisterClassW(&c);
-            let w = CreateWindowExW(WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW, name.as_ptr(), std::ptr::null(), WS_POPUP, -32000, -32000, 1, 1, std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null());
-            if !w.is_null() { SetLayeredWindowAttributes(w, 0, 0, LWA_ALPHA); ShowWindow(w, SW_SHOWNOACTIVATE); }
+            let w = CreateWindowExW(WS_EX_LAYERED | WS_EX_TOOLWINDOW, name.as_ptr(), std::ptr::null(), WS_POPUP, -32000, -32000, 1, 1, std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null());
+            // One part in 255 cannot be seen, but unlike none at all it takes the mouse.
+            if !w.is_null() { SetLayeredWindowAttributes(w, 0, 1, LWA_ALPHA); ShowWindow(w, SW_SHOWNOACTIVATE); }
             let _ = tell.send((!w.is_null()).then_some(w as usize));
             let mut m = std::mem::zeroed();
             while !w.is_null() && GetMessageW(&mut m, std::ptr::null_mut(), 0, 0) > 0 { DispatchMessageW(&m); }
@@ -516,6 +564,25 @@ pub fn press(target: usize, keys: &[String], hold: Duration, enough: &dyn Fn() -
     }
     post(target, WM_KEYUP, key as usize, about | 0xC000_0000)
 }
+/// Presses a key on the real keyboard, for a program that asks for that one. Only while its window is in front, or the shield over it,
+/// which passes keys on, so it goes nowhere else.
+pub fn front_press(window: usize, key: &str, hold: Duration, enough: &dyn Fn() -> bool) -> Result<Option<u32>, String> {
+    let (code, extra) = code(key).ok_or(format!("There is no key named {key}."))?;
+    let send = |up: bool| {
+        let mut i: INPUT = unsafe { std::mem::zeroed() };
+        i.r#type = INPUT_KEYBOARD;
+        i.Anonymous.ki = KEYBDINPUT { wVk: code, wScan: unsafe { MapVirtualKeyW(code as u32, MAPVK_VK_TO_VSC) } as u16, dwFlags: if up { KEYEVENTF_KEYUP } else { 0 } | if extra { KEYEVENTF_EXTENDEDKEY } else { 0 }, time: 0, dwExtraInfo: 0 };
+        unsafe { SendInput(1, &i, std::mem::size_of::<INPUT>() as i32) != 0 }
+    };
+    let ours = || { let f = front(); f == window || FOLLOWS.load(Ordering::Relaxed) == window && stand() == Some(f) };
+    if !ours() { return Err("that window is not in front.".into()); }
+    if !send(false) { return Err(DENIED.into()); }
+    let began = Instant::now();
+    while began.elapsed() < hold && !enough() && ours() { sleep(Duration::from_millis(10)); }
+    // Whatever happened meanwhile, a key must not stay down.
+    send(true);
+    Ok(last_input_time())
+}
 /// Where keys go in a window: to the part at the point that was used last.
 pub fn typing(window: usize, last: Option<(i32, i32)>) -> usize { last.map_or(window, |(x, y)| part(window, x, y)) }
 
@@ -555,17 +622,17 @@ mod tests {
         let heard = || { sleep(Duration::from_millis(150)); std::mem::take(&mut *HEARD.lock().unwrap()) };
         let kinds = |h: &[(u32, usize, isize)]| h.iter().map(|m| m.0).filter(|m| *m != WM_MOUSEMOVE).collect::<Vec<_>>();
         heard();
-        click(w, Way::Plain, (-2900, 150), "left", 1, Duration::from_millis(20), true).unwrap();
+        click(w, Way::Plain, (-2900, 150), "left", 1, Duration::from_millis(20), true, &|| false).unwrap();
         let h = heard();
         assert_eq!(kinds(&h), [WM_LBUTTONDOWN, WM_LBUTTONUP]);
         assert_eq!(h.iter().find(|m| m.0 == WM_LBUTTONDOWN).unwrap(), &(WM_LBUTTONDOWN, 1, pair(100, 50)), "in the window's own points");
         // Held: a move stands right before the press, right after it, and at the end.
-        click(w, Way::Held, (-2900, 150), "right", 1, Duration::from_millis(40), true).unwrap();
+        click(w, Way::Held, (-2900, 150), "right", 1, Duration::from_millis(40), true, &|| false).unwrap();
         let h = heard();
         assert_eq!(kinds(&h), [WM_RBUTTONDOWN, WM_RBUTTONUP]);
         let at = h.iter().position(|m| m.0 == WM_RBUTTONDOWN).unwrap();
         assert!(h[at - 1].0 == WM_MOUSEMOVE && h[at + 1] .0 == WM_MOUSEMOVE && h[at + 1].1 == 2 && h.last().unwrap().0 == WM_MOUSEMOVE);
-        click(w, Way::Plain, (-2900, 150), "left", 2, Duration::from_millis(10), true).unwrap();
+        click(w, Way::Plain, (-2900, 150), "left", 2, Duration::from_millis(10), true, &|| false).unwrap();
         assert_eq!(kinds(&heard()), [WM_LBUTTONDOWN, WM_LBUTTONUP, WM_LBUTTONDBLCLK, WM_LBUTTONUP]);
         drag(w, Way::Plain, (-2900, 150), (-2800, 200), Duration::from_millis(100)).unwrap();
         let h = heard();
@@ -576,6 +643,25 @@ mod tests {
         assert_eq!(h.iter().filter(|m| m.0 == WM_MOUSEWHEEL && (m.1 >> 16) as u16 as i16 == -120 && m.2 == pair(-2900, 150)).count(), 2);
         text(w, "é\n", Duration::from_millis(1)).unwrap();
         assert_eq!(heard().iter().map(|m| (m.0, m.1)).collect::<Vec<_>>(), [(WM_CHAR, 0xe9), (WM_CHAR, 13)]);
+        // The shield lies over the inside of the window. The user's movements stay in it, and their click goes through at its point.
+        let s = stand().unwrap();
+        FOLLOWS.store(w, Ordering::Relaxed);
+        TAKEN.store(false, Ordering::Relaxed);
+        let inside = client(w);
+        shield(s, inside);
+        assert_eq!(frame(s), inside);
+        heard();
+        let send = |m: u32, held: usize| { unsafe { SendMessageW(s as _, m, held, pair(60, 40)); } sleep(Duration::from_millis(60)); };
+        send(WM_MOUSEMOVE, 0);
+        assert!(heard().is_empty() && !TAKEN.load(Ordering::Relaxed), "a movement is no wish to take over");
+        send(WM_LBUTTONDOWN, LEFT);
+        assert!(!TAKEN.load(Ordering::Relaxed));
+        send(WM_LBUTTONUP, 0);
+        let h = heard();
+        assert_eq!((kinds(&h), h[0].2), (vec![WM_LBUTTONDOWN, WM_LBUTTONUP], pair(60, 40)));
+        assert!(TAKEN.load(Ordering::Relaxed));
+        shield(s, NOWHERE);
+        FOLLOWS.store(0, Ordering::Relaxed);
         press(w, &["a".into()], Duration::from_millis(700), &|| false).unwrap();
         let h = heard();
         assert!(h.iter().filter(|m| m.0 == WM_KEYDOWN && m.2 >> 30 & 1 == 1).count() >= 4, "a key that is held repeats");
@@ -628,7 +714,7 @@ mod tests {
         assert_eq!(front(), w, "the program is in front");
         let mouse = || { let mut p = POINT { x: 0, y: 0 }; unsafe { GetCursorPos(&mut p); } (p.x, p.y) };
         let was = mouse();
-        let press = || { click(w, Way::Plain, (-2850, 180), "left", 1, Duration::from_millis(40), true).unwrap(); sleep(Duration::from_millis(100)); std::mem::take(&mut *LANDED.lock().unwrap()) };
+        let press = || { click(w, Way::Plain, (-2850, 180), "left", 1, Duration::from_millis(40), true, &|| false).unwrap(); sleep(Duration::from_millis(100)); std::mem::take(&mut *LANDED.lock().unwrap()) };
         assert_eq!(press(), [REAL], "without help the click lands at the user's mouse");
         for _ in 0..10 {
             let aside = Aside::begin(w).unwrap().expect("the front was taken");

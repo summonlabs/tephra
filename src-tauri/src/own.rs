@@ -62,7 +62,7 @@ fn tools() -> Value {
         tool("open_chat", &format!("Shows another chat in Tephra. {ONLY}What the user says next goes there, so end your work here."), json!({ "name": words("Its name, or part of it") }), &["name"], false),
         tool("rename_chat", &format!("Gives a chat in Tephra another name. {ONLY}"), json!({ "to": words("The new name"), "name": words("Which chat, by its name or part of it. Left out: this one") }), &["to"], false),
         tool("settings", &format!("Without a value, tells which settings of Tephra you may change, what they are now and what they can be. With name and value, changes one. {ONLY}All others are for the user alone, in Settings."),
-            json!({ "name": words("The setting"), "value": words("What it should be, one of those listed") }), &[], false),
+            json!({ "name": words("The setting"), "value": words("What it should be, one of those listed, or for a number of tokens any number"), "then": words("For a setting that needs a restart: what to go on with after it, as a message to yourself, if there is work left") }), &[], false),
     ])
 }
 

@@ -11,7 +11,7 @@ Code with a model on your own GPU, talk to it, let it use your PC, and run all o
 A local model has to read a whole session before it answers. If a harness changes something early in it, Basalt has to
 read everything after that again, and a long session can take minutes. Tephra is built around that.
 
-- **It keeps Basalt's cache.** Compaction starts exactly like the session did, so Basalt reuses what it has already read, and marks earlier messages as already acted on so the model does not repeat finished orders.
+- **It keeps Basalt's cache.** Compaction starts exactly like the session did, so Basalt reuses what it has already read, and marks earlier messages as already acted on so the model does not repeat finished orders. With `"max-running": 2` in Basalt's config, which takes a little more graphics memory, the summary is written beside the work, so a long session does not stop for it.
 - **It shows what is happening.** Writing speed, cache, context and prefill are always at the bottom left, and prefill
   counts up while a prompt is read.
 - **It runs on your phone too.** The same Tephra, in your phone's browser, over your home Wi-Fi. It is encrypted, and there
@@ -132,11 +132,15 @@ it. Esc throws them away.
 
 Press Ctrl+H, or the button beside the mic, to talk hands-free: the mic stays on and each message is sent when you pause, a little later if you stop in the middle of a sentence. While you talk, the model clicks and presses nothing. Press Ctrl+H again, or End, to stop.
 
-Talk while the model works, too. Your words reach it together with a fresh picture of its window, and an action it had planned before it heard you is not carried out.
+Talk while the model works, too. Your words reach it together with a fresh picture of its window, and an action it had planned before it heard you is not carried out. A series of clicks or a key it holds stops at your first words, and the model learns how far it came.
 
-You can also talk to Tephra itself: "start a new chat", "open my budget chat", "call this one Trading", "put the numbers in the middle right". The model starts, opens and names chats and changes a few settings: chat detail, thinking, the on-screen numbers and chat, and the speech model. Each change shows above the message box with **Undo**. Full access, administrator rights, sharing your mouse, linking phones and deleting chats stay in your hands.
+You can also talk to Tephra itself: "start a new chat", "open my budget chat", "call this one Trading", "put the numbers in the middle right". The model starts, opens and names chats and changes a few settings: chat detail, thinking, the on-screen numbers and chat, the speech model, when a chat is summed up, and the context length, which Basalt takes at its next start. Each change shows above the message box with **Undo**. Full access, administrator rights, sharing your mouse, linking phones and deleting chats stay in your hands.
 
 By default Tephra downloads [Cohere Transcribe 2 Nano](https://huggingface.co/CohereLabs/cohere-transcribe-2.0-nano) (528 MB, fastest) once, with [Cohere Transcribe 2](https://huggingface.co/CohereLabs/cohere-transcribe-2.0) as `Q5_K_M` (1.66 GB) or `Q8_0` (2.35 GB), or any local [transcribe.cpp](https://github.com/handy-computer/transcribe.cpp) `.gguf` or `whisper.cpp` `.bin` model selectable right when you first click the mic or under **Settings → Voice**. It writes 14 languages (using the one Windows is set to), stays warm while you talk, and unloads when you stop so the GPU stays free for Basalt.
+
+With **Settings → Voice → Talk back**, Tephra reads its answers aloud while you talk hands-free, with a voice Windows already has. It stops as soon as you say something. It is off at first, and works best with headphones.
+
+Tephra listens to the microphone that is the default input in Windows. Nano is the fastest speech model; Q5 makes fewer mistakes with names and technical words.
 
 ## Two mice, one PC
 
@@ -155,6 +159,8 @@ virtual machine.
 - **It fills in text fields,** can replace what is in them, and is told whether the text arrived.
 - **You can move and resize its window** while it works. The model always gets it in a picture of the same size.
 - **Share the window in front.** Off unless you want it, for playing or working in the same window together. Turn on **Share my mouse** under **Settings > Use this PC**. When the model's window is then in front and your hand is off the mouse for half a second, clicks, drags, hovers and scrolls go straight to the window natively—so games and apps that read the real cursor respond smoothly. Tephra puts your cursor back only if you have not moved it, ignores its own clicks, and switches right back to silent background messages the moment the window goes behind others, is covered, or you move the mouse.
+- **Your mouse and the game do not fight.** While the model plays a game that is in front, moving your mouse over it does nothing. One click in the game goes through and gives it back to you.
+- **It brings windows to you.** Ask it to open a game, bring it to the front or let it fill the screen. It is not bound to one window, and leaves it when you mean the rest of the PC.
 - **Your own input wins.** If you click or type inside the model's window yourself, Tephra pauses until you finish (1.2 s idle) or switch away, then shows the model a fresh picture before it acts again. A brief mouse nudge that changes nothing lets the model go straight on without wasting a turn.
 - **Tephra learns how each program takes clicks** and remembers it. Games built on SDL, for example, need them sent in another way.
 - **It notices when the model gets nowhere.** Disabled or greyed-out buttons are caught on the first click, through accessibility or by sight. Dead retries, toggle loops and repeating cycles are caught even over animated backgrounds, with a close-up showing where the click landed, and refused if the model keeps repeating them. If it keeps opening a place where nothing it does has any effect, such as a page that is only for viewing, Tephra says so and then stops opening it.
@@ -202,7 +208,7 @@ on an RTX 5090.
 | While it works | Enter steers it, Tab queues a message for after, Esc stops it |
 | Chat view | From answers only to every step, in Settings |
 | At launch | The start page, or the last chat, in Settings |
-| Compaction | Set it by percentage or by tokens |
+| Compaction | Set it by percentage or by tokens. With `"max-running": 2` or more in Basalt it happens beside the work |
 | Context length | Settings lists every model with its own; Basalt uses it when that model starts |
 | Export | Saves a session as readable text or as Codex's full log |
 | No folder | New files go in their own folder under `Documents\Tephra` |
