@@ -269,7 +269,7 @@ function Voice() {
   const [error, setError] = createSignal("");
   createEffect(() => { if (!WEB) refreshVoice(); });
   const info = () => voice.info;
-  const active = () => info()?.active ?? "nano";
+  const active = () => info()?.active ?? "q5";
   const label = () => {
     const a = active();
     if (a === "q5") return "Transcribe 2 (Q5)";
@@ -287,7 +287,7 @@ function Voice() {
     try { await chooseVoice(v); } catch (e) { setError(sentence(e)); }
   };
   const extras = () => (info()?.installed ?? []).filter((id) => id !== active());
-  const activeSize = () => VOICE_SIZES[active()] ?? VOICE_SIZES.nano;
+  const activeSize = () => VOICE_SIZES[active()] ?? VOICE_SIZES.q5;
   return (
     <Group name="Voice" now={label()}>
       <div class="card">

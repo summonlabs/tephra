@@ -12,7 +12,7 @@ export async function restore() {
   if (!idle()) throw "Wait until the current work is finished, or stop it.";
   const { pinned, archived, order, folders, moved, ids, ...first } = copy(DEFAULTS);
   change(first);
-  choose("mode", "ask");
+  choose("mode", "auto");
   choose("effort", currentModel()?.reasoning?.default_effort ?? "");
   await again();
   await useAddress("");

@@ -96,6 +96,7 @@ fn pass(client: &TcpStream) -> io::Result<()> {
     let compacting = request.as_ref().is_some_and(|r| r["tools"].as_array().is_none_or(|t| t.is_empty()));
     let marks = request.as_ref().map(crate::early::marks).unwrap_or_default();
     let session = request.as_ref().and_then(|r| r["prompt_cache_key"].as_str()).unwrap_or_default().to_string();
+    let mut brought = request.as_ref().filter(|_| !compacting).map(|r| brings(r, &crate::computer::waiting(&session))).unwrap_or_default();
     // When Codex hangs up, as it does on Stop, Basalt must see that at once and stop working. Only a prompt it is still reading is
     // read to its end: Codex also hangs up for every word of the user, and the next request would have to read it all again.
     let line = Arc::new(Line { gone: AtomicBool::new(false), begun: AtomicBool::new(compacting || session.is_empty()), basalt: Mutex::new(None) });
@@ -162,16 +163,21 @@ fn pass(client: &TcpStream) -> io::Result<()> {
     let room = ROOM.load(Ordering::Relaxed);
     let mut early = request.filter(|r| !compacting && beside && crate::early::wanted(&session, &marks, room, left(r, room)));
     let (mut buf, mut tail) = ([0u8; 16384], vec![]);
+    const ANSWERS: &[u8] = b"response.output_item.added";
     loop {
         let n = match basalt.read(&mut buf) { Ok(0) | Err(_) => break, Ok(n) => n };
+        let begins = !line.begun.load(Ordering::SeqCst) && {
+            tail.extend_from_slice(&buf[..n]);
+            tail.windows(ANSWERS.len()).any(|w| w == ANSWERS)
+        };
+        // The model has read them now. This has to be known before its answer arrives, which may be an action.
+        if begins && !line.gone.load(Ordering::SeqCst) { crate::computer::were_read(&std::mem::take(&mut brought)); }
         if to.write_all(&buf[..n]).is_err() { line.gone.store(true, Ordering::SeqCst); }
         if line.begun.load(Ordering::SeqCst) {
             if line.gone.load(Ordering::SeqCst) { break; }
             continue;
         }
-        const ANSWERS: &[u8] = b"response.output_item.added";
-        tail.extend_from_slice(&buf[..n]);
-        if tail.windows(ANSWERS.len()).any(|w| w == ANSWERS) {
+        if begins {
             line.begun.store(true, Ordering::SeqCst);
             reading = None;
             if line.gone.load(Ordering::SeqCst) { break; }
@@ -257,6 +263,20 @@ fn mark_read(request: &mut Value) -> bool {
 static ROOM: AtomicUsize = AtomicUsize::new(0);
 pub fn set_room(tokens: usize) {
     ROOM.store(tokens, Ordering::Relaxed);
+}
+
+/// Which of the messages that wait to be read, by number and words, are in a request. Only what comes after the last thing the model
+/// itself did can be new to it: the same words may stand further up from before.
+fn brings(request: &Value, waiting: &[(u64, String)]) -> Vec<u64> {
+    let Some(items) = request["input"].as_array() else { return vec![] };
+    let own = |i: &Value| i["role"] == "assistant" || i["type"].as_str().is_some_and(|t| t == "reasoning" || t.ends_with("_call"));
+    let mut news: Vec<&Value> = items[items.iter().rposition(own).map_or(0, |n| n + 1)..].iter().filter(|i| i["type"] == "message" && i["role"] == "user").collect();
+    waiting.iter().filter_map(|(id, words)| {
+        let says = |i: &&Value| i["content"].as_array().into_iter().flatten().any(|p| if words.trim().is_empty() { p["type"] == "input_image" } else { p["text"].as_str().is_some_and(|t| t.trim() == words.trim()) });
+        // Said twice, it has to be there twice.
+        news.remove(news.iter().position(says)?);
+        Some(*id)
+    }).collect()
 }
 
 /// What the screen tools last answered in each session, until the next request.
@@ -606,6 +626,20 @@ mod tests {
 
     use super::*;
 
+    #[test]
+    fn a_message_counts_as_read_only_by_a_request_that_brings_it() {
+        let said = |t: &str| json!({"type": "message", "role": "user", "content": [{"type": "input_text", "text": t}]});
+        let (call, out) = (json!({"type": "custom_tool_call", "call_id": "1", "input": "x"}), json!({"type": "custom_tool_call_output", "call_id": "1", "output": "y"}));
+        let ask = |items: Vec<Value>| json!({"input": items});
+        let waiting = |l: &[&str]| l.iter().enumerate().map(|(n, w)| (n as u64, w.to_string())).collect::<Vec<_>>();
+        // The request went out before the message did, and the same words from before do not count.
+        assert!(brings(&ask(vec![said("yes"), call.clone(), out.clone()]), &waiting(&["yes"])).is_empty());
+        assert_eq!(brings(&ask(vec![said("play"), call.clone(), out.clone(), said("yes ")]), &waiting(&["yes"])), [0]);
+        assert_eq!(brings(&ask(vec![call.clone(), said("yes"), out.clone()]), &waiting(&["yes", "yes", "no"])), [0]);
+        assert_eq!(brings(&ask(vec![call, out, said("yes"), said("yes")]), &waiting(&["yes", "yes"])), [0, 1]);
+        let picture = json!({"type": "message", "role": "user", "content": [{"type": "input_image", "image_url": "x"}]});
+        assert_eq!(brings(&ask(vec![picture]), &waiting(&[""])), [0]);
+    }
     #[test]
     fn messages_from_before_a_summary_are_marked() {
         let said = |role: &str, t: &str| json!({"type": "message", "role": role, "content": [{"type": "input_text", "text": t}]});

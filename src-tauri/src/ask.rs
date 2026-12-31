@@ -112,6 +112,7 @@ unsafe fn find(window: usize, x: i32, y: i32) -> windows::core::Result<Option<(I
 
 unsafe fn look(window: usize, x: i32, y: i32) -> windows::core::Result<Option<String>> {
     let Some((uia, wants, e)) = find(window, x, y)? else { return Ok(None) };
+    if dormant(&e) { return Ok(Some(format!("edit \"{}\". {DORMANT}", e.CachedName()?))); }
     // Text and pictures inside a button belong to it.
     let walk = uia.RawViewWalker()?;
     let mut e = e;
@@ -171,12 +172,13 @@ unsafe fn gather(windows: &[usize]) -> windows::core::Result<Vec<(Control, IUIAu
     for p in NEEDED { wants.AddProperty(p)?; }
     let any = uia.ControlViewCondition()?;
     let mut all: Vec<(Control, IUIAutomationElement, Ways)> = vec![];
-    for w in windows {
-        let Ok(root) = uia.ElementFromHandle(HWND(*w as _)) else { continue };
+    for w in windows.iter().flat_map(|w| crate::quiet::parts(*w)) {
+        let Ok(root) = uia.ElementFromHandle(HWND(w as _)) else { continue };
         let Ok(found) = root.FindAllBuildCache(TreeScope_Descendants, &any, &wants) else { continue };
         for n in 0..found.Length()? {
             let e = found.GetElement(n)?;
-            let (r, how): (RECT, Ways) = (e.CachedBoundingRectangle()?, ways(&e));
+            let (r, mut how): (RECT, Ways) = (e.CachedBoundingRectangle()?, ways(&e));
+            if !how.any() && dormant(&e) { how.write = true; }
             if !how.any() || r.right - r.left < 3 || r.bottom - r.top < 3 || e.CachedIsOffscreen()?.as_bool() { continue; }
             let text = |p| e.GetCachedPropertyValue(p).ok().and_then(|v| words(&v)).map(|s| s.split_whitespace().collect::<Vec<_>>().join(" ")).filter(|s| !s.is_empty());
             let name = text(UIA_NamePropertyId).or_else(|| text(UIA_HelpTextPropertyId)).unwrap_or_default();
@@ -204,6 +206,74 @@ pub fn controls(windows: &[usize]) -> Vec<Control> {
         Some(got)
     }).unwrap_or_default()
 }
+/// Where the selected drawings of these windows lie, such as a chart or a picture that shows handles to drag: left, top, right, low.
+/// Cells, lists, tabs and buttons can be selected as well, but have no handles.
+pub fn framed(windows: &[usize]) -> Vec<[i32; 4]> {
+    let list: Vec<usize> = windows.iter().map(|w| crate::quiet::cells(*w).unwrap_or(*w)).collect();
+    aside(move || unsafe {
+        let uia: IUIAutomation = CoCreateInstance(&CUIAutomation8, None, CLSCTX_INPROC_SERVER).ok()?;
+        if let Ok(two) = windows_core::Interface::cast::<IUIAutomation2>(&uia) { let _ = two.SetAutoSetFocus(false); }
+        let wants = uia.CreateCacheRequest().ok()?;
+        for p in [UIA_BoundingRectanglePropertyId, UIA_ControlTypePropertyId, UIA_IsOffscreenPropertyId, UIA_IsSelectionItemPatternAvailablePropertyId, UIA_SelectionItemIsSelectedPropertyId] { wants.AddProperty(p).ok()?; }
+        let selected = uia.CreatePropertyCondition(UIA_SelectionItemIsSelectedPropertyId, &VARIANT::from(true)).ok()?;
+        let walk = uia.ControlViewWalker().ok()?;
+        let mut out = vec![];
+        for w in list {
+            let Ok(found) = uia.ElementFromHandle(HWND(w as _)).and_then(|root| root.FindAllBuildCache(TreeScope_Descendants, &selected, &wants)) else { continue };
+            for n in 0..found.Length().unwrap_or(0) {
+                let Ok(e) = found.GetElement(n) else { continue };
+                let (Ok(r), Ok(kind)) = (e.CachedBoundingRectangle(), e.CachedControlType()) else { continue };
+                if [UIA_PaneControlTypeId, UIA_DataItemControlTypeId, UIA_ListItemControlTypeId, UIA_TabItemControlTypeId, UIA_TreeItemControlTypeId, UIA_MenuItemControlTypeId, UIA_RadioButtonControlTypeId, UIA_ButtonControlTypeId, UIA_HeaderItemControlTypeId].contains(&kind) { continue; }
+                if e.CachedIsOffscreen().is_ok_and(|o| o.as_bool()) { continue; }
+                let mut these = vec![[r.left, r.top, r.right, r.bottom]];
+                // With only its legend selected, a chart still shows its own handles. Once a cell is selected instead, Excel still
+                // says so of the ground of the chart, but not of the chart itself.
+                let (mut inner, mut shows) = (e, true);
+                for _ in 0..3 {
+                    let Ok(up) = walk.GetParentElementBuildCache(&inner, &wants) else { break };
+                    if yes(&up, UIA_IsSelectionItemPatternAvailablePropertyId) && up.CachedControlType().is_ok_and(|k| k != UIA_PaneControlTypeId) {
+                        shows = kind != UIA_GroupControlTypeId || yes(&up, UIA_SelectionItemIsSelectedPropertyId);
+                        if let Ok(r) = up.CachedBoundingRectangle() { these.push([r.left, r.top, r.right, r.bottom]); }
+                    }
+                    inner = up;
+                }
+                if shows { out.append(&mut these); }
+            }
+        }
+        Some(out)
+    }).unwrap_or_default()
+}
+/// Whether something laid over a cell hides a part of it that can be read.
+fn hides(over: [i32; 4], [l, t, r, b]: [i32; 4]) -> bool {
+    let (wide, high) = (over[2].min(r) - over[0].max(l), over[3].min(b) - over[1].max(t));
+    r > l && b > t && wide > 4 && high * 3 > b - t
+}
+/// The cells that hold something and lie under the selected drawing of this window, such as a chart: the name and value of each,
+/// and how far it has to go to the right or down to leave them all free.
+pub fn covered(window: usize) -> (Vec<(String, String)>, [i32; 2]) {
+    let Some(over) = framed(&[window]).into_iter().max_by_key(|f| (f[2] - f[0]) as i64 * (f[3] - f[1]) as i64) else { return Default::default() };
+    let from = crate::quiet::cells(window).unwrap_or(window);
+    aside(move || unsafe {
+        let uia: IUIAutomation = CoCreateInstance(&CUIAutomation8, None, CLSCTX_INPROC_SERVER).ok()?;
+        if let Ok(two) = windows_core::Interface::cast::<IUIAutomation2>(&uia) { let _ = two.SetAutoSetFocus(false); }
+        let wants = uia.CreateCacheRequest().ok()?;
+        for p in [UIA_BoundingRectanglePropertyId, UIA_NamePropertyId, UIA_ValueValuePropertyId, UIA_IsOffscreenPropertyId] { wants.AddProperty(p).ok()?; }
+        let kind = |k: UIA_CONTROLTYPE_ID| uia.CreatePropertyCondition(UIA_ControlTypePropertyId, &VARIANT::from(k.0));
+        let cell = uia.CreateOrCondition(&kind(UIA_DataItemControlTypeId).ok()?, &kind(UIA_HeaderItemControlTypeId).ok()?).ok()?;
+        let found = uia.ElementFromHandle(HWND(from as _)).ok()?.FindAllBuildCache(TreeScope_Descendants, &cell, &wants).ok()?;
+        let (mut out, mut go) = (vec![], [0, 0]);
+        for n in 0..found.Length().unwrap_or(0) {
+            let Ok(e) = found.GetElement(n) else { continue };
+            let Ok(r) = e.CachedBoundingRectangle() else { continue };
+            if !hides(over, [r.left, r.top, r.right, r.bottom]) || yes(&e, UIA_IsOffscreenPropertyId) { continue; }
+            let value = e.GetCachedPropertyValue(UIA_ValueValuePropertyId).ok().and_then(|v| words(&v)).unwrap_or_default();
+            if value.trim().is_empty() { continue; }
+            out.push((e.CachedName().map(|n| n.to_string()).unwrap_or_default(), value.trim().to_string()));
+            go = [go[0].max(r.right - over[0]), go[1].max(r.bottom - over[1])];
+        }
+        Some((out, go))
+    }).unwrap_or_default()
+}
 fn plain(s: &str) -> String { s.to_lowercase().replace(['&', '\u{2026}'], "").trim().trim_end_matches([':', '.']).trim().to_string() }
 /// Which of them is meant: the exact name before one that begins so, and that before one that has it somewhere. All that fit equally well.
 pub fn meant(list: &[Control], name: &str, kind: &str) -> Vec<usize> {
@@ -223,22 +293,71 @@ pub enum Used { Done, Holds(String), /** It has not answered yet, as when it ope
 /// Puts text into a field in place of what is there. A field of Windows itself gets it as if somebody had typed over it: set from outside
 /// it shows the new text, but the window for saving is not told and goes on with the old name.
 unsafe fn write(e: &IUIAutomationElement, v: &IUIAutomationValuePattern, text: &str) -> windows::core::Result<()> {
-    use windows_sys::Win32::UI::WindowsAndMessaging::{SendMessageTimeoutW, SMTO_ABORTIFHUNG};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{IsWindowUnicode, SendMessageTimeoutW, SMTO_ABORTIFHUNG};
     const EM_SETSEL: u32 = 0xB1;
     const EM_REPLACESEL: u32 = 0xC2;
-    let own = e.CurrentNativeWindowHandle().map(|h| h.0 as usize).unwrap_or(0);
-    if own != 0 && crate::quiet::class(own).eq_ignore_ascii_case("edit") {
+    let own = typed_in(e.CurrentNativeWindowHandle().map(|h| h.0 as usize).unwrap_or(0));
+    if own != 0 && crate::quiet::class(own).eq_ignore_ascii_case("edit") && IsWindowUnicode(own as _) != 0 {
         let (wide, mut r): (Vec<u16>, usize) = (text.encode_utf16().chain([0]).collect(), 0);
         let tell = |m: u32, w: usize, l: isize, r: &mut usize| SendMessageTimeoutW(own as _, m, w, l, SMTO_ABORTIFHUNG, 1000, r) != 0;
         if tell(EM_SETSEL, 0, -1, &mut r) && tell(EM_REPLACESEL, 1, wide.as_ptr() as isize, &mut r) && v.CurrentValue()?.to_string() == text { return Ok(()); }
     }
+    if own != 0 && picked(own, text) { return Ok(()); }
     v.SetValue(&windows_core::BSTR::from(text))
+}
+/// The field inside a box that has both a field and a list, such as the one for a file's name. Any other window is itself.
+unsafe fn typed_in(own: usize) -> usize {
+    use windows_sys::Win32::UI::WindowsAndMessaging::FindWindowExW;
+    let mut at = own;
+    for _ in 0..3 {
+        if at == 0 || !["combobox", "comboboxex32"].contains(&crate::quiet::class(at).to_lowercase().as_str()) { break; }
+        let inner = ["Edit", "ComboBox"].iter().map(|n| { let n: Vec<u16> = n.encode_utf16().chain([0]).collect(); FindWindowExW(at as _, std::ptr::null_mut(), n.as_ptr(), std::ptr::null()) as usize }).find(|w| *w != 0);
+        let Some(inner) = inner else { break };
+        at = inner;
+    }
+    at
+}
+/// Picks a line of a list of Windows itself that takes no other text, and tells its window as a click there would. Set from outside it
+/// only looks changed: Excel went on to save a CSV file while the list said Excel Workbook.
+unsafe fn picked(own: usize, text: &str) -> bool {
+    use windows_sys::Win32::UI::WindowsAndMessaging::*;
+    if !crate::quiet::class(own).eq_ignore_ascii_case("combobox") || GetWindowLongPtrW(own as _, GWL_STYLE) as u32 & 3 != CBS_DROPDOWNLIST as u32 { return false; }
+    let wide: Vec<u16> = text.encode_utf16().chain([0]).collect();
+    let ask = |to: usize, m: u32, w: usize, l: isize| { let mut r = 0usize; (SendMessageTimeoutW(to as _, m, w, l, SMTO_ABORTIFHUNG, 1000, &mut r) != 0).then_some(r as isize) };
+    let Some(line) = ask(own, CB_FINDSTRINGEXACT, usize::MAX, wide.as_ptr() as isize).filter(|n| *n >= 0) else { return false };
+    let (over, id) = (GetParent(own as _) as usize, GetDlgCtrlID(own as _) as usize & 0xffff);
+    if ask(own, CB_SETCURSEL, line as usize, 0) != Some(line) { return false; }
+    for what in [CBN_SELENDOK, CBN_SELCHANGE] { ask(over, WM_COMMAND, (what as usize) << 16 | id, own as isize); }
+    true
+}
+/// The window of a field in the ribbon of Office, such as a font size or the width of a chart. It only shows what is put into it until
+/// Enter is pressed there. Not of a field to search in, where Enter would carry out what was found.
+unsafe fn ribbon(e: &IUIAutomationElement) -> Option<usize> {
+    let own = |e: &IUIAutomationElement| e.CurrentNativeWindowHandle().map(|h| h.0 as usize).ok().filter(|w| *w != 0 && crate::quiet::class(*w).eq_ignore_ascii_case("RICHEDIT60W"));
+    let uia: IUIAutomation = CoCreateInstance(&CUIAutomation8, None, CLSCTX_INPROC_SERVER).ok()?;
+    let walk = uia.ControlViewWalker().ok()?;
+    let kind = e.CurrentControlType().ok()?;
+    if !e.CurrentClassName().is_ok_and(|n| n.to_string().starts_with("NetUI")) { return None; }
+    if kind == UIA_SpinnerControlTypeId { return own(e); }
+    if kind == UIA_ComboBoxControlTypeId { return own(&walk.GetFirstChildElement(e).ok()?); }
+    let up = walk.GetParentElement(e).ok()?;
+    if up.CurrentControlType().is_ok_and(|k| k == UIA_ComboBoxControlTypeId) { own(e) } else { None }
+}
+/// A message to one part of a window, which needs neither the keyboard nor the front.
+unsafe fn tell(own: usize, what: u32, w: usize, l: isize) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{SendMessageTimeoutW, SMTO_ABORTIFHUNG};
+    SendMessageTimeoutW(own as _, what, w, l, SMTO_ABORTIFHUNG, 1000, &mut 0usize);
 }
 unsafe fn put(e: &IUIAutomationElement, how: Ways, value: &str) -> windows::core::Result<Used> {
     if how.write {
         let v = e.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId)?;
+        let own = ribbon(e);
+        // A size, unlike a font, is only taken from a field that has the cursor.
+        if let Some(own) = own.filter(|_| e.CurrentControlType().is_ok_and(|k| k == UIA_SpinnerControlTypeId)) { crate::quiet::give(own); std::thread::sleep(Duration::from_millis(250)); }
         write(e, &v, value)?;
         for _ in 0..8 { if v.CurrentValue()?.to_string() == value { break; } std::thread::sleep(Duration::from_millis(20)); }
+        // Only the character: the key itself would reach the sheet as well and move the selection there.
+        if let Some(own) = own { std::thread::sleep(Duration::from_millis(60)); tell(own, windows_sys::Win32::UI::WindowsAndMessaging::WM_CHAR, 13, 0x1C_0001); std::thread::sleep(Duration::from_millis(150)); }
         return Ok(Used::Holds(v.CurrentValue()?.to_string()));
     }
     if how.slide {
@@ -261,8 +380,83 @@ unsafe fn push(e: &IUIAutomationElement, how: Ways) -> windows::core::Result<Use
     } else { return Ok(Used::No("It is a field: give a value.".into())); }
     Ok(Used::Done)
 }
+/// Whether this is a field for the title, the author or the like in a window for saving, which is only text until it has the cursor.
+unsafe fn dormant(e: &IUIAutomationElement) -> bool {
+    e.CachedControlType().is_ok_and(|k| k == UIA_EditControlTypeId) && e.CurrentClassName().is_ok_and(|n| n.to_string() == "MetadataDisplayElement")
+}
+/// Whether it is such a field that is open for writing already.
+unsafe fn woken(e: &IUIAutomationElement) -> bool {
+    use windows_sys::Win32::UI::WindowsAndMessaging::GetParent;
+    let mut at = e.CurrentNativeWindowHandle().map(|h| h.0 as usize).unwrap_or(0);
+    let kind = crate::quiet::class(at).to_lowercase();
+    if at == 0 || kind != "edit" && !kind.starts_with("richedit") { return false; }
+    for _ in 0..6 {
+        at = GetParent(at as _) as usize;
+        // The field for the name of the file is in a box with a list.
+        match crate::quiet::class(at).as_str() { "DUIViewWndClassName" => return true, "ComboBox" | "ComboBoxEx32" | "" => return false, _ => {} }
+    }
+    false
+}
+/// The lines of a list of Windows itself that takes no other text. It opens in a window of its own, which not every picture shows.
+unsafe fn choices(e: &IUIAutomationElement) -> Option<Vec<String>> {
+    use windows_sys::Win32::UI::WindowsAndMessaging::*;
+    let own = e.CurrentNativeWindowHandle().ok()?.0 as usize;
+    if own == 0 || !crate::quiet::class(own).eq_ignore_ascii_case("combobox") || GetWindowLongPtrW(own as _, GWL_STYLE) as u32 & 3 != CBS_DROPDOWNLIST as u32 { return None; }
+    if GetWindowLongPtrW(own as _, GWL_STYLE) as u32 & (CBS_OWNERDRAWFIXED | CBS_OWNERDRAWVARIABLE) as u32 != 0 && GetWindowLongPtrW(own as _, GWL_STYLE) as u32 & CBS_HASSTRINGS as u32 == 0 { return None; }
+    let ask = |m: u32, w: usize, l: isize| { let mut r = 0usize; (SendMessageTimeoutW(own as _, m, w, l, SMTO_ABORTIFHUNG, 500, &mut r) != 0).then_some(r as isize) };
+    let count = ask(CB_GETCOUNT, 0, 0).filter(|n| (1..=60).contains(n))?;
+    (0..count as usize).map(|n| {
+        let long = ask(CB_GETLBTEXTLEN, n, 0).filter(|l| (0..400).contains(l))?;
+        let mut text = vec![0u16; long as usize + 2];
+        let got = ask(CB_GETLBTEXT, n, text.as_mut_ptr() as isize).filter(|g| (0..=long).contains(g))?;
+        Some(String::from_utf16_lossy(&text[..got as usize]))
+    }).collect()
+}
+const DORMANT: &str = "A click does not open it for writing, and what you type would go into the file name. Put text in with use_control, by this name and with a value";
+/// Goes to it with the Tab key, which opens it for writing where a click from outside does not, and puts the text in.
+unsafe fn rouse(e: &IUIAutomationElement, value: &str) -> windows::core::Result<Used> {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetAncestor, PostMessageW, SendMessageTimeoutW, GA_ROOT, SMTO_ABORTIFHUNG, WM_GETTEXT, WM_KEYDOWN, WM_KEYUP};
+    const TAB: usize = 9;
+    let r = e.CurrentBoundingRectangle()?;
+    let uia: IUIAutomation = CoCreateInstance(&CUIAutomation8, None, CLSCTX_INPROC_SERVER)?;
+    let (walk, mut up, mut own) = (uia.RawViewWalker()?, e.clone(), 0usize);
+    for _ in 0..12 {
+        up = walk.GetParentElement(&up)?;
+        own = up.CurrentNativeWindowHandle().map(|h| h.0 as usize).unwrap_or(0);
+        if own != 0 && crate::quiet::class(own) == "DirectUIHWND" { break; }
+        own = 0;
+    }
+    if own == 0 { return Ok(Used::No("It did not open for writing.".into())); }
+    let dialog = GetAncestor(own as _, GA_ROOT) as usize;
+    let tab = || { PostMessageW(own as _, WM_KEYDOWN, TAB, 0x0F_0001); PostMessageW(own as _, WM_KEYUP, TAB, 0xC00F_0001u32 as i32 as isize); };
+    for n in 0..15 {
+        // It may have the cursor already.
+        if n == 1 { crate::quiet::give(own); }
+        let was = crate::quiet::focus(dialog);
+        if n > 0 { tab(); }
+        for _ in 0..15 { if n == 0 { break; } std::thread::sleep(Duration::from_millis(20)); if crate::quiet::focus(dialog) != was { break; } }
+        // Some names, as those of the authors, first give it to a frame and then to the field in it.
+        std::thread::sleep(Duration::from_millis(30));
+        let Some(field) = crate::quiet::focus(dialog).filter(|f| { let c = crate::quiet::class(*f).to_lowercase(); c == "edit" || c.starts_with("richedit") }) else { continue };
+        let at = crate::quiet::frame(field);
+        let (x, y) = (at[0] + at[2] / 2, at[1] + at[3] / 2);
+        if x < r.left || x > r.right || y < r.top - 4 || y > r.bottom + 4 { continue; }
+        let wide: Vec<u16> = value.encode_utf16().chain([0]).collect();
+        tell(field, 0xB1, 0, -1);
+        tell(field, 0xC2, 1, wide.as_ptr() as isize);
+        let mut now = [0u16; 512];
+        let mut n = 0usize;
+        SendMessageTimeoutW(field as _, WM_GETTEXT, now.len(), now.as_mut_ptr() as isize, SMTO_ABORTIFHUNG, 1000, &mut n);
+        // It is only taken once the cursor leaves it.
+        tab();
+        std::thread::sleep(Duration::from_millis(120));
+        return Ok(Used::Holds(String::from_utf16_lossy(&now[..n.min(now.len())])));
+    }
+    Ok(Used::No("It did not open for writing.".into()))
+}
 /// Uses the thing that is the same as `c`: presses it, or puts a value into it. It needs no mouse, and the window may be behind others.
-pub fn work(windows: &[usize], c: &Control, value: Option<&str>) -> Used {
+pub fn work(windows: &[usize], c: &Control, value: Option<&str>) -> Used { use_it(windows, c, value, false) }
+fn use_it(windows: &[usize], c: &Control, value: Option<&str>, click: bool) -> Used {
     let (list, c, value) = (windows.to_vec(), c.clone(), value.map(String::from));
     let (tell, told) = mpsc::channel();
     std::thread::spawn(move || {
@@ -271,7 +465,7 @@ pub fn work(windows: &[usize], c: &Control, value: Option<&str>) -> Used {
             let all = gather(&list).ok()?;
             let (now, e, how) = all.into_iter().filter(|(n, ..)| n.name == c.name && n.kind == c.kind).min_by_key(|(n, ..)| (n.at.0 - c.at.0).abs() + (n.at.1 - c.at.1).abs())?;
             if now.off { return Some(Used::No("It is switched off.".into())); }
-            Some(match &value { Some(v) => put(&e, how, v), None => push(&e, how) }.unwrap_or_else(|e| Used::No(format!("The program refused: {}.", e.message()))))
+            Some(match &value { Some(v) if dormant(&e) || woken(&e) => rouse(&e, v), Some(v) => put(&e, how, v), None => match choices(&e).filter(|_| !click) { Some(all) => Ok(Used::No(format!("It is a list. Call this again with one of these as the value: {}.", all.join("; ")))), None => push(&e, how) } }.unwrap_or_else(|e| Used::No(format!("The program refused: {}.", e.message()))))
         })();
         let _ = tell.send(done.unwrap_or(Used::No("It is not there any more.".into())));
     });
@@ -281,7 +475,7 @@ pub fn work(windows: &[usize], c: &Control, value: Option<&str>) -> Used {
 pub fn press_at(windows: &[usize], x: i32, y: i32) -> bool {
     let inside = |c: &Control| (c.at.0 - x).abs() * 2 <= c.size.0 && (c.at.1 - y).abs() * 2 <= c.size.1;
     let Some(c) = controls(windows).into_iter().filter(inside).min_by_key(|c| c.size.0 as i64 * c.size.1 as i64) else { return false };
-    !c.off && matches!(work(windows, &c, None), Used::Done | Used::Busy)
+    !c.off && matches!(use_it(windows, &c, None, true), Used::Done | Used::Busy)
 }
 
 #[cfg(test)]
@@ -289,6 +483,13 @@ mod tests {
     use super::*;
     use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
+    #[test]
+    fn a_chart_hides_a_cell_it_lies_on() {
+        let cell = [170, 380, 390, 400];
+        assert!(super::hides([375, 391, 1085, 818], cell), "the number at the right end");
+        assert!(!super::hides([392, 391, 1085, 818], cell), "beside it");
+        assert!(!super::hides([375, 398, 1085, 818], cell), "only at its low edge");
+    }
     #[test]
     fn the_nearest_name_is_meant() {
         let c = |kind: &str, name: &str| Control { kind: kind.into(), name: name.into(), at: (0, 0), size: (9, 9), value: None, off: false, on: false };
@@ -326,7 +527,7 @@ mod tests {
         assert_eq!(holds(w, at.0, at.1).as_deref(), Some("Anthropic"));
         // The same by messages alone, for a program that does not answer.
         crate::quiet::empty(e).unwrap();
-        crate::quiet::text(e, "Köln 2", Duration::from_millis(5)).unwrap();
+        crate::quiet::text(e, "Köln 2", Duration::from_millis(5), &|| false).unwrap();
         std::thread::sleep(Duration::from_millis(100));
         assert_eq!(holds(w, at.0, at.1).as_deref(), Some("Köln 2"));
         assert_eq!(holds(w, -2990, 390), None, "there is no field");

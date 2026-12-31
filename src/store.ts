@@ -12,6 +12,8 @@ import { change, compactLimit, settings } from "./settings";
 import { say } from "./speak";
 
 export type Mode = "ask" | "auto" | "full";
+/** A new user starts with Auto. Whoever used Tephra before it was the default and never chose keeps Ask first. */
+localStorage.mode ??= localStorage.models ? "ask" : "auto";
 export type Item = { id: string; type: string; [key: string]: any };
 export type Approval = { id: number | string; kind: "command" | "file" | "computer"; threadId: string; itemId: string; reason?: string; command?: string; tool?: string; args?: any };
 /** A message waiting for the current work to finish. */
@@ -34,7 +36,7 @@ export const [state, set] = createStore({
   models: [] as any[],
   model: "",
   effort: localStorage.effort ?? "",
-  mode: (localStorage.mode ?? "ask") as Mode,
+  mode: localStorage.mode as Mode,
   /** Folder for the next session, if the user wants one. */
   folder: "",
   chats: "",
@@ -825,9 +827,12 @@ async function send(id: string, text: string, images: string[] = [], shown = fal
     if (s.turn) {
       set("sessions", id, "items", (i) => !!i.local, "steers", true);
       try {
+        // Marked first, so that nothing is done in between that the message may speak against.
+        if (tools) await invoke("computer_spoke", { session: id, words: text, moment: "before" }).catch(() => {});
         await engine.request("turn/steer", { threadId: id, expectedTurnId: s.turn, input });
-        if (tools) invoke("computer_spoke").catch(() => {});
+        if (tools) invoke("computer_spoke", { session: id, words: text, moment: "after" }).catch(() => {});
       } catch {
+        if (tools) invoke("computer_spoke", { session: id, words: text, moment: "never" }).catch(() => {});
         // The work ended, or cannot be steered, at that moment: send it next instead of losing it.
         unshow(id);
         set("sessions", id, "queue", (q) => [{ id: ++queued, text, images }, ...q]);
@@ -835,7 +840,10 @@ async function send(id: string, text: string, images: string[] = [], shown = fal
       }
     } else {
       // The model starts with these words, so its hands need not wait for them.
-      if (tools) invoke("computer_hears", { on: false }).catch(() => {});
+      if (tools) {
+        invoke("computer_hears", { on: false }).catch(() => {});
+        invoke("computer_spoke", { session: id, words: "", moment: "never" }).catch(() => {});
+      }
       const r = await engine.request("turn/start", { threadId: id, input, model: state.model, effort: state.effort || null, ...turnPolicy(), ...where(id) });
       if (r.turn.status === "inProgress") set("sessions", id, "turn", r.turn.id);
     }

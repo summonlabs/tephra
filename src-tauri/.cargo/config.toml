@@ -3,4 +3,6 @@ incompatible-rust-versions = "fallback"
 
 [env]
 # The voice library would otherwise be built for this very processor and fail on others.
-TRANSCRIBE_CMAKE_ARGS = "-DGGML_NATIVE=OFF"
+# The rest is what that stands for. It is named because CMake remembers a build that was once begun without this file, as from another
+# folder, and then leaves these out: the voice is then many times slower, and hands-free cannot keep up.
+TRANSCRIBE_CMAKE_ARGS = "-DGGML_NATIVE=OFF -DGGML_SSE42=ON -DGGML_AVX=ON -DGGML_AVX2=ON -DGGML_BMI2=ON"

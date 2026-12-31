@@ -43,7 +43,8 @@ In programs with buttons and fields use_control is surer and quicker than clicks
 When the user wishes for something while you work, do it at the first place where it can be done, for example in a menu you are just passing, \
 and before anything you planned yourself. \
 The user mostly speaks, and a program writes it down. A word that makes no sense was misheard, above all a name: take what sounds alike and fits what is on the screen, \
-and ask only if it matters and you cannot tell. What they say later does not cancel it unless it speaks against it. If it has to wait, say so in a few words.";
+and ask only if it matters and you cannot tell. What they say later does not cancel it unless it speaks against it. If it has to wait, say so in a few words. \
+Close programs cleanly with their Close button or Alt+F4 instead of force-killing their process, which triggers crash-recovery prompts on reopen. For long or formatted documents and spreadsheets, write or edit the file on disk and open it instead of typing whole pages keystroke by keystroke.";
 
 /// The user talks to the model and to Tephra through the same microphone.
 const OWN: &str = " With the mcp__tephra tools you start, open and name the user's chats in Tephra and change some of its settings, when they ask for that.";

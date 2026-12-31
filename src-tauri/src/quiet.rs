@@ -37,12 +37,22 @@ pub fn class(window: usize) -> String {
     String::from_utf16_lossy(&name[..n.max(0) as usize])
 }
 fn process(window: usize) -> u32 { let mut id = 0; unsafe { GetWindowThreadProcessId(window as _, &mut id) }; id }
-fn frame(window: usize) -> [i32; 4] {
+pub fn frame(window: usize) -> [i32; 4] {
     let mut r: RECT = unsafe { std::mem::zeroed() };
     unsafe { GetWindowRect(window as _, &mut r); }
     [r.left, r.top, r.right - r.left, r.bottom - r.top]
 }
 
+pub const FROZEN: &str = "THIS PROGRAM IS FROZEN: it does not answer, so there is no picture of it. What you do there now does not arrive, and what it was just doing may not have happened. Do not repeat it. Tell the user in one sentence, then call wait with 10 seconds and see. If it is still frozen after that, ask whether to go on waiting or to close it. ";
+/// Whether a program still takes messages. Windows waits for one that does not, without an end, when it is asked for its picture.
+pub fn answers(window: usize) -> bool {
+    /// One that did not answer the last time is not waited for that long again.
+    static SILENT: AtomicUsize = AtomicUsize::new(0);
+    let (mut r, most) = (0usize, if SILENT.load(Ordering::Relaxed) == window { 150 } else { 2000 });
+    let does = unsafe { SendMessageTimeoutW(window as _, WM_NULL, 0, 0, SMTO_ABORTIFHUNG, most, &mut r) != 0 || IsWindow(window as _) == 0 };
+    SILENT.store(if does { 0 } else { window }, Ordering::Relaxed);
+    does
+}
 /// What a window shows, also behind others, as rows of blue, green, red and nothing, with its width and height on the screen.
 /// A minimized window shows nothing.
 pub fn picture(window: usize) -> Result<(Vec<u8>, i32, i32), String> {
@@ -50,6 +60,7 @@ pub fn picture(window: usize) -> Result<(Vec<u8>, i32, i32), String> {
     const ALL: PRINT_WINDOW_FLAGS = 2;
     let [_, _, wide, high] = frame(window);
     if unsafe { IsIconic(window as _) } != 0 || wide <= 0 || high <= 0 { return Err("That window is minimized, so it shows nothing.".into()); }
+    if !answers(window) { return Err(FROZEN.into()); }
     let mut pixels = vec![0u8; wide as usize * high as usize * 4];
     let done = unsafe {
         let screen = GetDC(std::ptr::null_mut());
@@ -112,8 +123,19 @@ fn within(window: usize, x: i32, y: i32) -> isize {
     pair(p.x, p.y)
 }
 const DENIED: &str = "Windows does not let Tephra use that window. If it runs as administrator, the user can turn on \"Run as administrator\" in Tephra's Settings.";
+const BUSY: &str = "That program is too busy to take it right now. Wait a moment, look, and do it again if it is still needed.";
 fn post(window: usize, message: u32, w: usize, l: isize) -> Result<(), String> {
-    if unsafe { PostMessageW(window as _, message, w, l) } == 0 { Err(DENIED.into()) } else { Ok(()) }
+    use windows_sys::Win32::Foundation::{GetLastError, ERROR_ACCESS_DENIED};
+    let began = Instant::now();
+    loop {
+        if unsafe { PostMessageW(window as _, message, w, l) } != 0 { return Ok(()); }
+        let why = unsafe { GetLastError() };
+        if unsafe { IsWindow(window as _) } == 0 { return Err("that window is closed.".into()); }
+        if why == ERROR_ACCESS_DENIED { return Err(DENIED.into()); }
+        // Its queue is full, which passes as soon as it reads on.
+        if began.elapsed() > Duration::from_millis(1500) { return Err(BUSY.into()); }
+        sleep(Duration::from_millis(5));
+    }
 }
 
 /// Between a move and the press, so that a button notices the mouse first.
@@ -122,7 +144,8 @@ const NOTICE: Duration = Duration::from_millis(80);
 const BEFORE: Duration = Duration::from_millis(60);
 const AFTER: Duration = Duration::from_millis(80);
 
-/// Sends moves around a point without a pause. A move to the very same point may be left out, so it wavers a little.
+/// Sends moves around a point again and again. A move to the very same point may be left out, so it wavers a little. Not without any
+/// pause: a slow game would have thousands of them before it when the press comes, and notice it late or not at all.
 fn keep(target: usize, x: i32, y: i32, held: usize, time: Duration) -> Result<(), String> {
     let end = Instant::now() + time;
     while Instant::now() < end {
@@ -130,6 +153,7 @@ fn keep(target: usize, x: i32, y: i32, held: usize, time: Duration) -> Result<()
             // A full queue takes no more for a moment, which is no refusal.
             unsafe { PostMessageW(target as _, WM_MOUSEMOVE, held, within(target, x + d, y)); }
         }
+        sleep(Duration::from_millis(2));
     }
     Ok(())
 }
@@ -176,7 +200,12 @@ fn stroke(window: usize, way: Way, from: (i32, i32), to: (i32, i32), button: &st
     }
     // The button must come up again whatever happened, or the program thinks it is held for ever.
     let mut done = post(target, up, 0, at(to));
-    for _ in 0..50 { if done.is_ok() { break; } sleep(Duration::from_millis(10)); done = post(target, up, 0, at(to)); }
+    for _ in 0..50 {
+        if done.is_ok() { break; }
+        if unsafe { IsWindow(target as _) } == 0 { return Ok(()); }
+        sleep(Duration::from_millis(10));
+        done = post(target, up, 0, at(to));
+    }
     if way == Way::Held { keep(target, to.0, to.1, 0, AFTER)?; }
     done
 }
@@ -549,16 +578,17 @@ pub fn front_wheel(at: (i32, i32), direction: &str, steps: i32) -> Result<Option
     Ok(tick)
 }
 
-/// Types text into the part that was used last.
-pub fn text(target: usize, words: &str, gap: Duration) -> Result<(), String> {
+/// Types text into the part that was used last. If `enough` ends it early, says how many letters were typed.
+pub fn text(target: usize, words: &str, gap: Duration, enough: &dyn Fn() -> bool) -> Result<Option<usize>, String> {
     // The field of Windows 11's Notepad makes a new line only for the key, not for its letter.
     let by_key = class(target).to_lowercase().starts_with("richedit");
-    for c in words.replace("\r\n", "\n").encode_utf16() {
-        if c == 10 && by_key { press(target, &["enter".to_string()], Duration::from_millis(12), &|| false)?; sleep(gap * 2); continue; }
-        post(target, WM_CHAR, if c == 10 { 13 } else { c as usize }, 1)?;
-        sleep(gap);
+    for (n, c) in words.replace("\r\n", "\n").chars().enumerate() {
+        if enough() { return Ok(Some(n)); }
+        if c == '\n' && by_key { press(target, &["enter".to_string()], Duration::from_millis(12), &|| false)?; sleep(gap.max(Duration::from_millis(12))); continue; }
+        for unit in if c == '\n' { '\r' } else { c }.encode_utf16(&mut [0; 2]) { post(target, WM_CHAR, *unit as usize, 1)?; }
+        sleep(if c == '\n' { gap.max(Duration::from_millis(12)) } else { gap });
     }
-    Ok(())
+    Ok(None)
 }
 /// Takes out all that is in the field with the cursor. Windows' own fields select it themselves. Others get the keys for it,
 /// as many as a name or a line of words has letters.
@@ -580,7 +610,8 @@ pub fn empty(target: usize) -> Result<(), String> {
 fn code(key: &str) -> Option<(u16, bool)> {
     const KEYS: &[(&str, u16, bool)] = &[("enter", VK_RETURN, false), ("return", VK_RETURN, false), ("esc", VK_ESCAPE, false), ("escape", VK_ESCAPE, false), ("space", VK_SPACE, false), ("tab", VK_TAB, false),
         ("backspace", VK_BACK, false), ("delete", VK_DELETE, true), ("del", VK_DELETE, true), ("insert", VK_INSERT, true), ("home", VK_HOME, true), ("end", VK_END, true),
-        ("pageup", VK_PRIOR, true), ("pagedown", VK_NEXT, true), ("up", VK_UP, true), ("down", VK_DOWN, true), ("left", VK_LEFT, true), ("right", VK_RIGHT, true)];
+        ("pageup", VK_PRIOR, true), ("pagedown", VK_NEXT, true), ("up", VK_UP, true), ("down", VK_DOWN, true), ("left", VK_LEFT, true), ("right", VK_RIGHT, true),
+        ("alt", VK_MENU, false), ("ctrl", VK_CONTROL, false), ("control", VK_CONTROL, false), ("shift", VK_SHIFT, false)];
     if let Some(k) = KEYS.iter().find(|k| k.0 == key) { return Some((k.1, k.2)); }
     if let Some(n) = key.strip_prefix('f').and_then(|n| n.parse::<u16>().ok()).filter(|n| (1..=24).contains(n)) { return Some((VK_F1 + n - 1, false)); }
     let mut all = key.chars();
@@ -595,17 +626,24 @@ pub fn press(target: usize, keys: &[String], hold: Duration, enough: &dyn Fn() -
     /// How long a keyboard waits before a key repeats, and how often it then does.
     const REPEATS: (Duration, Duration) = (Duration::from_millis(400), Duration::from_millis(33));
     let [key] = keys else { return chord(target, keys, hold) };
+    if ["win", "windows", "cmd", "meta"].contains(&key.as_str()) {
+        return Err("The Windows key belongs to the user. The tool window opens, moves and sizes windows.".into());
+    }
     let (key, extra) = code(key).ok_or(format!("There is no key named {key}."))?;
-    let about = 1 | (unsafe { MapVirtualKeyW(key as u32, MAPVK_VK_TO_VSC) } as isize & 0xff) << 16 | (extra as isize) << 24;
-    post(target, WM_KEYDOWN, key as usize, about)?;
+    let (down, up, with) = if key == VK_MENU { (WM_SYSKEYDOWN, WM_SYSKEYUP, 1isize << 29) } else { (WM_KEYDOWN, WM_KEYUP, 0) };
+    let about = 1 | (unsafe { MapVirtualKeyW(key as u32, MAPVK_VK_TO_VSC) } as isize & 0xff) << 16 | (extra as isize) << 24 | with;
+    post(target, down, key as usize, about)?;
     let began = Instant::now();
     let mut next = REPEATS.0;
     while let Some(left) = hold.checked_sub(began.elapsed()).filter(|l| !l.is_zero()) {
         if enough() { break; }
-        if began.elapsed() >= next { post(target, WM_KEYDOWN, key as usize, about | 0x4000_0000)?; next += REPEATS.1; }
+        if began.elapsed() >= next { post(target, down, key as usize, about | 0x4000_0000)?; next += REPEATS.1; }
         sleep(left.min(Duration::from_millis(15)));
     }
-    post(target, WM_KEYUP, key as usize, about | 0xC000_0000)
+    match post(target, up, key as usize, about | 0xC000_0000) {
+        Err(_) if unsafe { IsWindow(target as _) } == 0 => Ok(()),
+        other => other,
+    }
 }
 /// Presses a key on the real keyboard, for a program that asks for that one. Only while its window is in front, or the shield over it,
 /// which passes keys on, so it goes nowhere else.
@@ -659,8 +697,9 @@ fn chord(target: usize, keys: &[String], hold: Duration) -> Result<(), String> {
         done = done.and_then(|_| post(target, down, key as usize, about(key, extra)));
         sleep(hold);
         taken();
-        // It is let go whatever happened.
-        let end = post(target, up, key as usize, about(key, extra) | 0xC000_0000);
+        // It is let go whatever happened. If the key closed the window, that succeeded.
+        let mut end = post(target, up, key as usize, about(key, extra) | 0xC000_0000);
+        if done.is_ok() && end.is_err() && IsWindow(target as _) == 0 { end = Ok(()); }
         taken();
         SetKeyboardState(was.as_ptr());
         for (m, _) in mods.iter().rev() { let _ = post(target, if system { WM_SYSKEYUP } else { WM_KEYUP }, *m as usize, 1 | scan(*m) | 0xC000_0000); }
@@ -669,7 +708,66 @@ fn chord(target: usize, keys: &[String], hold: Duration) -> Result<(), String> {
         done.and(end)
     }
 }
-/// Where keys go in a window: to the part at the point that was used last.
+fn threads(window: usize) -> GUITHREADINFO {
+    let mut about: GUITHREADINFO = unsafe { std::mem::zeroed() };
+    about.cbSize = size_of::<GUITHREADINFO>() as u32;
+    unsafe { let thread = GetWindowThreadProcessId(window as _, std::ptr::null_mut()); if thread != 0 { GetGUIThreadInfo(thread, &mut about); } }
+    about
+}
+/// The window its program has in use, or 0 while another program is in front.
+pub fn active(window: usize) -> usize { threads(window).hwndActive as usize }
+/// Whether that is a part of the window which can be seen and takes keys itself. The newer parts of Windows 11 only pass them on.
+pub fn part_of(part: usize, window: usize) -> bool {
+    part != 0 && part != window && unsafe { GetAncestor(part as _, GA_ROOT) as usize == window && IsWindowVisible(part as _) != 0 } && process(part) == process(window)
+        && !["Windows.UI.", "Microsoft.UI."].iter().any(|n| class(part).starts_with(n))
+}
+/// The part of a window that has the text cursor, as far as the program says. A click on a button or in a ribbon does not move it.
+pub fn focus(window: usize) -> Option<usize> { Some(threads(window).hwndFocus as usize).filter(|f| part_of(*f, window)) }
+/// The part of an Office dialog that draws its buttons and takes the keys for them, or 0. The dialog itself takes none.
+pub fn canvas(window: usize) -> usize {
+    if class(window) != "NUIDialog" { return 0; }
+    let name: Vec<u16> = "NetUIHWND".encode_utf16().chain([0]).collect();
+    unsafe { FindWindowExW(window as _, std::ptr::null_mut(), name.as_ptr(), std::ptr::null()) as usize }
+}
+/// Gives a part of a window the text cursor within its program, which does not come to the front for it.
+pub fn give(part: usize) { unsafe {
+    let (me, it) = (GetCurrentThreadId(), GetWindowThreadProcessId(part as _, std::ptr::null_mut()));
+    if me != it && AttachThreadInput(me, it, 1) != 0 { SetFocus(part as _); AttachThreadInput(me, it, 0); }
+} }
+/// What has to be asked to learn all that is in a window: the window itself, or each part of an Excel window. With a chart selected,
+/// Excel leaves its sheet and even its ribbon out of what the window holds. The cells come last, as there are so many.
+pub fn parts(window: usize) -> Vec<usize> {
+    if class(window) != "XLMAIN" { return vec![window]; }
+    let (mut list, mut last) = (vec![], 0usize);
+    loop {
+        last = unsafe { FindWindowExW(window as _, last as _, std::ptr::null(), std::ptr::null()) as usize };
+        if last == 0 || list.len() > 60 { break; }
+        let mut r = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+        if unsafe { IsWindowVisible(last as _) != 0 && GetWindowRect(last as _, &mut r) != 0 } && r.right - r.left > 4 && r.bottom - r.top > 4 { list.push(last); }
+    }
+    list.sort_by_key(|w| class(*w) == "XLDESK");
+    if list.is_empty() { vec![window] } else { list }
+}
+/// The part of an Excel window that holds the cells and charts.
+pub fn cells(window: usize) -> Option<usize> {
+    if class(window) != "XLMAIN" { return None; }
+    let find = |within: usize, name: &str| { let name: Vec<u16> = name.encode_utf16().chain([0]).collect(); unsafe { FindWindowExW(within as _, std::ptr::null_mut(), name.as_ptr(), std::ptr::null()) as usize } };
+    let desk = find(window, "XLDESK");
+    if desk == 0 { None } else { Some(find(desk, "EXCEL7")).filter(|s| *s != 0) }
+}
+/// The sheet of Excel, if the keys would go to one of its panes or the ribbon, which take ctrl+s from the real keyboard only. The
+/// cursor goes back to the sheet first, as without that the sheet leaves the shortcut lying. Only if Excel has a cursor at all, so
+/// that it does not come to the front.
+pub fn sheet(window: usize, target: usize) -> usize {
+    if class(target) != "NetUIHWND" { return target; }
+    let Some(sheet) = cells(window) else { return target };
+    if focus(window).is_some() { unsafe {
+        let (me, it) = (GetCurrentThreadId(), GetWindowThreadProcessId(window as _, std::ptr::null_mut()));
+        if me != it && AttachThreadInput(me, it, 1) != 0 { SetFocus(sheet as _); AttachThreadInput(me, it, 0); sleep(Duration::from_millis(60)); }
+    } }
+    sheet
+}
+/// Where keys go in a window that does not say what has the text cursor: to the part at the point that was used last.
 pub fn typing(window: usize, last: Option<(i32, i32)>) -> usize { last.map_or(window, |(x, y)| part(window, x, y)) }
 
 #[cfg(test)]
@@ -769,8 +867,11 @@ mod tests {
         wheel(w, Way::Plain, (-2900, 150), "down", 2).unwrap();
         let h = heard();
         assert_eq!(h.iter().filter(|m| m.0 == WM_MOUSEWHEEL && (m.1 >> 16) as u16 as i16 == -120 && m.2 == pair(-2900, 150)).count(), 2);
-        text(w, "é\n", Duration::from_millis(1)).unwrap();
+        text(w, "é\n", Duration::from_millis(1), &|| false).unwrap();
         assert_eq!(heard().iter().map(|m| (m.0, m.1)).collect::<Vec<_>>(), [(WM_CHAR, 0xe9), (WM_CHAR, 13)]);
+        let left = std::cell::Cell::new(2);
+        assert_eq!(text(w, "a😀b", Duration::ZERO, &|| { left.set(left.get() - 1); left.get() < 0 }), Ok(Some(2)));
+        assert_eq!(heard().iter().filter(|m| m.0 == WM_CHAR).count(), 3, "a letter of two parts is never cut in half");
         // The shield lies over the inside of the window. The user's movements stay in it, and their click goes through at its point.
         let s = stand().unwrap();
         FOLLOWS.store(w, Ordering::Relaxed);
@@ -925,6 +1026,17 @@ mod tests {
     fn each_way_has_a_name_and_a_next() {
         for w in [Way::Plain, Way::Held, Way::Real] { assert_eq!(Way::named(w.name()), Some(w)); }
         assert_eq!((Way::Plain.next(), Way::Held.next(), Way::Real.next()), (Some(Way::Held), Some(Way::Real), None));
+    }
+    #[test]
+    fn standalone_modifier_keys_and_win_guard() {
+        assert_eq!(code("alt"), Some((VK_MENU, false)));
+        assert_eq!(code("ctrl"), Some((VK_CONTROL, false)));
+        assert_eq!(code("control"), Some((VK_CONTROL, false)));
+        assert_eq!(code("shift"), Some((VK_SHIFT, false)));
+        for w in ["win", "windows", "cmd", "meta"] {
+            let err = press(0, &[w.to_string()], Duration::from_millis(10), &|| false).unwrap_err();
+            assert!(err.contains("Windows key"), "{w}: {err}");
+        }
     }
     #[test]
     fn restore_cursor_skips_if_user_moved() {

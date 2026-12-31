@@ -11,8 +11,8 @@ import { current, hearsNow, sentence } from "./store";
 
 export type VoiceKind = "full" | "q5" | "nano";
 export const VOICE_MODELS = [
+  { value: "q5", label: "Cohere Transcribe 2 — Q5 (1.66 GB, recommended)" },
   { value: "nano", label: "Cohere Transcribe 2 Nano — Q8 (528 MB)" },
-  { value: "q5", label: "Cohere Transcribe 2 — Q5 (1.66 GB)" },
   { value: "full", label: "Cohere Transcribe 2 — Q8 (2.35 GB)" },
   { value: "custom", label: "Custom file (.gguf / .bin)…" },
 ];
@@ -47,7 +47,7 @@ export const [voice, set] = createStore({
   stage: "" as Stage, free: false, done: 0, total: 0, rate: 0, seconds: 0, level: 0, wave: [] as number[], problem: "",
   /** What was heard so far and is not sent yet. */
   heard: "",
-  pick: "nano" as VoiceKind,
+  pick: "q5" as VoiceKind,
   downloading: "" as VoiceKind | "",
   info: null as VoiceInfo | null,
 });
@@ -297,7 +297,7 @@ export async function talk(begin: () => Write, post: () => void, free = false) {
 }
 
 export async function getVoice(kind?: string) {
-  const target = (kind ?? voice.pick ?? "nano") as VoiceKind;
+  const target = (kind ?? voice.pick ?? "q5") as VoiceKind;
   set({ stage: "download", downloading: target, done: 0, total: 0, rate: 0, problem: "" });
   const progress = new Channel<[number, number]>();
   const track = rateTracker();

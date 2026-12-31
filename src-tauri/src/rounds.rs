@@ -95,7 +95,11 @@ impl Seen {
 /// Counts how often the model was told that it goes in circles. Words alone do not stop it: once it was told so eight times in a row and
 /// went on for five minutes.
 #[derive(Default)]
-pub struct Circles { told: usize, clean: usize }
+pub struct Circles {
+    told: usize, clean: usize,
+    /// What toggled something back and forth once too often. That is known only after it was done, so it is held the next time.
+    due: Option<Act>,
+}
 impl Circles {
     /// So many times it is told, then a step is held back. So many steps without a word, and it is on its way again.
     const MOST: usize = 3;
@@ -107,6 +111,17 @@ impl Circles {
         if self.told < Self::MOST { return false; }
         self.told = 1;
         true
+    }
+    /// An action only toggled something back and forth, and the model is told so.
+    pub fn toggled(&mut self, act: &Act) {
+        (self.told, self.clean) = (self.told + 1, 0);
+        if self.told >= Self::MOST { self.due = Some(act.clone()); }
+    }
+    /// True if this is the same once more after that. Anything else goes on.
+    pub fn toggles(&mut self, act: &Act) -> bool {
+        let held = self.due.take().is_some_and(|d| d.near(act));
+        if held { self.told = 1; }
+        held
     }
     /// The user said something, which may change everything.
     pub fn forget(&mut self) { *self = Self::default(); }
@@ -254,6 +269,17 @@ mod tests {
     }
 
     #[test]
+    fn a_toggle_is_held_the_next_time() {
+        let (mut c, a, other) = (Circles::default(), act("click", 0.5, 0.5), act("click", 0.1, 0.1));
+        for _ in 0..2 { assert!(!c.toggles(&a)); c.toggled(&a); }
+        assert!(!c.toggles(&a));
+        c.toggled(&a);
+        assert!(c.toggles(&a) && !c.toggles(&a), "held once, then it may go on");
+        c.toggled(&a);
+        c.toggled(&a);
+        assert!(!c.toggles(&other), "something else is no toggle");
+    }
+    #[test]
     fn going_in_circles_is_held_back_but_never_for_good() {
         let mut c = Circles::default();
         assert_eq!(["a", "a", "a", "a", "a", "a"].map(|w| c.hold(w)), [false, false, true, false, true, false]);
@@ -366,7 +392,7 @@ mod tests {
             let (mut r, mut tick, mut all) = (Rounds::default(), 0usize, vec![]);
             let show = |place: usize, tick: usize| {
                 let mut p = shows(&(place..place + 60).collect::<Vec<_>>(), 0);
-                let light = if goes_on { 20 + (tick * 4) as u8 } else { 60 + (tick % 2 * 90) as u8 };
+                let light = if goes_on { 20u8.wrapping_add((tick * 4) as u8) } else { 60 + (tick % 2 * 90) as u8 };
                 for y in 0..28 { for x in 0..28 { let i = ((510 + y) * WIDE + 900 + x) * 4; p[i..i + 4].fill(light); } }
                 p
             };

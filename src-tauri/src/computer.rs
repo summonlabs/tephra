@@ -5,7 +5,7 @@ use base64::{prelude::BASE64_STANDARD, Engine};
 use image::codecs::jpeg::JpegEncoder;
 use serde_json::{json, Value};
 use crate::{closeup::{self, Tries}, quiet::{self, Way}, rounds::{Act, Circles, Rounds}, settle::{self, Settle}, spots};
-use std::{collections::{BTreeMap, BTreeSet, HashSet}, fs, hash::{DefaultHasher, Hash, Hasher}, io::{BufRead, Write}, net::TcpListener, path::{Path, PathBuf}, process::{Child, Command, Stdio}, sync::{atomic::{AtomicBool, Ordering}, mpsc, Arc, Mutex}, thread::{sleep, JoinHandle}, time::{Duration, Instant, SystemTime}};
+use std::{collections::{BTreeMap, BTreeSet, HashSet}, fs, hash::{DefaultHasher, Hash, Hasher}, io::{BufRead, Write}, net::TcpListener, path::{Path, PathBuf}, process::{Child, Command, Stdio}, sync::{atomic::{AtomicBool, AtomicU64, Ordering}, mpsc, Arc, Mutex}, thread::{sleep, JoinHandle}, time::{Duration, Instant, SystemTime}};
 use crate::patch::{change, shrink, Patch};
 use crate::{ask, clip, draw, edge, pointer, veil, windows as places};
 use tauri::{ipc::Channel, AppHandle, Manager};
@@ -17,7 +17,7 @@ use windows_sys::Win32::{
     UI::{
         HiDpi::{SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2},
         Input::KeyboardAndMouse::{GetAsyncKeyState, SendInput, INPUT, INPUT_KEYBOARD, INPUT_MOUSE, KEYEVENTF_KEYUP, MOUSEEVENTF_LEFTUP, VK_CONTROL, VK_ESCAPE, VK_LBUTTON, VK_LWIN, VK_MBUTTON, VK_MENU, VK_RBUTTON, VK_SHIFT},
-        WindowsAndMessaging::{AllowSetForegroundWindow, GetWindow, GW_OWNER, GetGUIThreadInfo, GUITHREADINFO, GUI_INMOVESIZE, EnumWindows, IsHungAppWindow, IsIconic, IsWindowVisible, ShowWindowAsync, SW_MINIMIZE, SW_RESTORE, GetAncestor, GetClientRect, GA_ROOT, DrawIconEx, GetCursorInfo, GetCursorPos, SetCursorPos, GetForegroundWindow, GetIconInfo, CURSORINFO, CURSOR_SHOWING, DI_NORMAL, ICONINFO, MONITORINFOF_PRIMARY, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, IsWindow, SetForegroundWindow, WindowFromPoint, ASFW_ANY},
+        WindowsAndMessaging::{AllowSetForegroundWindow, GetWindow, GetWindowLongPtrW, GWL_STYLE, GWL_EXSTYLE, GW_OWNER, WS_CAPTION, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, GetGUIThreadInfo, GUITHREADINFO, GUI_INMOVESIZE, EnumWindows, IsHungAppWindow, IsIconic, IsWindowVisible, IsZoomed, ShowWindowAsync, SW_MINIMIZE, SW_RESTORE, GetAncestor, GetClientRect, GA_ROOT, DrawIconEx, GetCursorInfo, GetCursorPos, SetCursorPos, GetForegroundWindow, GetIconInfo, CURSORINFO, CURSOR_SHOWING, DI_NORMAL, ICONINFO, MONITORINFOF_PRIMARY, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, IsWindow, SetForegroundWindow, WindowFromPoint, ASFW_ANY},
     },
 };
 
@@ -42,16 +42,58 @@ fn switch(folder: &Path) -> PathBuf { folder.with_file_name("on") }
 
 /// When the user last wrote to a model at work. That ends a wait, so that the message is read at once.
 fn spoke(folder: &Path) -> Option<SystemTime> { fs::metadata(folder.with_file_name("spoke")).and_then(|m| m.modified()).ok() }
+/// When the model had last read all that the user wrote to it.
+fn heard(folder: &Path) -> Option<SystemTime> { fs::metadata(folder.with_file_name("heard")).and_then(|m| m.modified()).ok() }
+
+/// A message to a model at work that it has not read yet.
+struct Waiting { id: u64, session: String, words: String, folder: PathBuf, since: Instant }
+/// The oldest first. The files are written under this lock, so that their times are in the order in which things happened.
+static WAITING: Mutex<Vec<Waiting>> = Mutex::new(vec![]);
+/// The messages that wait in a session, by number and words.
+pub fn waiting(session: &str) -> Vec<(u64, String)> {
+    WAITING.lock().unwrap().iter().filter(|w| w.session == session).map(|w| (w.id, w.words.clone())).collect()
+}
+/// The model has read these messages. Only when none is left may its hands go on.
+pub fn were_read(ids: &[u64]) {
+    let mut all = WAITING.lock().unwrap();
+    let Some(folder) = all.iter().find(|w| ids.contains(&w.id)).map(|w| w.folder.clone()) else { return };
+    all.retain(|w| !ids.contains(&w.id));
+    if all.is_empty() { let _ = stamp(&folder.with_file_name("heard")); }
+}
 
 /// Marks a moment by the time of a file. Windows leaves that time as it was when an empty file is written empty again, so there
 /// has to be something in it.
 fn stamp(file: &Path) -> std::io::Result<()> { fs::write(file, "now") }
 
+/// The user writes to a model at work. The window says so `before` it hands the message over and `after` that, or that it was `never`
+/// handed over. Without words, none of that session waits any more.
 #[tauri::command(async)]
-pub fn computer_spoke(app: AppHandle) -> Result<(), String> {
-    let file = folder(&app)?.with_file_name("spoke");
-    if file.parent().is_some_and(Path::is_dir) { stamp(&file).map_err(text)?; }
-    let _ = fs::remove_file(file.with_file_name("talks"));
+pub fn computer_spoke(app: AppHandle, session: String, words: String, moment: String) -> Result<(), String> {
+    spoken(&folder(&app)?, &session, &words, &moment)
+}
+fn spoken(folder: &Path, session: &str, words: &str, moment: &str) -> Result<(), String> {
+    /// One that was lost on the way must not hold up all others for ever.
+    const LOST: Duration = Duration::from_secs(600);
+    static COUNT: AtomicU64 = AtomicU64::new(0);
+    let file = folder.with_file_name("spoke");
+    let ready = file.parent().is_some_and(Path::is_dir);
+    let mut all = WAITING.lock().unwrap();
+    let mine = |w: &Waiting| w.session == session && (w.words == words || moment == "never" && words.is_empty());
+    match moment {
+        "before" => {
+            all.retain(|w| w.since.elapsed() < LOST);
+            all.push(Waiting { id: COUNT.fetch_add(1, Ordering::Relaxed), session: session.into(), words: words.into(), folder: folder.into(), since: Instant::now() });
+            if ready { stamp(&file).map_err(text)?; }
+            let _ = fs::remove_file(file.with_file_name("talks"));
+        }
+        // An action that ended in between has answered without the message. If the model has read it by now, nothing is left to say.
+        "after" => if ready && all.iter().any(mine) { stamp(&file).map_err(text)?; },
+        _ => {
+            let gone: Vec<u64> = all.iter().filter(|w| mine(w)).map(|w| w.id).collect();
+            drop(all);
+            were_read(&gone);
+        }
+    }
     Ok(())
 }
 
@@ -189,8 +231,67 @@ const TYPED: usize = 2000;
 struct Line { agent: ureq::Agent, base: String, token: String, desktop: String }
 
 /// Refused means that nothing was done. After any other failure that is not known.
+#[derive(Debug, PartialEq)]
 enum Fault { Refused(String), Broken(String) }
 impl From<Fault> for String { fn from(f: Fault) -> String { match f { Fault::Refused(s) | Fault::Broken(s) => s } } }
+
+/// How the titles of browser windows end. Before that comes the name of a page, and a page about a program is not the program.
+const BROWSERS: [&str; 8] = ["google chrome", "chromium", "microsoft edge", "mozilla firefox", "mozilla firefox private browsing", "brave", "opera", "vivaldi"];
+/// How well an open window fits the name of a program, 0 the best: it is called so, it ends in the name as "a.csv - Excel" does or its
+/// program is called so, it begins with the name, or the name of its program ends so. `program` is empty for a window that is not a main one.
+fn fits_app(title: &str, program: &str, words: &str) -> Option<u8> {
+    // Edge puts a mark without width into its own name.
+    let title = title.to_lowercase().replace('\u{200b}', "");
+    let ends = |name: &str| title.strip_suffix(name).is_some_and(|t| [" - ", " \u{2013} ", " \u{2014} "].iter().any(|d| t.ends_with(d)));
+    let words = words.trim().to_lowercase();
+    [words.as_str(), places::strip_vendor(&words)].into_iter().filter(|w| !w.is_empty()).filter_map(|w| {
+        if title == w { Some(0) }
+        else if ends(w) || program.strip_suffix(".exe") == Some(w) { Some(1) }
+        else if title.starts_with(w) && !BROWSERS.iter().any(|b| ends(b)) { Some(2) }
+        // A page in a window of its own does not say Edge, but msedge.exe does.
+        else if w.len() > 3 && program.strip_suffix(".exe").is_some_and(|p| p.ends_with(w)) { Some(3) }
+        else { None }
+    }).min()
+}
+/// The open window of a program, a main one before the messages it shows.
+fn app_window(words: &str) -> Option<usize> {
+    windows().into_iter().filter(|w| !places::system(&quiet::class(*w))).filter_map(|w| {
+        let (title, owned) = (title(w), unsafe { GetWindow(w as _, GW_OWNER) as usize } != 0);
+        let program = if owned || title == NO_TITLE { String::new() } else { program(w) };
+        let rank = fits_app(&title, &program, words)?;
+        (!ours(w)).then_some(((owned, rank), w))
+    }).min_by_key(|(rank, _)| *rank).map(|(_, w)| w)
+}
+
+/// How the answer begins when the user cut a text short.
+const PARTLY: &str = "Only a part was typed:";
+/// What was typed of a text before the user cut it short, so that it is neither typed twice nor taken for done.
+fn cut_short(words: &str, typed: usize, emptied: bool) -> String {
+    let words = words.replace("\r\n", "\n");
+    if typed == 0 { return format!("Nothing was typed{}: the user talked to you. ", if emptied { ", but the field was emptied" } else { "" }); }
+    let tail: String = words.chars().take(typed).skip(typed.saturating_sub(40)).collect();
+    format!("{PARTLY} {typed} of {} characters, up to {tail:?}. Then the user talked to you. That part stays there. If the text is still wanted, type only the rest, without replace. ", words.chars().count())
+}
+
+/// Extracts the root failure from a controller action response, preferring real errors over trailing `not_run` entries.
+fn outcome_error(done: &Value) -> Option<Fault> {
+    let results = done["results"].as_array().cloned().unwrap_or_default();
+    let result = results.iter().find(|r| {
+        let s = r["execution"]["status"].as_str().unwrap_or("unknown");
+        s != "dispatched" && s != "not_run"
+    }).or_else(|| results.iter().find(|r| r["execution"]["status"] != "dispatched")).or(results.first()).unwrap_or(&Value::Null);
+    let status = result["execution"]["status"].as_str().unwrap_or("unknown");
+    if status == "dispatched" { return None; }
+    let msg = result["error"]["message"].as_str()
+        .or_else(|| result["execution"]["reason"].as_str())
+        .or_else(|| result["execution"]["detail"].as_str())
+        .or_else(|| done["error"]["message"].as_str())
+        .unwrap_or("the target ignored or skipped the action");
+    let why = format!("{msg} ({status})");
+    // Only if none of them ran can it be tried once more: a click must not come twice.
+    let none = !results.is_empty() && results.iter().all(|r| matches!(r["execution"]["status"].as_str(), Some("not_run" | "refused")));
+    Some(if none { Fault::Refused(why) } else { Fault::Broken(why) })
+}
 
 struct Controller { child: Child, line: Line, secrets: PathBuf, hold: Option<fs::File>, job: isize }
 
@@ -200,7 +301,7 @@ struct Seen { screen: usize, x: f64, y: f64, width: f64, height: f64, scale: f64
 type Answer = Result<Value, Fault>;
 /// The window the model works in by itself, while the user goes on with their own mouse and keyboard. `last` is where its
 /// mouse is, on the desktop.
-struct Work { window: usize, program: String, way: Way, last: Option<(i32, i32)>, game: bool, /** Whether it looks up the real mouse while it is in front. */ looks: bool }
+struct Work { window: usize, program: String, way: Way, last: Option<(i32, i32)>, /** What last had the text cursor there, and whether `last` is only a button used by its name, which does not move it. */ focus: usize, by_name: bool, /** The same as focus, in a dialog over the window. */ over: usize, game: bool, /** Whether it looks up the real mouse while it is in front. */ looks: bool }
 struct Computer {
     work: Option<Work>,
     /// How each program takes clicks from behind, as far as that is known.
@@ -447,19 +548,46 @@ fn windows() -> Vec<usize> {
 fn minimized(window: usize) -> bool { unsafe { IsIconic(window as _) != 0 } }
 /// The open window with these words in its title, in small letters.
 fn named(words: &str) -> Option<usize> { windows().into_iter().find(|w| title(*w).to_lowercase().contains(words)) }
-/// The menus, lists and messages that belong to a window and lie over it, the front one first. Windows makes each a window of
-/// its own.
 /// Whether a window was opened by another one, or by one that was, such as the question whether to replace a file.
 fn belongs(window: usize, to: usize) -> bool {
     let mut w = window;
     for _ in 0..6 { w = unsafe { GetWindow(w as _, GW_OWNER) as usize }; if w == to { return true; } if w == 0 { return false; } }
     false
 }
+/// Office gives its dialogs, such as Create Table, to a window of its own that is never seen. Such a dialog lies over the first
+/// window behind it that stands by itself.
+fn astray(window: usize, to: usize, all: &[usize]) -> bool {
+    let (above, thread) = (|w: usize| unsafe { GetWindow(w as _, GW_OWNER) as usize }, |w: usize| unsafe { GetWindowThreadProcessId(w as _, std::ptr::null_mut()) });
+    let mut w = above(window);
+    if w == 0 || thread(window) != thread(to) || unsafe { GetWindowLongPtrW(window as _, GWL_EXSTYLE) } as u32 & WS_EX_TRANSPARENT != 0 { return false; }
+    for _ in 0..6 { if w == 0 { break; } if unsafe { IsWindowVisible(w as _) } != 0 { return false; } w = above(w); }
+    all.iter().skip_while(|w| **w != window).find(|w| **w != window && above(**w) == 0 && thread(**w) == thread(to) && !minimized(**w)) == Some(&to)
+}
+/// The titles of the open windows, for a model that looks for one.
+fn open_ones() -> String { windows().into_iter().filter(|w| !minimized(*w)).map(title).filter(|t| t != "(no title)").take(20).collect::<Vec<_>>().join("; ") }
+/// The menus, lists and messages that belong to a window and lie over it, the front one first. Windows makes each a window of
+/// its own.
 fn popups(window: usize) -> Vec<usize> {
     let (id, [left, top, wide, high]) = (owner(window), place(window));
-    windows().into_iter().filter(|w| *w != window && owner(*w) == id && !minimized(*w)
-        && (belongs(*w, window) || quiet::class(*w) == "#32768")
+    let all = windows();
+    all.iter().copied().filter(|w| *w != window && owner(*w) == id && !minimized(*w)
+        && (belongs(*w, window) || quiet::class(*w) == "#32768" || astray(*w, window, &all))
         && { let r = place(*w); r[2] > 4 && r[3] > 4 && r[0] < left + wide && r[1] < top + high && r[0] + r[2] > left && r[1] + r[3] > top }).collect()
+}
+/// Whether a shortcut is meant for the whole program, such as ctrl+s, and not for the text where the cursor is, such as ctrl+v.
+fn whole(keys: &Value) -> bool {
+    let k: Vec<&str> = keys.as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+    k.iter().any(|k| ["ctrl", "control"].contains(k)) && k.last().is_some_and(|l| l.len() == 1 && !["a", "c", "v", "x", "y", "z"].contains(l))
+}
+/// The window that gets the keys: a dialog that lies over the model's window and is in use, or that window itself.
+fn keyed(window: usize) -> usize {
+    let over = popups(window);
+    let active = quiet::active(window);
+    if active == window { return window; }
+    if over.contains(&active) { return active; }
+    // A program behind another one has no window in use. The dialog in front of its others is where it goes on.
+    let style = |w: usize, which| unsafe { GetWindowLongPtrW(w as _, which) } as u32;
+    over.into_iter().find(|w| style(*w, GWL_STYLE) & WS_CAPTION == WS_CAPTION && style(*w, GWL_EXSTYLE) & (WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW) == 0).unwrap_or(window)
 }
 /// What a window shows, with what lies over it.
 fn shown(window: usize) -> Result<(Vec<u8>, i32, i32), String> {
@@ -500,11 +628,12 @@ fn bring(window: usize) -> bool {
     false
 }
 
+const NO_TITLE: &str = "(no title)";
 fn title(window: usize) -> String {
     let mut name = [0u16; 512];
     let n = unsafe { GetWindowTextW(window as _, name.as_mut_ptr(), name.len() as i32) };
     let name = String::from_utf16_lossy(&name[..n.max(0) as usize]);
-    if name.trim().is_empty() { "(no title)".into() } else { name }
+    if name.trim().is_empty() { NO_TITLE.into() } else { name }
 }
 /// True if the window belongs to Tephra: either the program that started this one or another copy of it.
 fn ours(window: usize) -> bool {
@@ -823,19 +952,29 @@ impl Computer {
     fn work_in(&mut self, words: &str) -> Result<Value, String> {
         let words = words.trim().to_lowercase();
         if words.is_empty() { return Err("window is missing.".into()); }
-        if !pointer::choice(&self.folder).own { return Err("The user has turned off a mouse of your own. Use the screen as it is, with see.".into()); }
         let window = named(&words).ok_or_else(|| {
-            let open: Vec<String> = windows().into_iter().filter(|w| !minimized(*w)).map(title).filter(|t| t != "(no title)").take(20).collect();
-            format!("No open window has \"{words}\" in its title. The tool window can open it. Open are: {}.", open.join("; "))
+            format!("No open window has \"{words}\" in its title. The tool window can open it. Open are: {}.", open_ones())
         })?;
         if ours(window) { return Err("That is Tephra itself, which belongs to the user.".into()); }
+        if !pointer::choice(&self.folder).own { return self.before(window, "You use the user's own mouse, as they want it. "); }
         self.take(window, "")
+    }
+    /// Without a mouse of its own: brings the window to the front and shows the screen it is on.
+    fn before(&mut self, window: usize, note: &str) -> Result<Value, String> {
+        let came = bring(window);
+        let [left, top, wide, high] = place(window);
+        let (x, y) = (left + wide / 2, top + high / 2);
+        let on = screens().iter().position(|s| x >= s[0] && x < s[0] + s[2] && y >= s[1] && y < s[1] + s[3]).unwrap_or(0);
+        let mut now = self.see(Some(on as u64 + 1))?;
+        let front = if came { "" } else { "Windows did not let the window come to the front. " };
+        now[1]["text"] = json!(format!("{note}{front}{}", now[1]["text"].as_str().unwrap_or_default()));
+        Ok(now)
     }
     fn take(&mut self, window: usize, note: &str) -> Result<Value, String> {
         let program = program(window);
         let known = self.ways.get(&program).copied().unwrap_or_else(|| quiet::guess(window));
         let way = allowed(known, pointer::choice(&self.folder).share);
-        self.work = Some(Work { window, program, way, last: None, game: pointer::game(window, &path_of(window)), looks: pointer::game(window, &path_of(window)) });
+        self.work = Some(Work { window, program, way, last: None, focus: 0, by_name: false, over: 0, game: pointer::game(window, &path_of(window)), looks: pointer::game(window, &path_of(window)) });
         (self.seen, self.dull, self.settle, self.restless) = (None, (0.0, 0.0, 0), Settle::new(960), 0);
         // A browser that has its page ready by the first click answers at once what is there.
         if self.work.as_ref().is_some_and(|w| !w.game) { let [left, top, wide, high] = place(window); ask::wake(window, left + wide / 2, top + high / 2); }
@@ -887,7 +1026,7 @@ impl Computer {
         let w = own().ok_or("Tephra's window did not come. Ask the user to click its icon beside the clock.")?;
         self.lingering = None;
         let came = bring(w);
-        if a["maximize"] == true { places::fill(w); }
+        if a["maximize"] == true { let _ = places::fill(w); }
         // What it shows is on the screen, not in the window the model worked in.
         self.work = None;
         self.seen = None;
@@ -912,27 +1051,50 @@ impl Computer {
             fits.iter().copied().find(|w| title(*w).to_lowercase().starts_with(&words)).or(fits.first().copied())
         };
         let (user, mut opened) = (front(), "");
-        // A page about a program is not the program.
-        let link = places::shortcut(&places::start_menu(), &words);
-        let window = match find().filter(|w| link.is_none() || title(*w).to_lowercase().starts_with(&words)) {
-            Some(w) => w,
-            None => {
-                let link = link.ok_or(format!("No open window and nothing in the Start menu has \"{words}\" in its name."))?;
-                if !places::open(&link) { return Err(format!("Windows could not open {}.", link.display())); }
-                opened = "It was opened. ";
-                let began = Instant::now();
-                loop {
-                    if self.stopped.load(Ordering::Relaxed) { return Err("Stopped.".into()); }
-                    if let Some(w) = find().filter(|w| title(*w).to_lowercase().starts_with(&words)) { sleep(Duration::from_millis(1500)); if unsafe { IsWindow(w as _) } != 0 { break w; } }
-                    if began.elapsed() > Duration::from_secs(60) { return Err(format!("{} was started, but no window with that title has come within a minute. Look with see.", link.file_stem().unwrap_or_default().to_string_lossy())); }
-                    sleep(Duration::from_millis(250));
+        let window = 'found: {
+            if let Some(w) = app_window(&words) { break 'found w; }
+            let link = places::shortcut(&places::start_menu(), &words);
+            let mut app = None;
+            if link.is_none() {
+                // An app of just that name comes before a window that only has the words somewhere in its title, and that before an app
+                // that only has them in its name.
+                let apps = places::start_apps();
+                app = places::match_start_app(&apps, &words, true);
+                if app.is_none() {
+                    if let Some(w) = find() { break 'found w; }
+                    app = places::match_start_app(&apps, &words, false);
                 }
+            }
+            let name = match (&link, &app) {
+                (Some(l), _) => l.file_stem().unwrap_or_default().to_string_lossy().into_owned(),
+                (_, Some((name, _))) => name.clone(),
+                _ => return Err(format!("No open window and nothing in the Start menu has \"{words}\" in its name.")),
+            };
+            if let Some(w) = app_window(&name) { break 'found w; }
+            let before = windows();
+            if !link.as_ref().map_or_else(|| app.as_ref().is_some_and(|(_, id)| places::open_app(id)), |l| places::open(l)) { return Err(format!("Windows could not open {name}.")); }
+            opened = "It was opened. ";
+            /// After this, a new window is taken for the program's even if it is called otherwise.
+            const OTHERWISE: Duration = Duration::from_secs(20);
+            let new = |w: &usize| !before.contains(w) && title(*w) != NO_TITLE && unsafe { GetWindow(*w as _, GW_OWNER) as usize } == 0 && !places::system(&quiet::class(*w)) && !ours(*w);
+            let began = Instant::now();
+            loop {
+                if self.stopped.load(Ordering::Relaxed) { return Err("Stopped.".into()); }
+                let came = app_window(&words).or_else(|| app_window(&name)).or_else(|| if began.elapsed() > OTHERWISE { windows().into_iter().find(new) } else { None });
+                if let Some(w) = came { sleep(Duration::from_millis(1500)); if unsafe { IsWindow(w as _) } != 0 { break w; } }
+                if began.elapsed() > Duration::from_secs(25) { return Err(format!("{name} was started, but no window of it has come yet. If it takes long to load, as some games do, use wait and then call this again. Or what you look for is in a window that is open already: {}.", open_ones())); }
+                sleep(Duration::from_millis(250));
             }
         };
         let number = |k: &str| a[k].as_f64();
         let asked = [number("x"), number("y"), number("width"), number("height")];
         let screens = screens();
         let mut said = String::new();
+        // What the model looks for may have been open all along, in another window than it thought.
+        if !opened.is_empty() {
+            let rest: Vec<String> = windows().into_iter().filter(|w| *w != window && !minimized(*w) && !ours(*w)).map(title).filter(|t| t != NO_TITLE).take(12).collect();
+            if !rest.is_empty() { opened = "It was opened, as it was not open before. "; said = format!("Open besides it are: {}. ", rest.join("; ")); }
+        }
         if a["screen"].is_u64() || asked.iter().any(Option::is_some) {
             let now = place(window);
             let middle = (now[0] + now[2] / 2, now[1] + now[3] / 2);
@@ -943,17 +1105,16 @@ impl Computer {
             places::put(window, places::fit(screen, scale, now, asked));
             let is = place(window);
             let small = |n: i32| (n as f64 / scale).round();
-            said = format!("It is on screen {} now, at {}, {} and {} x {} in size. ", at + 1, small(is[0] - screen[0]), small(is[1] - screen[1]), small(is[2]), small(is[3]));
+            said += &format!("It is on screen {} now, at {}, {} and {} x {} in size. ", at + 1, small(is[0] - screen[0]), small(is[1] - screen[1]), small(is[2]), small(is[3]));
         }
-        if a["maximize"] == true { places::fill(window); said = "It fills its screen now. ".into(); }
+        if a["maximize"] == true { said += if places::fill(window) { "It fills its screen now. " } else { "It did not maximize. " }; }
         // Somebody who asks Tephra to open something wants to see it. Otherwise the user goes on where they were, also when a
         // program comes to the front by itself.
         if a["front"] == true || !opened.is_empty() && (user == window || ours(user)) {
             if !bring(window) { said += "Windows did not let it come to the front. "; }
         } else if front() == window && user != window && user != 0 { bring(user); }
         if pointer::choice(&self.folder).own { return self.take(window, &(opened.to_string() + &said)); }
-        bring(window);
-        self.show(&(opened.to_string() + &said))
+        self.before(window, &(opened.to_string() + &said))
     }
 
     /// Carries actions out in the model's window with messages, so that the user's mouse and front window stay as they are.
@@ -1009,7 +1170,16 @@ impl Computer {
             self.resting = None;
             // The same click again right after it is a double click.
             let same = actions[n..].iter().take_while(|b| *b == a).count();
-            let target = quiet::typing(window, w.last);
+            let keyed = keyed(window);
+            let within = |(x, y): (i32, i32)| { let r = place(keyed); x >= r[0] && y >= r[1] && x < r[0] + r[2] && y < r[1] + r[3] };
+            let target = match quiet::focus(keyed) {
+                Some(f) => { if keyed == window { w.focus = f; } else { w.over = f; } f }
+                None if keyed == window && (w.by_name || w.last.is_none()) && quiet::part_of(w.focus, window) => w.focus,
+                None if keyed != window && quiet::part_of(w.over, keyed) => w.over,
+                None if quiet::canvas(keyed) != 0 => quiet::canvas(keyed),
+                None => quiet::typing(keyed, w.last.filter(|p| keyed == window || within(*p))),
+            };
+            if ["drag", "move_pointer", "scroll"].contains(&a["action"].as_str().unwrap_or_default()) { w.by_name = false; }
             let (began, first) = (Instant::now(), n);
             let mut clicked = same;
             let enough = || talks(&self.folder) || self.stopped.load(Ordering::Relaxed) || spoke(&self.folder).is_some_and(|at| at > asked);
@@ -1068,8 +1238,16 @@ impl Computer {
                     // A field that takes its whole text from outside needs no keys at all.
                     if a["replace"] == true && w.last.is_some_and(|(x, y)| ask::fill(under(window, (x, y)), x, y, words)) { Ok(()) }
                     else {
+                        let gap = if !w.game && words.chars().count() > 24 { Duration::from_millis(2) } else { Duration::from_millis(KEY_GAP) };
                         let ready = if a["replace"] == true { quiet::empty(target) } else { Ok(()) };
-                        ready.and_then(|_| quiet::text(target, words, Duration::from_millis(KEY_GAP)))
+                        match ready.and_then(|_| quiet::text(target, words, gap, &enough)) {
+                            Ok(None) => Ok(()),
+                            Ok(Some(typed)) => {
+                                self.carried = Some(n);
+                                return Ok(cut_short(words, typed, a["replace"] == true));
+                            }
+                            Err(e) => Err(e),
+                        }
                     }
                 }
                 // Such a game asks whether an arrow is down on the real keyboard. With the shield in front the key goes nowhere but there.
@@ -1079,7 +1257,7 @@ impl Computer {
                 }
                 "hold_key" => quiet::press(target, &[a["key"].as_str().unwrap_or_default().to_string()], millis(a, "duration_ms", HOLD),
                     &|| talks(&self.folder) || self.stopped.load(Ordering::Relaxed) || spoke(&self.folder).is_some_and(|at| at > asked)),
-                "hotkey" => quiet::press(target, &a["keys"].as_array().into_iter().flatten().filter_map(Value::as_str).map(String::from).collect::<Vec<_>>(), Duration::from_millis(HOLD), &|| false),
+                "hotkey" => quiet::press(if keyed == window && whole(&a["keys"]) { quiet::sheet(window, target) } else { target }, &a["keys"].as_array().into_iter().flatten().filter_map(Value::as_str).map(String::from).collect::<Vec<_>>(), Duration::from_millis(HOLD), &|| false),
                 other => Err(format!("{other} is not possible in a window of your own.")),
             };
             if let Err(why) = done { return Ok(format!("It was not carried out: {why} ")); }
@@ -1096,6 +1274,8 @@ impl Computer {
             n += 1;
             if n < actions.len() { sleep(GAP); }
         }
+        // A dialog that these keys opened may lose the text cursor when the user goes on elsewhere.
+        if let (over, Some(w)) = (keyed(window), self.work.as_mut()) { if let Some(f) = quiet::focus(over) { if over == window { w.focus = f; } else { w.over = f; } } }
         let end = Instant::now();
         // What shows under a mouse that rests there takes a moment.
         let rests = self.lingering.is_some() && actions.last().is_some_and(|a| a["action"] == "move_pointer");
@@ -1295,9 +1475,12 @@ impl Computer {
         let look = small.pixels().flat_map(|p| [p[2], p[1], p[0], 0]).collect();
         let (wide, high) = (width as f64, height as f64);
         self.seen = Some(Seen { lies: [0.0, 0.0, wide, high], place: area, screen: 0, x: f.x, y: f.y, width: wide, height: high, scale: f.scale, front: window, look });
+        let state = if unsafe { IsZoomed(window as _) } != 0 { "maximized" } else { "not maximized" };
+        let over = keyed(window);
+        let dialog = if over != window { format!(". A dialog of it is open over it and gets the keys instead, until it is answered or closed: {}", title(over)) } else { String::new() };
         Ok(json!([
             { "type": "image", "mimeType": "image/jpeg", "data": BASE64_STANDARD.encode(jpeg) },
-            { "type": "text", "text": format!("Your window by itself, {width} x {height} pixels.{mouse} {IN_FRONT} {}", title(window)) }
+            { "type": "text", "text": format!("Your window by itself ({state}, {} x {} on screen), {width} x {height} pixels.{mouse} {IN_FRONT} {}{dialog}", area[2], area[3], title(window)) }
         ]))
     }
 
@@ -1363,7 +1546,7 @@ impl Computer {
     fn meant(&self, a: &Value, keys: &[String]) -> Result<(), String> {
         if let Some(w) = &self.work {
             let (meant, mine) = (a["window"].as_str().unwrap_or_default().trim().to_lowercase(), title(w.window));
-            if meant.is_empty() || mine.to_lowercase().contains(&meant) { return Ok(()); }
+            if meant.is_empty() || mine.to_lowercase().contains(&meant) || title(keyed(w.window)).to_lowercase().contains(&meant) { return Ok(()); }
             return Err(format!("Nothing was typed. You work in {mine}. For another window, call work_in with its title first."));
         }
         let any = |names: &[&str]| keys.iter().any(|k| names.contains(&k.as_str()));
@@ -1414,7 +1597,7 @@ impl Computer {
         let moving = if std::mem::take(&mut self.moving) { "The screen was still changing when this picture was taken. " } else { "" };
         // The picture of a frozen program looks as if all was well.
         let frozen = if self.work.as_ref().is_some_and(|w| unsafe { IsHungAppWindow(w.window as _) } != 0) { "THIS PROGRAM IS FROZEN: Windows says that it does not respond. Nothing you do there arrives, and what it was just doing, such as saving, may not have happened. Tell the user. " } else { "" };
-        let mut now = self.see(None)?;
+        let mut now = self.see(None).map_err(|why| format!("{note}{why}"))?;
         now[1]["text"] = json!(format!("{note}{frozen}{moving}{}", now[1]["text"].as_str().unwrap_or_default()));
         Ok(now)
     }
@@ -1469,6 +1652,7 @@ impl Computer {
     fn controls(&mut self, a: &Value) -> Result<Value, String> {
         if self.seen.as_ref().is_none_or(|s| s.front != self.mine()) { self.see(None)?; }
         let list = ask::controls(&self.mine_and_popups());
+        if list.is_empty() && !quiet::answers(self.mine()) { return Err(quiet::FROZEN.into()); }
         let s = self.seen.as_ref().ok_or("Look at the screen with see first.")?;
         let find = a["find"].as_str().unwrap_or_default().to_lowercase();
         let mut kinds: Vec<(String, Vec<String>)> = vec![];
@@ -1488,15 +1672,25 @@ impl Computer {
     }
     /// Presses or fills something by its name.
     fn use_control(&mut self, a: &Value) -> Result<Value, String> {
-        let said = match self.by_name(a, false)? { Ok(said) | Err(said) => said };
+        let mut said = match self.by_name(a, false)? { Ok(said) | Err(said) => said };
+        // A chart can grow over cells by its size in the ribbon, too.
+        if a["value"].is_string() && said.starts_with("Spinner") { said = self.lies_on(self.mine()) + &said; }
         self.show(&said)
+    }
+    /// What the selected thing in a window hides, in words.
+    fn lies_on(&self, window: usize) -> String {
+        let (cells, go) = ask::covered(window);
+        under_it(&cells, go.map(|n| (n as f64 / self.seen.as_ref().map_or(1.0, |s| s.scale)).ceil() as i32 + 4))
     }
     /// The same without a picture. The inner error is a reason why it was held back, the outer one why it could not be done.
     fn by_name(&mut self, a: &Value, later: bool) -> Result<Result<String, String>, String> {
         if self.seen.as_ref().is_none_or(|s| s.front != self.mine()) { self.see(None)?; }
         let (name, kind, value) = (a["name"].as_str().unwrap_or_default(), a["kind"].as_str().unwrap_or_default(), a["value"].as_str());
-        let (windows, s) = (self.mine_and_popups(), self.seen.as_ref().ok_or("Look at the screen with see first.")?);
+        let (mut windows, s) = (self.mine_and_popups(), self.seen.as_ref().ok_or("Look at the screen with see first.")?);
+        // While a dialog has to be answered first, nothing in the window below it can be used.
+        if windows.len() > 1 && unsafe { windows_sys::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled(self.mine() as _) } == 0 { let mine = self.mine(); windows.retain(|w| *w != mine); }
         let list = ask::controls(&windows);
+        if list.is_empty() && !quiet::answers(self.mine()) { return Err(quiet::FROZEN.into()); }
         if list.is_empty() { return Err("This program does not tell what is in its window. Click at the point instead.".into()); }
         let at = |c: &ask::Control| (((c.at.0 as f64 - s.x) / s.scale).round(), ((c.at.1 as f64 - s.y) / s.scale).round());
         let near = a["x"].as_f64().zip(a["y"].as_f64());
@@ -1520,7 +1714,7 @@ impl Computer {
         if !later && self.differs(&json!({ "x": x, "y": y })) { return Ok(Err(format!("{} \"{}\" was not used yet: that place looks different from your last picture, perhaps because something lies over it. Look at it now. If it is still right, do it again. ", c.kind, c.name))); }
         if value.is_none() { if let Some(why) = self.careful(&json!({ "what": c.name, "x": x, "y": y })) { return Ok(Err(why)); } }
         if let Some(w) = self.work.as_mut() {
-            w.last = Some(c.at);
+            (w.last, w.by_name) = (Some(c.at), value.is_none());
             *self.pointer.lock().unwrap_or_else(|e| e.into_inner()) = pointer::Place { window: w.window, at: c.at, game: w.game, moved: Some(Instant::now()), pressed: Some(Instant::now() + Duration::from_millis(60)) };
         }
         let said = self.beside(|_| Ok(match ask::work(&windows, &c, value) {
@@ -1560,7 +1754,7 @@ impl Computer {
             Some("hold_key") => Duration::from_millis(a["duration_ms"].as_u64().unwrap_or(HOLD)),
             _ => Duration::ZERO,
         }).sum::<Duration>();
-        let mut again = kept.is_some();
+        let mut again = true;
         let asked = SystemTime::now();
         self.settle = self.settle.next();
         let mut state = match kept { Some(id) => id, None => line.picture()? };
@@ -1752,12 +1946,10 @@ impl Computer {
         let mut done = answer?;
         let id = done["final_successor_state_id"].take();
         self.state = id.is_string().then(|| (id, Instant::now()));
-        let results = done["results"].as_array().cloned().unwrap_or_default();
-        let result = results.iter().find(|r| r["execution"]["status"] != "dispatched").or(results.first()).unwrap_or(&Value::Null);
-        let status = result["execution"]["status"].as_str().unwrap_or("unknown");
-        if status == "dispatched" { return Ok(()); }
-        let why = format!("{} ({status})", result["error"]["message"].as_str().unwrap_or("no reason was given"));
-        Err(if status == "refused" { Fault::Refused(why) } else { Fault::Broken(why) })
+        match outcome_error(&done) {
+            None => Ok(()),
+            Some(fault) => Err(fault),
+        }
     }
 
     /// Whether a point no longer looks as it did in the last picture, for example because a message covers it.
@@ -1836,6 +2028,7 @@ impl Computer {
                 Ok(fault) => {
                     // What was carried out before the user cut in is known, so the model can go on from there.
                     match self.carried.take() { Some(n) => done += ends.iter().filter(|e| **e <= n).count(), None => unsure = size }
+                    if fault.contains(PARTLY) { unsure = 1; }
                     (why, settled) = (fault, wait_now);
                 }
                 Err(e) => why = format!("{e} "),
@@ -1907,11 +2100,17 @@ impl Computer {
     fn run(&mut self, name: &str, a: &Value) -> Result<Value, String> {
         self.keep_watch();
         *self.used_at.lock().unwrap_or_else(|e| e.into_inner()) = (Some(SystemTime::now()), self.mine());
+        // The user may turn its own mouse off while it works. It then sees the screen again, and not that window.
+        if self.work.is_some() && !pointer::choice(&self.folder).own {
+            (self.work, self.seen, self.last_glance, self.lingering) = (None, None, None, None);
+            *self.pointer.lock().unwrap_or_else(|e| e.into_inner()) = Default::default();
+        }
         // It is over once the user took the window back, or the model goes elsewhere.
         let window = self.work.as_ref().map(|w| w.window);
         if ["window", "work_in"].contains(&name) || !a["screen"].is_null() || self.lingering.as_ref().is_some_and(|l| !l.alive() || Some(l.window) != window) { self.lingering = None; }
         let quiet = ["see", "wait", "wait_and_press", "work_in", "point_out", "controls"].contains(&name) || self.hush();
-        let done = if name != "see" && unread(spoke(&self.folder), self.told) { self.show(UNREAD) } else if !quiet { self.show(TALKING) } else { self.run_it(name, a) };
+        let seen_at = heard(&self.folder).map_or(self.told, |h| h.max(self.told));
+        let done = if name != "see" && unread(spoke(&self.folder), seen_at) { self.show(UNREAD) } else if !quiet { self.show(TALKING) } else { self.run_it(name, a) };
         self.told = SystemTime::now();
         self.resting = None;
         if self.work.is_none() { self.lingering = None; }
@@ -1924,7 +2123,7 @@ impl Computer {
     /// Waits while the user is talking. False if they still are after a while.
     fn hush(&self) -> bool {
         let began = Instant::now();
-        while talks(&self.folder) && !unread(spoke(&self.folder), self.told) && !self.stopped.load(Ordering::Relaxed) {
+        while talks(&self.folder) && !unread(spoke(&self.folder), heard(&self.folder).map_or(self.told, |h| h.max(self.told))) && !self.stopped.load(Ordering::Relaxed) {
             if began.elapsed() >= HEARS { return false; }
             sleep(Duration::from_millis(20));
         }
@@ -2083,7 +2282,7 @@ impl Computer {
         let (window, shows) = self.glance();
         let seen = self.rounds.before(&act, window, &shows);
         let words = seen.words(name == "click");
-        if name != "move" && self.circling(&words) { return self.show(&format!("{CIRCLES}{words}")); }
+        if name != "move" && (self.circling(&words) || self.circles.0.toggles(&act)) { return self.show(&format!("{CIRCLES}{words}")); }
         // What the program itself says is at the point, for a model that wants to know, or whose clicks do nothing.
         let point = if name == "move" || name == "click" && !words.is_empty() && seen.aims() { self.point(a, "x", "y").ok() } else { None };
         let there = |me: &Self| point.and_then(|p| {
@@ -2113,12 +2312,15 @@ impl Computer {
             if name == "click" { "Clicking here is toggling this back and forth: the window now looks just as it did 2 clicks ago. " }
             else { "Repeating this is toggling it back and forth: the window now looks just as it did 2 actions ago. " }
         } else { "" };
+        if !toggle.is_empty() && self.work.as_ref().is_some_and(|w| !w.game) { self.circles.0.toggled(&act); }
         // The last stroke of a batch counts too, whatever was picked before it.
         let stroke = if name == "drag" { Some(a) } else { a["steps"].as_array().and_then(|l| l.last()).filter(|s| s["do"] == "drag") };
         let words = match stroke.zip(self.seen.as_ref()) {
             Some((d, s)) if self.work.is_some() && window == before.0 && blank(d, (s.width, s.height), &before.1, &shows) => words + UNSEEN,
             _ => words,
         };
+        // A picture alone does not tell what lies under a chart that was just moved or sized.
+        let words = if stroke.is_some() && self.work.as_ref().is_none_or(|w| !w.game) { words + &self.lies_on(window) } else { words };
         // One close-up may be there already.
         if name == "click" && (!words.is_empty() && seen.aims() || toggled) && done.as_array().is_some_and(|d| d.len() < 3) { done = self.closer(done, true, a)?; }
         if !words.is_empty() || !there.is_empty() || !toggle.is_empty() { done[1]["text"] = json!(there + &words + toggle + done[1]["text"].as_str().unwrap_or_default()); }
@@ -2189,7 +2391,7 @@ impl Computer {
                 }
                 if let (Some(before), Some(after)) = (&before, &after) { note += self.dulled(a, before, after, answered); note += self.learn(answered); } else { self.dull.2 = 0; }
                 self.after = after;
-                if name == "type" { note += &self.arrived(a, pre); }
+                if name == "type" && !done[1]["text"].as_str().is_some_and(|t| t.contains(PARTLY)) { note += &self.arrived(a, pre); }
                 done[1]["text"] = json!(note + done[1]["text"].as_str().unwrap_or_default());
                 if let Some(before) = pre.filter(|_| name == "press") { return self.keyed(done, before, &[pressed(a)]); }
                 let stuck = before.is_some() && (self.tried(a, answered) || self.dull.2 == 3);
@@ -2216,7 +2418,20 @@ impl Computer {
                 Ok((action, count, note))
             }
             "move" => once(json!({ "action": "move_pointer", "target": self.point(a, "x", "y")? })),
-            "drag" => once(json!({ "action": "drag", "from": self.point(a, "x", "y")?, "to": self.point(a, "to_x", "to_y")? })),
+            "drag" => {
+                let (mut from, to) = (self.point(a, "x", "y")?, self.point(a, "to_x", "to_y")?);
+                let mut note = String::new();
+                let at = (from["point"]["x"].as_f64().unwrap_or(0.0) as i32, from["point"]["y"].as_f64().unwrap_or(0.0) as i32);
+                // With the user's own mouse it is the window at that point.
+                let window = match &self.work { Some(w) => (!w.game && w.way != Way::Real).then_some(w.window), None => Some(root(at.0, at.1)).filter(|w| *w != 0 && !pointer::game(*w, &path_of(*w))) };
+                if let (Some(window), Some(s)) = (window, &self.seen) {
+                    if let Some((x, y)) = handle(&ask::framed(&[window]), at, (NEAR * s.scale) as i32) {
+                        (from["point"]["x"], from["point"]["y"]) = (json!(x), json!(y));
+                        note = format!("The drag began exactly on the handle of what is selected, at {:.0}, {:.0}. ", (x as f64 - s.x) / s.scale, (y as f64 - s.y) / s.scale);
+                    }
+                }
+                Ok((json!({ "action": "drag", "from": from, "to": to }), 1, note))
+            }
             "scroll" => once(json!({ "action": "scroll", "target": self.point(a, "x", "y")?, "direction": words("direction")?, "amount": a["amount"].as_u64().unwrap_or(5).clamp(1, 100) })),
             "type" => {
                 let text = words("text")?;
@@ -2256,7 +2471,25 @@ const MOVES: [&str; 8] = ["left", "right", "up", "down", "a", "d", "w", "s"];
 /// Which key a press means, and for how long.
 fn pressed(a: &Value) -> (String, u64) { (keys(a).join("+"), a["hold"].as_u64().unwrap_or(HOLD).clamp(HOLD, 10_000)) }
 
-const UNSEEN: &str = "Where you dragged, nothing looks different. It may have worked all the same, only in a color that does not show there, such as white on white: look which colors and options are set, and which color fills and which one draws lines. ";
+/// So near to a handle, in points of the picture, a drag is meant for it. Measured with a chart in Excel: 5 beside it is a miss.
+const NEAR: f64 = 9.0;
+/// The corner, or the middle of a side, of something selected that a drag from there is meant for.
+fn handle(frames: &[[i32; 4]], (x, y): (i32, i32), near: i32) -> Option<(i32, i32)> {
+    // What is hardly larger than its handles is moved, not sized.
+    frames.iter().filter(|f| f[2] - f[0] > near * 6 && f[3] - f[1] > near * 6).flat_map(|&[l, t, r, b]| {
+        let (across, down) = ((l + r) / 2, (t + b) / 2);
+        [(l, t), (across, t), (r, t), (l, down), (r, down), (l, b), (across, b), (r, b)]
+    }).filter(|p| (p.0 - x).abs() <= near && (p.1 - y).abs() <= near).min_by_key(|p| (p.0 - x).pow(2) + (p.1 - y).pow(2))
+}
+/// Names the cells something selected lies on, a few of them.
+fn under_it(cells: &[(String, String)], [right, down]: [i32; 2]) -> String {
+    if cells.is_empty() { return String::new(); }
+    let some: Vec<String> = cells.iter().take(4).map(|(n, v)| format!("{n} ({})", v.chars().take(24).collect::<String>())).collect();
+    let more = if cells.len() > some.len() { format!(" and {} more", cells.len() - some.len()) } else { String::new() };
+    let way = if right <= down { format!("{right} pixels to the right") } else { format!("{down} pixels down") };
+    format!("NOT CLEAR: what is selected hides cells that hold something: {}{more}. Unless the user wants them hidden, this is not done yet. Moved {way}, it leaves all of them free: drag it by an empty place inside it, not by a handle. ", some.join(", "))
+}
+const UNSEEN: &str = "Where you dragged, nothing looks different. It may have worked all the same, only in a color that does not show there, such as white on white: look which colors and options are set, and which color fills and which one draws lines. Something can be sized only while it is selected and shows its handles: click it first, then drag a corner. ";
 /// Whether a drag left nothing to be seen between its two points, in pictures of 960 x 540.
 fn blank(d: &Value, (wide, high): (f64, f64), before: &[u8], after: &[u8]) -> bool {
     let at = |x: &str, y: &str| Some(((d[x].as_f64()? * 960.0 / wide) as usize, (d[y].as_f64()? * 540.0 / high) as usize));
@@ -2318,7 +2551,7 @@ fn tools() -> Value {
     });
     json!([
         tool("see", "Looks at the user's real screen.", json!({ "screen": { "type": "integer", "description": "1 is the main screen. Left out: what you looked at last, a screen or your window." } }), &[]),
-        tool("work_in", "Gives you one open window to work in by yourself, with a mouse of your own, also when it is behind others. The user goes on using their mouse and keyboard meanwhile. Call this first for any job in one app or game. Pictures and points are then of that window alone. You are not bound to it: when the user means the PC, another program or what lies around the window, leave with see and a screen number, or go on in another window with work_in or window.", json!({ "window": { "type": "string", "description": "Part of the window's title" } }), &["window"]),
+        tool("work_in", "Gives you one open window to work in by yourself, with a mouse of your own, also when it is behind others. The user goes on using their mouse and keyboard meanwhile. Call this first for any job in one app or game. Pictures and points are then of that window alone. You are not bound to it: when the user means the PC, another program or what lies around the window, leave with see and a screen number, or go on in another window with work_in or window. If the user has switched your own mouse off, it brings the window to the front instead, and you use the screen and their mouse.", json!({ "window": { "type": "string", "description": "Part of the window's title" } }), &["window"]),
         tool("window", "Opens a program by its name if it is not open, and moves, sizes or maximizes its window on any screen or brings it to the front, without the user's mouse. This is the way whenever the user speaks of the window itself, for example that it is hidden behind another or should fill the screen. \"Tephra\" is this app itself, not Claude or another window with that word in its title. You then work in that window, as after work_in.", json!({ "window": { "type": "string", "description": "The program's name, or part of the window's title" }, "screen": { "type": "integer", "description": "The screen it goes to" }, "x": { "type": "number", "description": "Its left edge, in pixels of a picture of that screen. Left out: in the middle" }, "y": { "type": "number", "description": "Its top edge, likewise" }, "width": { "type": "number" }, "height": { "type": "number" }, "front": { "type": "boolean", "description": "True to bring it in front of all others, when the user wants to see it" }, "maximize": { "type": "boolean", "description": "True to let it fill the screen" }, "minimize": { "type": "boolean", "description": "True to put it away into the taskbar" } }), &["window"]),
         tool("click", "Clicks a point on the user's real screen.", json!({ "what": { "type": "string", "description": "What is at that point, in a few words. The user is asked with it" }, "x": x, "y": y, "button": { "type": "string", "enum": ["left", "right", "middle"] }, "count": { "type": "integer", "description": "2 for a double click" }, "hold": { "type": "integer", "description": "Milliseconds to keep the button down, up to 10000, for buttons that count on while they are held" }, "remember": { "type": "string", "description": "A name for this button, such as OK, if it will come back. wait_and_press then presses it by itself" } }), &["what", "x", "y"]),
         tool("wait", &format!("Waits until something visibly changes in the window in front, such as a message that opens. Ends after 3 seconds without anything new, and movement that goes on all the time is not new. {LONG}"), json!({ "seconds": seconds, "through": { "type": "boolean", "description": "True to wait longer although nothing new shows: 5 seconds, or with more than 30 seconds the whole time, for example for an install or a download" } }), &["seconds"]),
@@ -2421,6 +2654,47 @@ pub fn serve(folder: PathBuf) {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn a_shortcut_for_the_whole_program_is_known() {
+        assert!(whole(&json!(["ctrl", "s"])) && whole(&json!(["ctrl", "shift", "l"])));
+        for k in [json!(["ctrl", "v"]), json!(["ctrl", "a"]), json!(["ctrl", "home"]), json!(["alt", "f1"]), json!(["shift", "s"]), json!([])] { assert!(!whole(&k), "{k}"); }
+    }
+    /// As Office does it: the dialog is owned by a window that is never seen, and not by the one it lies over.
+    #[test]
+    fn a_dialog_with_an_unseen_owner_belongs_to_the_window_behind_it() {
+        use windows_sys::Win32::UI::WindowsAndMessaging::*;
+        let _turn = crate::windows_of_a_test();
+        let (tell, told) = std::sync::mpsc::channel();
+        std::thread::spawn(move || unsafe {
+            let wide = |s: &str| s.encode_utf16().chain([0]).collect::<Vec<u16>>();
+            let none = std::ptr::null_mut();
+            let make = |style: u32, x: i32, size: i32, owner: HWND| { let w = CreateWindowExW(WS_EX_NOACTIVATE, wide("STATIC").as_ptr(), wide("dialogs").as_ptr(), WS_POPUP | style, x, 100, size, size, owner, none, none, std::ptr::null()); w };
+            let (sheet, unseen) = (make(0, -3000, 400, none), make(0, -3000, 400, none));
+            ShowWindow(sheet, SW_SHOWNOACTIVATE);
+            let dialog = make(WS_CAPTION, -2900, 150, unseen);
+            ShowWindow(dialog, SW_SHOWNOACTIVATE);
+            tell.send((sheet as usize, unseen as usize, dialog as usize)).unwrap();
+            let mut m = std::mem::zeroed();
+            while GetMessageW(&mut m, none, 0, 0) > 0 { TranslateMessage(&m); DispatchMessageW(&m); }
+        });
+        let (sheet, unseen, dialog) = told.recv().unwrap();
+        assert!(!belongs(dialog, sheet) && belongs(dialog, unseen));
+        assert_eq!(popups(sheet), [dialog]);
+        assert!(popups(dialog).is_empty(), "the window behind is no dialog of it");
+    }
+    #[test]
+    fn a_drag_beside_a_handle_is_meant_for_it() {
+        let chart = [1303, 721, 2024, 1155];
+        assert_eq!(handle(&[chart], (2036, 716), 21), Some((2024, 721)), "the miss of 2026-12-30");
+        assert_eq!(handle(&[chart], (1660, 1150), 21), Some((1663, 1155)), "the middle of a side");
+        assert_eq!(handle(&[chart], (1700, 900), 21), None, "inside it, which moves it");
+        assert_eq!(handle(&[chart], (2060, 700), 21), None, "too far away");
+        assert_eq!(handle(&[[100, 100, 180, 128]], (178, 126), 21), None, "too small to tell");
+        assert_eq!(handle(&[], (0, 0), 21), None);
+        assert_eq!(super::under_it(&[], [0, 0]), "");
+        let cells: Vec<(String, String)> = (8..14).map(|n| (format!("B{n}"), n.to_string())).collect();
+        assert!(super::under_it(&cells, [44, 190]).contains("B8 (8), B9 (9), B10 (10), B11 (11) and 2 more. Unless") && super::under_it(&cells, [44, 190]).contains("44 pixels to the right"));
+    }
+    #[test]
     fn a_stroke_that_cannot_be_seen_is_told() {
         let (paper, d) = (vec![255u8; 960 * 540 * 4], json!({ "x": 200, "y": 200, "to_x": 600, "to_y": 500 }));
         let with = |x0: usize, y0: usize, n: usize| { let mut p = paper.clone(); for y in y0..y0 + n { for x in x0..x0 + n { p[(y * 960 + x) * 4] = 0; } } p };
@@ -2500,6 +2774,93 @@ mod tests {
         let told = SystemTime::now();
         assert!(!unread(None, told) && !unread(Some(told - Duration::from_secs(1)), told));
         assert!(unread(Some(told + Duration::from_millis(5)), told));
+    }
+    #[test]
+    fn a_message_holds_the_hands_until_it_was_read() {
+        use super::{heard, spoken, waiting, were_read};
+        let folder = std::env::temp_dir().join(format!("tephra-heard-{}", std::process::id())).join("v");
+        fs::create_dir_all(&folder).unwrap();
+        let held = || { sleep(Duration::from_millis(30)); unread(spoke(&folder), heard(&folder).unwrap_or(SystemTime::UNIX_EPOCH)) };
+        let say = |words: &str, moment: &str| { sleep(Duration::from_millis(30)); spoken(&folder, "a", words, moment).unwrap(); };
+        let ids = || waiting("a").into_iter().map(|w| w.0).collect::<Vec<_>>();
+        say("one", "before");
+        say("two", "before");
+        assert!(held() && waiting("b").is_empty());
+        // The first was read, the second still waits.
+        were_read(&ids()[..1]);
+        assert!(held());
+        were_read(&ids());
+        assert!(!held());
+        // Handed over only once it was read: nothing new.
+        say("two", "after");
+        assert!(!held());
+        // One that could not be handed over holds nothing up, nor does one from before a new turn.
+        say("three", "before");
+        assert!(held());
+        say("three", "never");
+        assert!(!held());
+        say("four", "before");
+        say("", "never");
+        assert!(!held() && ids().is_empty());
+        fs::remove_dir_all(folder.parent().unwrap()).unwrap();
+    }
+    #[test]
+    fn a_window_is_known_by_the_name_of_its_program() {
+        use super::fits_app;
+        for (title, program, words, rank) in [
+            ("github-traffic-20261230.csv - Excel", "excel.exe", "excel", Some(1)),
+            ("github-traffic-20261230.csv - Excel", "excel.exe", "microsoft excel", Some(1)),
+            ("Home - File Explorer", "explorer.exe", "file explorer", Some(1)),
+            ("Untitled - Paint", "mspaint.exe", "ms paint", Some(1)),
+            ("Untitled - Paint", "mspaint.exe", "mspaint", Some(1)),
+            ("Muse-Resume.docx  -  Compatibility Mode - Word", "winword.exe", "microsoft word", Some(1)),
+            ("Calculator", "applicationframehost.exe", "calculator", Some(0)),
+            ("Balatro 1.0", "love.exe", "balatro", Some(2)),
+            ("News - Google Chrome", "chrome.exe", "google chrome", Some(1)),
+            ("News - Personal - Microsoft\u{200b} Edge", "msedge.exe", "microsoft edge", Some(1)),
+            // A page about a program is not the program, however it is asked for.
+            ("Microsoft Excel Tutorial - Google Chrome", "chrome.exe", "excel", None),
+            ("Microsoft Excel Tutorial - Google Chrome", "chrome.exe", "microsoft excel", None),
+            ("Excel Tutorial - Microsoft\u{200b} Edge", "msedge.exe", "excel", None),
+            ("Excel \u{2014} Mozilla Firefox", "firefox.exe", "excel", None),
+            ("Program Manager", "", "explorer", None),
+            ("Phone list", "msedge.exe", "edge", Some(3)),
+            ("Phone list", "msedge.exe", "microsoft edge", Some(3)),
+            ("Phone list", "msedge.exe", "chrome", None),
+            ("Anything", "x.exe", "", None),
+        ] { assert_eq!(fits_app(title, program, words), rank, "{words} in {title}"); }
+    }
+    #[test]
+    fn a_text_cut_short_says_where_it_ends() {
+        use super::{cut_short, PARTLY};
+        let said = cut_short("Dear Anna,\r\nthank you", 15, false);
+        assert!(said.starts_with(PARTLY) && said.contains("15 of 20 characters") && said.contains("Anna,\\nthan\""), "{said}");
+        assert!(!cut_short("abc", 0, false).contains("emptied") && cut_short("abc", 0, true).contains("emptied"));
+    }
+    #[test]
+    fn outcome_surfaces_root_error_over_not_run() {
+        use super::{outcome_error, Fault, json};
+        let mixed = json!({
+            "results": [
+                { "execution": { "status": "not_run" } },
+                { "execution": { "status": "refused" }, "error": { "message": "focus lost" } }
+            ]
+        });
+        assert_eq!(outcome_error(&mixed), Some(Fault::Refused("focus lost (refused)".into())));
+        let bare = json!({
+            "results": [{ "execution": { "status": "not_run" } }]
+        });
+        assert_eq!(outcome_error(&bare), Some(Fault::Refused("the target ignored or skipped the action (not_run)".into())));
+        let partly = json!({
+            "results": [{ "execution": { "status": "dispatched" } }, { "execution": { "status": "not_run" } }]
+        });
+        assert_eq!(outcome_error(&partly), Some(Fault::Broken("the target ignored or skipped the action (not_run)".into())));
+        let after = json!({ "results": [{ "execution": { "status": "dispatched" } }, { "execution": { "status": "refused" } }] });
+        assert!(matches!(outcome_error(&after), Some(Fault::Broken(_))));
+        let ok = json!({
+            "results": [{ "execution": { "status": "dispatched" } }]
+        });
+        assert_eq!(outcome_error(&ok), None);
     }
     #[test]
     fn an_action_says_where_it_goes() {

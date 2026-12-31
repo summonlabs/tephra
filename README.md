@@ -22,7 +22,7 @@ read everything after that again, and a long session can take minutes. Tephra is
 - **It updates with care.** A new Codex is tried on your own model first. Tephra switches only if it passes.
 - **It listens.** Press Ctrl+M or Ctrl+D and talk. Speech becomes text on your PC, on the processor, so the GPU stays with Basalt.
 - **It works hands-free.** Press Ctrl+H and just talk: each message is sent when you pause.
-- **It has a mouse of its own.** The model works in one window while you go on using your PC, or shares the window in front with you if you turn that on.
+- **It can have a mouse of its own.** Turn it on in Settings, and the model works in one window while you go on using your PC, or shares the window in front with you if you turn that on too.
   You keep your mouse, your keyboard and the window in front, its window can be behind others or minimized, and your own input always wins.
 - **It has full computer use**, thanks to [NVIDIA NOCA](https://github.com/NVIDIA/NOCA). Press Ctrl+U, and the model sees your
   screen and uses the mouse and keyboard.
@@ -136,7 +136,7 @@ Talk while the model works, too. Your words reach it together with a fresh pictu
 
 You can also talk to Tephra itself: "start a new chat", "open my budget chat", "call this one Trading", "put the numbers in the middle right". The model starts, opens and names chats and changes a few settings: chat detail, thinking, the on-screen numbers and chat, the speech model, when a chat is summed up, and the context length, which Basalt takes at its next start. Each change shows above the message box with **Undo**. Full access, administrator rights, sharing your mouse, linking phones and deleting chats stay in your hands.
 
-By default Tephra downloads [Cohere Transcribe 2 Nano](https://huggingface.co/CohereLabs/cohere-transcribe-2.0-nano) (528 MB, fastest) once, with [Cohere Transcribe 2](https://huggingface.co/CohereLabs/cohere-transcribe-2.0) as `Q5_K_M` (1.66 GB) or `Q8_0` (2.35 GB), or any local [transcribe.cpp](https://github.com/handy-computer/transcribe.cpp) `.gguf` or `whisper.cpp` `.bin` model selectable right when you first click the mic or under **Settings → Voice**. It writes 14 languages (using the one Windows is set to), stays warm while you talk, and unloads when you stop so the GPU stays free for Basalt.
+By default Tephra downloads [Cohere Transcribe 2](https://huggingface.co/CohereLabs/cohere-transcribe-2.0) as `Q5_K_M` (1.66 GB, the best overall pick) once, with [Cohere Transcribe 2 Nano](https://huggingface.co/CohereLabs/cohere-transcribe-2.0-nano) (528 MB, fastest) or the full `Q8_0` (2.35 GB), or any local [transcribe.cpp](https://github.com/handy-computer/transcribe.cpp) `.gguf` or `whisper.cpp` `.bin` model selectable right when you first click the mic or under **Settings → Voice**. It writes 14 languages (using the one Windows is set to), stays warm while you talk, and unloads when you stop so the GPU stays free for Basalt.
 
 Names the speech model does not know, such as those of your windows and of what the chat is about, are put right by their sound.
 
@@ -146,7 +146,7 @@ Tephra listens to the microphone that is the default input in Windows. Nano is t
 
 ## Two mice, one PC
 
-The model can work in one window with a mouse of its own, while you do something else with yours. Tell it to play a game or use an
+The model uses your mouse at first. Turn on **A mouse of its own** under **Settings > Use this PC**, and it can work in one window with that, while you do something else with yours. Tell it to play a game or use an
 app, and it takes that window and leaves the rest of your PC to you. It never moves your
 mouse unless you turn on **Share my mouse**. The taskbar, the Start menu and the desktop stay yours. There is no
 virtual machine.
@@ -197,8 +197,8 @@ script it starts. If it clicks, types, takes a picture of the screen or reads te
 refuses it and ends the model's turn. Such scripts meander: the model writes one, it breaks, it writes another, and minutes
 go by without the job getting done. NVIDIA's controller already does the job.
 
-It is off until you turn it on. The switch works at once, also while the model is working. In Ask first, Tephra asks before each click and key press; in Auto and Full it does not, and
-the model can then use any app. For apps that run as administrator, turn on Run as administrator in Settings; the commands
+It is off until you turn it on. The switch works at once, also while the model is working. In Auto, the default, and in Full, Tephra does not ask before clicks and key presses, and
+the model can then use any app. Choose Ask first, and it asks before each one. For apps that run as administrator, turn on Run as administrator in Settings; the commands
 the model runs then get those rights too.
 
 The pictures show a real session with
@@ -212,7 +212,7 @@ on an RTX 5090.
 | Shortcuts | Ctrl+D dictate, Ctrl+H hands-free, Ctrl+U use this PC, Ctrl+B hide or show the sidebar, Ctrl+E File Explorer, Ctrl+F find, Alt+Up and Alt+Down jump between messages, Up earlier messages, Ctrl+N new session, Ctrl+, settings |
 | Commands | Type `/` in an empty message box: `/compact`, `/new`, `/pc`, `/numbers`, `/effort`, `/mode`, `/fork`, `/rename`, `/context`, `/export`. Tephra does them itself, so they never reach the model |
 | Projects | A project is a real folder. Drag it by its name to order the list, or click the pencil to rename it, here and on the PC. If you rename it in Windows, its chats ask before they use the new name |
-| Permissions | Ask first, Auto (works in the folder without asking) or Full |
+| Permissions | Auto (works in the folder without asking, the default), Ask first or Full |
 | While it works | Enter steers it, Tab queues a message for after, Esc stops it |
 | Chat view | From answers only to every step, in Settings |
 | At launch | The start page, or the last chat, in Settings |

@@ -59,7 +59,7 @@ export const DEFAULTS = {
   /** Opens the session used last instead of the start screen. */
   reopen: false,
   /** The model's own mouse: whether it has one, and how its cursor looks. Without a name it has no tag. */
-  pointer: { own: true, show: true, color: "#ff6a2b", outline: "#ffffff", name: "Tephra", size: 100, games: false,
+  pointer: { own: false, show: true, color: "#ff6a2b", outline: "#ffffff", name: "Tephra", size: 100, games: false,
     /** Whether it goes on in a window that is minimized. */
     unseen: true,
     /** Whether it may move the user's own mouse: in a window both use, and for programs that take nothing else. */

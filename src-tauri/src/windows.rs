@@ -3,6 +3,11 @@ use std::path::{Path, PathBuf};
 use std::{fs, thread::sleep, time::Duration};
 use windows_sys::Win32::UI::{Shell::ShellExecuteW, WindowsAndMessaging::*};
 
+/// Strips a leading vendor prefix ("microsoft " or "ms ") when non-empty remainder exists.
+pub fn strip_vendor(words: &str) -> &str {
+    words.strip_prefix("microsoft ").or_else(|| words.strip_prefix("ms ")).filter(|s| !s.is_empty()).unwrap_or(words)
+}
+
 /// The shortcut in the Start menu that fits best: the one named just so, else the shortest name with these words in it.
 pub fn shortcut(folders: &[PathBuf], words: &str) -> Option<PathBuf> {
     fn walk(folder: &Path, deep: usize, found: &mut Vec<PathBuf>) {
@@ -14,8 +19,41 @@ pub fn shortcut(folders: &[PathBuf], words: &str) -> Option<PathBuf> {
     let mut all = vec![];
     for f in folders { walk(f, 4, &mut all); }
     let name = |p: &PathBuf| p.file_stem().unwrap_or_default().to_string_lossy().to_lowercase();
-    all.retain(|p| { let n = name(p); n.contains(words) && !n.contains("uninstall") });
-    all.into_iter().min_by_key(|p| { let n = name(p); (n != words, n.len()) })
+    let pick = |q: &str| {
+        all.iter()
+            .filter(|p| { let n = name(p); n.contains(q) && !n.contains("uninstall") })
+            .min_by_key(|p| { let n = name(p); (n != q, n.len()) })
+            .cloned()
+    };
+    let lower = words.trim().to_lowercase();
+    let short = strip_vendor(&lower);
+    pick(&lower).or_else(|| (short != lower).then(|| pick(short)).flatten())
+}
+/// Finds an app in what `start_apps` lists: by its whole name, or else by a part of it.
+pub fn match_start_app(listing: &str, words: &str, whole: bool) -> Option<(String, String)> {
+    let lower = words.trim().to_lowercase();
+    let short = strip_vendor(&lower);
+    if short.is_empty() { return None; }
+    listing.lines().filter_map(|l| l.split_once('\t')).map(|(name, id)| (name.trim(), id.trim())).filter_map(|(name, id)| {
+        let n = name.to_lowercase();
+        let fits = if whole { strip_vendor(&n) == short } else { n.contains(short) };
+        (fits && !id.is_empty() && !n.contains("uninstall")).then(|| ((n != lower, !n.starts_with(short), n.len()), (name.to_string(), id.to_string())))
+    }).min_by_key(|(order, _)| *order).map(|(_, app)| app)
+}
+/// All apps of the Start menu, one `Name\tAppID` on a line. Those from the Store have no shortcut there.
+pub fn start_apps() -> String {
+    use std::os::windows::process::CommandExt;
+    const NO_WINDOW: u32 = 0x0800_0000;
+    std::process::Command::new("powershell.exe")
+        .creation_flags(NO_WINDOW)
+        .args(["-NoProfile", "-NonInteractive", "-Command", "[Console]::OutputEncoding = [Text.Encoding]::UTF8; Get-StartApps | ForEach-Object { \"$($_.Name)`t$($_.AppID)\" }"])
+        .output().map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default()
+}
+/// Launches a Store/MSIX app by its `shell:AppsFolder` AppID.
+pub fn open_app(app_id: &str) -> bool {
+    let wide = |s: &str| s.encode_utf16().chain([0]).collect::<Vec<u16>>();
+    let (what, verb) = (wide(&format!("shell:AppsFolder\\{app_id}")), wide("open"));
+    unsafe { ShellExecuteW(std::ptr::null_mut(), verb.as_ptr(), what.as_ptr(), std::ptr::null(), std::ptr::null(), SW_SHOWNOACTIVATE) as isize > 32 }
 }
 pub fn start_menu() -> Vec<PathBuf> {
     ["APPDATA", "ProgramData"].iter().filter_map(std::env::var_os).map(|f| PathBuf::from(f).join("Microsoft/Windows/Start Menu/Programs")).collect()
@@ -51,11 +89,17 @@ pub fn put(window: usize, [x, y, wide, high]: [i32; 4]) {
         for _ in 0..2 { SetWindowPos(window as _, std::ptr::null_mut(), x, y, wide, high, SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS); sleep(Duration::from_millis(350)); }
     }
 }
-/// Fills the screen the window is on. It comes to the front with that.
-pub fn fill(window: usize) {
+/// Fills the screen the window is on. It comes to the front with that. Returns whether it is now maximized.
+pub fn fill(window: usize) -> bool {
     unsafe { ShowWindowAsync(window as _, SW_MAXIMIZE); }
-    for _ in 0..40 { if unsafe { IsZoomed(window as _) } != 0 { break; } sleep(Duration::from_millis(50)); }
-    sleep(Duration::from_millis(350));
+    for _ in 0..30 { if unsafe { IsZoomed(window as _) } != 0 { break; } sleep(Duration::from_millis(50)); }
+    if unsafe { IsZoomed(window as _) } == 0 {
+        unsafe { PostMessageW(window as _, WM_SYSCOMMAND, SC_MAXIMIZE as usize, 0); }
+        for _ in 0..20 { if unsafe { IsZoomed(window as _) } != 0 { break; } sleep(Duration::from_millis(50)); }
+    }
+    let zoomed = unsafe { IsZoomed(window as _) } != 0;
+    if zoomed { sleep(Duration::from_millis(350)); }
+    zoomed
 }
 /// How a screen lies to the main one, in words.
 pub fn lies(main: [i32; 4], s: [i32; 4]) -> String {
@@ -91,9 +135,18 @@ mod tests {
     fn the_right_shortcut_is_found() {
         let dir = std::env::temp_dir().join(format!("tephra-start-{}", std::process::id()));
         fs::create_dir_all(dir.join("Steam")).unwrap();
-        for f in ["Steam/Balatro.url", "Steam/Balatro Soundtrack.url", "Uninstall Balatro.lnk", "Paint.lnk", "Balatro notes.txt"] { fs::write(dir.join(f), "").unwrap(); }
+        for f in ["Steam/Balatro.url", "Steam/Balatro Soundtrack.url", "Uninstall Balatro.lnk", "Paint.lnk", "Excel.lnk", "Balatro notes.txt"] { fs::write(dir.join(f), "").unwrap(); }
         let found = |w: &str| shortcut(&[dir.clone()], w).map(|p| p.file_name().unwrap().to_string_lossy().into_owned());
-        assert_eq!((found("balatro"), found("sound"), found("excel")), (Some("Balatro.url".into()), Some("Balatro Soundtrack.url".into()), None));
+        assert_eq!((found("balatro"), found("sound"), found("microsoft excel"), found("missing")), (Some("Balatro.url".into()), Some("Balatro Soundtrack.url".into()), Some("Excel.lnk".into()), None));
         fs::remove_dir_all(dir).unwrap();
+    }
+    #[test]
+    fn a_store_app_is_found_by_its_name() {
+        let listing = "Paint\tMicrosoft.Paint_8wekyb3d8bbwe!App\r\nUninstall Paint\tOther.Uninstall!App\r\nPaint Shop\tShop!App\r\nCalculator\tMicrosoft.WindowsCalculator_8wekyb3d8bbwe!App\r\n";
+        let found = |w: &str, whole: bool| match_start_app(listing, w, whole).map(|a| a.0);
+        for w in ["paint", "ms paint", "Microsoft Paint"] { assert_eq!(found(w, true).as_deref(), Some("Paint")); }
+        assert_eq!((found("shop", true), found("shop", false).as_deref()), (None, Some("Paint Shop")));
+        // What stands only in the ID is no name.
+        for w in ["microsoft.", "app", "uninstall", ""] { assert_eq!(found(w, false), None); }
     }
 }

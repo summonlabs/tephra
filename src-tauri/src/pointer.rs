@@ -27,7 +27,7 @@ pub struct Choice {
     pub border: bool,
 }
 impl Default for Choice {
-    fn default() -> Self { Choice { own: true, show: true, color: "#ff6a2b".into(), outline: "#ffffff".into(), name: "Tephra".into(), size: 100, games: false, recorded: false, unseen: true, share: false, careful: true, border: true } }
+    fn default() -> Self { Choice { own: false, show: true, color: "#ff6a2b".into(), outline: "#ffffff".into(), name: "Tephra".into(), size: 100, games: false, recorded: false, unseen: true, share: false, careful: true, border: true } }
 }
 pub fn file(folder: &Path) -> PathBuf { folder.with_file_name("pointer.json") }
 pub fn choice(folder: &Path) -> Choice { std::fs::read(file(folder)).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default() }
@@ -200,7 +200,7 @@ mod tests {
     #[test]
     fn the_settings_may_be_half_there() {
         let c: Choice = serde_json::from_str(r##"{"color":"#00aaff","name":""}"##).unwrap();
-        assert!(c.own && c.show && !c.share && !c.games && c.color == "#00aaff" && c.name.is_empty() && c.size == 100);
+        assert!(!c.own && c.show && !c.share && !c.games && c.color == "#00aaff" && c.name.is_empty() && c.size == 100);
         assert_eq!((color("#00aaff"), color("nonsense")), ([0, 170, 255], [255, 106, 43]));
     }
 
