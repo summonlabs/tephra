@@ -63,7 +63,7 @@ pub struct VoiceInfo {
     offer_size: u64,
 }
 
-fn voice_dir(app: &AppHandle) -> Result<PathBuf, String> {
+pub fn voice_dir(app: &AppHandle) -> Result<PathBuf, String> {
     Ok(app.path().app_local_data_dir().map_err(|e| e.to_string())?.join("voice"))
 }
 
@@ -300,6 +300,23 @@ mod tests {
     }
 
     /// Times each installed model: TEPHRA_VOICE is the folder of the models, TEPHRA_SOUND a 16-bit mono WAV of 16,000 samples a second.
+    /// What each model writes for the sounds in a folder. For finding out what it makes of a breath or a click.
+    #[test]
+    #[ignore]
+    fn what_is_written_for_each_sound() {
+        let (dir, sounds) = (std::env::var("TEPHRA_VOICE").unwrap(), std::env::var("TEPHRA_SOUNDS").unwrap());
+        let mut files: Vec<_> = fs::read_dir(sounds).unwrap().flatten().map(|f| f.path()).filter(|p| p.extension().is_some_and(|e| e == "wav")).collect();
+        files.sort();
+        for b in BUILTINS.iter().filter(|b| Path::new(&dir).join(b.name).is_file()) {
+            let model = Model::load(Path::new(&dir).join(b.name)).unwrap();
+            for f in &files {
+                let sound: Vec<f32> = fs::read(f).unwrap()[44..].chunks_exact(2).map(|b| i16::from_le_bytes([b[0], b[1]]) as f32 / 32768.0).collect();
+                let options = RunOptions { language: Some("en".into()), ..Default::default() };
+                let said = model.session().and_then(|mut s| s.run(&sound, &options)).unwrap();
+                println!("SAID {} | {} | {}", b.id, f.file_stem().unwrap().to_string_lossy(), said.text.trim());
+            }
+        }
+    }
     #[test]
     #[ignore]
     fn how_fast_each_model_is() {

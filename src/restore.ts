@@ -1,4 +1,4 @@
-// Puts the settings back to how they were when Tephra was first opened. The chats stay, and so does their order.
+// Puts the settings back to how they were when Tephra was first opened. The chats stay, and so do their order and the scheduled tasks.
 import { invoke, WEB } from "./bridge";
 import { again } from "./remote";
 import { change, DEFAULTS, OWN } from "./settings";
@@ -10,7 +10,7 @@ export async function restore() {
   // Another device has only its own look to put back.
   if (WEB) return void change(Object.fromEntries(OWN.map((k) => [k, DEFAULTS[k]])) as any);
   if (!idle()) throw "Wait until the current work is finished, or stop it.";
-  const { pinned, archived, order, folders, moved, ids, ...first } = copy(DEFAULTS);
+  const { pinned, archived, order, folders, moved, ids, tasks, ...first } = copy(DEFAULTS);
   change(first);
   choose("mode", "auto");
   choose("effort", currentModel()?.reasoning?.default_effort ?? "");

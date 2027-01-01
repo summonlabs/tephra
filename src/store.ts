@@ -2,12 +2,16 @@ import { far, here, invoke, WEB } from "./bridge";
 import { batch, createSignal } from "solid-js";
 import { createStore, produce } from "solid-js/store";
 import { CHECKER, checkPrompt, fixPrompt, readVerdict, VERDICT, type Verdict } from "./checker";
-import { plainCommand } from "./command";
+import { atEase, beAlone, beganAlone, handless, harmless, holdUp, inside, isAlone, join, noMore, runner, stays } from "./alone";
+import { describe, plainCommand } from "./command";
 import * as engine from "./engine";
 import { save as pickPlace } from "@tauri-apps/plugin-dialog";
 import { notify } from "./notify";
 import { onScreen } from "./computer";
 import { isThere, lookAt, remember, where } from "./folders";
+import { isOpen, jobAfter, type Point } from "./plan";
+import { heardDone } from "./lessons";
+import { kept, refreshKept } from "./kept";
 import { change, compactLimit, settings } from "./settings";
 import { say } from "./speak";
 
@@ -20,12 +24,16 @@ export type Approval = { id: number | string; kind: "command" | "file" | "comput
 export type Queued = { id: number; text: string; images: string[] };
 export type Session = {
   id: string; title: string; cwd: string; updated: number; loaded: boolean;
-  turn: string | null; items: Item[]; plan: { step: string; status: string }[];
+  turn: string | null; items: Item[]; plan: Point[];
   tokens: number; window: number; error: string; checking: boolean; queue: Queued[]; checkTokens: number;
   /** Replaced by a session that went back a step, and kept only until that one gets a message. */
   hidden?: boolean;
   /** When the work under way began, for the clock while no step has told its own time. */
   began?: number;
+  /** The job its list belongs to. It stays the same over messages, summaries and restarts, until the list is done or dropped. */
+  job?: string;
+  /** Basalt or Codex broke off the work on the list, not the user. And that it goes on by itself in a moment (jobs.ts). */
+  broke?: boolean; goesOn?: boolean;
   /** Its folder is gone, and where that is now, if it only got another name. */
   missing?: { now: string | null } | null;
 };
@@ -128,15 +136,19 @@ function putItem(thread: string, raw: Item) {
   }));
 }
 
+/** What a session is without its engine. A job that was cut off is not one that the user stopped. */
+const cutOff = (s: Session) => ({ turn: null, loaded: false, ...(s.turn && isOpen(s.plan) ? { broke: true } : {}) });
+
 function onEvent(method: string, p: any, id?: number | string) {
   if (id !== undefined) return onRequest(method, p, id);
   if (method === "tephra/engineStopped") {
     reading = false;
     set({ phase: "stopped", message: "Codex stopped. Reconnecting…", approvals: [] });
-    for (const s of Object.values(state.sessions)) set("sessions", s.id, { turn: null, loaded: false });
+    for (const s of Object.values(state.sessions)) set("sessions", s.id, cutOff(s));
     for (const c of checks.values()) c.done("");
     return void setTimeout(connect, 1500);
   }
+  if (method === "tephra/kept") return void refreshKept();
   if (method === "serverRequest/resolved") return set("approvals", (a) => a.filter((x) => x.id !== p.requestId));
   if (method === "mcpServer/startupStatus/updated" && p.name === "computer") {
     if (p.status === "starting") starting.add(p.threadId);
@@ -164,7 +176,7 @@ function onEvent(method: string, p: any, id?: number | string) {
   if (!t || !state.sessions[t]) return;
   switch (method) {
     case "turn/started":
-      return set("sessions", t, { turn: p.turn.id, error: "", plan: [], began: Date.now() });
+      return set("sessions", t, (s) => ({ turn: p.turn.id, error: "", plan: isOpen(s.plan) ? s.plan : [], broke: false, goesOn: false, began: Date.now() }));
     case "turn/completed":
       flush();
       set("sessions", t, { turn: null, updated: Date.now() / 1000, error: p.turn.error ? sentence(p.turn.error) : "" });
@@ -172,6 +184,7 @@ function onEvent(method: string, p: any, id?: number | string) {
       // What was added to the work but not read before it ended never reached the model.
       if (p.turn.status !== "completed") set("sessions", t, "items", (i) => !!i.local && !!i.steers, { local: false, failed: true });
       if (compacting.delete(t)) return drain(t);
+      if (p.turn.status === "failed" && isOpen(state.sessions[t].plan)) set("sessions", t, "broke", true);
       if (p.turn.status !== "completed" && compactLater.delete(t)) compactNowHere(t);
       if (p.turn.status === "completed") check(t).then((settled) => {
         if (!settled || !state.sessions[t]) return;
@@ -198,7 +211,8 @@ function onEvent(method: string, p: any, id?: number | string) {
     case "item/fileChange/patchUpdated":
       return set("sessions", t, "items", (i) => i.id === p.itemId, "changes", p.changes);
     case "turn/plan/updated":
-      return set("sessions", t, "plan", p.plan);
+      set("sessions", t, (s) => ({ plan: p.plan, job: jobAfter(s, p.plan, p.turnId) }));
+      return void invoke("job_keep", { id: t, job: state.sessions[t].job, plan: p.plan }).catch((e) => console.warn(e));
     case "thread/tokenUsage/updated":
       return set("sessions", t, { tokens: p.tokenUsage.last.totalTokens, window: p.tokenUsage.modelContextWindow ?? 0 });
     case "thread/name/updated":
@@ -209,9 +223,11 @@ function onEvent(method: string, p: any, id?: number | string) {
 }
 
 function finished(id: string) {
-  const { items, title } = state.sessions[id];
+  // The schedule tells how a task of its own went.
+  if (isAlone(id)) return;
+  const { items, title, plan } = state.sessions[id];
   const lastCheck = items.findLast((i) => i.type === "check");
-  const unfinished = lastCheck?.status === "incomplete" && items.at(-1) === lastCheck;
+  const unfinished = (lastCheck?.status === "incomplete" && items.at(-1) === lastCheck) || isOpen(plan);
   notify(id, `${unfinished ? "Not finished" : "Finished"}: ${title}`, items.findLast((i) => i.type === "agentMessage")?.text ?? "");
 }
 
@@ -219,7 +235,37 @@ function finished(id: string) {
 const trusted = new Set<string>();
 const answer = (yes: boolean) => ({ action: yes ? "accept" : "decline", content: yes ? {} : null, _meta: null });
 
+/** Nobody is there to ask. What is harmless goes on, and the rest is not done and waits in the chat. False leaves it to the user. */
+function askedAlone(method: string, p: any, id: number | string): boolean {
+  const t = p.threadId, alone = isAlone(t), folder = state.sessions[t]?.cwd;
+  const settle = (fine: boolean, what: string, yes: object, no: object) => { if (!fine) holdUp(t, what); engine.reply(id, fine ? yes : no); return true; };
+  if (method === "mcpServer/elicitation/request" && alone) {
+    const { tool_name: tool, tool_params: args = {} } = p._meta ?? {};
+    // Without an answer from the rules it waits, too.
+    const fine = p.serverName === "computer" && p._meta?.codex_approval_kind === "mcp_tool_call" ? invoke<boolean>("alone_holds", { tool, args, copies: kept().on }).then((held) => !held, () => false) : Promise.resolve(false);
+    fine.then((ok) => settle(ok, onScreen(tool ?? "", args), answer(true), answer(false)));
+    return true;
+  }
+  if (method === "item/commandExecution/requestApproval") {
+    // A reason comes with a wish for more than the folder: other places, the internet, or another try without the fence. But the model
+    // may leave it out, and then only what the command says tells where it writes.
+    const command = plainCommand(p.command ?? ""), fine = !p.reason && (p.kind ?? "command") === "command" && !p.networkApprovalContext && !!command && harmless(command, kept().on) && stays(command, p.cwd, folder);
+    return (fine || alone) && settle(fine, `${describe(command)}: ${command.replace(/\s+/g, " ").slice(0, 200)}`, { decision: "accept" }, { decision: "decline" });
+  }
+  if (method === "item/fileChange/requestApproval") {
+    const changes: any[] = state.sessions[t]?.items.find((i) => i.id === p.itemId)?.changes ?? [], gone = changes.filter((c) => c.kind?.type === "delete");
+    // Without copies for undo, a file that is there would be gone, and a new one may take the place of an old one.
+    const fine = !p.reason && !p.grantRoot && changes.length > 0 && !gone.length && kept().on && changes.every((c) => [c.path, c.kind?.move_path ?? c.move_path].every((x) => !x || inside(x, folder ?? "")));
+    return (fine || alone) && settle(fine, gone.length ? `Delete ${gone.map((c) => c.path).join(", ")}` : `Change files${changes.length ? `: ${changes.map((c) => c.path).join(", ")}` : ""}`, { decision: "accept" }, { decision: "decline" });
+  }
+  return false;
+}
+
 function onRequest(method: string, p: any, id: number | string) {
+  // A helper of a run asks from a thread of its own. It is held to the rules of the run, and shows in its chat.
+  const run = state.sessions[p.threadId] || checks.has(p.threadId) ? "" : runner();
+  if (run && state.sessions[run]?.turn) p = { ...p, threadId: run };
+  if (beganAlone(p.threadId) && askedAlone(method, p, id)) return;
   if (method === "mcpServer/elicitation/request" && p.serverName === "computer" && p._meta?.codex_approval_kind === "mcp_tool_call") {
     const { tool_name: tool, tool_params: args } = p._meta, title = state.sessions[p.threadId]?.title;
     if (title === undefined) return engine.reply(id, answer(false));
@@ -282,7 +328,7 @@ async function readChats() {
   const { list, id } = lastModels();
   await engine.start(list, id, onEvent);
   reading = true;
-  for (const s of Object.values(state.sessions)) set("sessions", s.id, { turn: null, loaded: false, checking: false });
+  for (const s of Object.values(state.sessions)) set("sessions", s.id, { ...cutOff(s), checking: false });
   set("chats", await invoke<string>("chats_root"));
   await loadSessions();
   await land();
@@ -324,7 +370,7 @@ export async function connect() {
     await engine.start(list, model.id, onEvent, null, compactLimit(model.context_length ?? 0), tools);
     localStorage.models = JSON.stringify({ list, id: model.id });
     await standGuard();
-    for (const s of Object.values(state.sessions)) set("sessions", s.id, { turn: null, loaded: false, checking: false, ...(cut ? { error: "" } : {}) });
+    for (const s of Object.values(state.sessions)) set("sessions", s.id, { ...cutOff(s), checking: false, ...(cut ? { error: "" } : {}) });
     set({ phase: "ready", message: "", models: list.data, model: model.id, approvals: [] });
     const efforts: string[] = model.reasoning?.supported_efforts ?? [];
     if (!efforts.includes(state.effort)) chooseHere("effort", model.reasoning?.default_effort ?? "");
@@ -408,20 +454,24 @@ export async function exportSession(id: string) {
 
 async function loadSessions() {
   const { data } = await engine.request("thread/list", { limit: 200, sortKey: "updated_at", sourceKinds: ["appServer", "vscode", "cli"] });
+  const jobs = await invoke<Record<string, { job: string; plan: Point[] }>>("job_lists").catch(() => ({} as Record<string, { job: string; plan: Point[] }>));
   batch(() => {
     for (const t of data)
       if (!state.sessions[t.id])
-        set("sessions", t.id, { ...blank(t.id, settings.moved[t.id] ?? t.cwd), title: t.name || firstLine(t.preview ?? "") || "New session", updated: t.updatedAt });
+        set("sessions", t.id, { ...blank(t.id, settings.moved[t.id] ?? t.cwd), title: t.name || firstLine(t.preview ?? "") || "New session", updated: t.updatedAt, ...jobs[t.id] });
   });
 }
 
 /** "never" also refuses every click. This asks for nothing but those, and onRequest then says yes. */
 const ONLY_SCREEN = { granular: { sandbox_approval: false, rules: false, skill_approval: false, request_permissions: false, mcp_elicitations: true } };
-const approvals = () => ({ approvalPolicy: state.mode === "ask" ? "on-request" : hasTools() ? ONLY_SCREEN : "never" });
-const sandbox = () => (state.mode === "full" ? "danger-full-access" : "workspace-write");
-const turnPolicy = () => ({
-  ...approvals(),
-  sandboxPolicy: state.mode === "full"
+/** With nobody there Codex asks about each command and change, and `askedAlone` answers. The mode counts for the user's own chats. */
+const approvals = (alone = false) => ({ approvalPolicy: alone ? "untrusted" : state.mode === "ask" ? "on-request" : hasTools() ? ONLY_SCREEN : "never" });
+const sandbox = (alone = false) => (state.mode === "full" && !alone ? "danger-full-access" : "workspace-write");
+/** A task has no hand on Tephra itself, or it could start a chat that is not held back. The screen is there only if it needs it. */
+const aloneTools = (screen: boolean) => ({ config: { "mcp_servers.tephra.enabled": false, ...(hasTools() && !screen ? { "mcp_servers.computer.enabled": false } : {}) } });
+const turnPolicy = (alone: boolean) => ({
+  ...approvals(alone),
+  sandboxPolicy: state.mode === "full" && !alone
     ? { type: "dangerFullAccess" }
     : { type: "workspaceWrite", writableRoots: [], networkAccess: false, excludeTmpdirEnvVar: false, excludeSlashTmp: false },
 });
@@ -446,7 +496,8 @@ export const isFix = (i: Item) => isPrompt(i) && textOf(i).startsWith(fixPrompt(
 /** True once the work is settled, so a queued message may start. */
 async function check(id: string): Promise<boolean> {
   const s = state.sessions[id];
-  if (!settings.checker) return true;
+  // The checker works without asking anybody, so it does not look over what a task did while nobody is there.
+  if (!settings.checker || isAlone(id)) return true;
   const last = s.items.findLastIndex(isPrompt);
   const asked = s.items.findLastIndex((i) => isPrompt(i) && !isFix(i));
   if (!changedSomething(s.items.slice(last + 1))) return true;
@@ -560,7 +611,10 @@ async function copyOf(id: string, part: { lastTurnId?: string; beforeTurnId?: st
   const whole = !part.lastTurnId && !part.beforeTurnId, until = Math.max(0, ...items.map((i) => i.at ?? 0));
   const moves = movesOf(id).filter((m) => whole || m.at <= until);
   if (moves.length) localStorage[`moves/${r.thread.id}`] = JSON.stringify(moves);
-  set("sessions", r.thread.id, { ...blank(r.thread.id, r.cwd ?? old.cwd), title, items: withChecks(r.thread.id, items), loaded: true });
+  // A whole copy goes on with the same list. One that ends earlier does not, as the list may tell of what came later.
+  const list = whole && isOpen(old.plan) ? { plan: old.plan.map((q) => ({ ...q })), job: old.job } : {};
+  set("sessions", r.thread.id, { ...blank(r.thread.id, r.cwd ?? old.cwd), title, items: withChecks(r.thread.id, items), loaded: true, ...list });
+  if (list.plan) invoke("job_keep", { id: r.thread.id, job: list.job ?? "", plan: list.plan }).catch(() => {});
   engine.request("thread/name/set", { threadId: r.thread.id, name: title }).catch(() => {});
   set("active", r.thread.id);
   return r.thread.id as string;
@@ -632,7 +686,8 @@ async function openHere(id: string) {
   loading.set(id, new Promise((r) => (done = r)));
   try {
     const r = reading ? await engine.request("thread/read", { threadId: id, includeTurns: true })
-      : await engine.request("thread/resume", { threadId: id, model: state.model, modelProvider: "basalt", ...approvals(), ...where(id) });
+      : await engine.request("thread/resume", { threadId: id, model: state.model, modelProvider: "basalt", ...approvals(isAlone(id)), ...(isAlone(id) ? aloneTools(!handless(id)) : {}), ...where(id) });
+    if (!isAlone(id)) noMore(id);
     set("sessions", id, { items: [...withChecks(id, itemsOf(r.thread)), ...state.sessions[id].items.filter((i) => i.local)], loaded: true });
     // Codex counts again only with the next answer; until then the log knows how full the session was.
     const size = await invoke<number>("session_size", { id }).catch(() => 0);
@@ -681,6 +736,7 @@ async function removeHere(id: string, shared = Object.values(state.sessions).som
     return set("sessions", id, "error", sentence(e));
   }
   if (!shared) invoke("chat_close", { path: s.cwd });
+  invoke("job_keep", { id, job: "", plan: [] }).catch((e) => console.warn(e));
   localStorage.removeItem(`checks/${id}`);
   localStorage.removeItem(`moves/${id}`);
   mark("pinned", id, false);
@@ -726,6 +782,7 @@ export async function drain(id: string) {
   const next = s.queue[0];
   unqueueHere(id, next.id);
   rounds.delete(id);
+  join(id);
   send(id, next.text, [...next.images]);
 }
 
@@ -745,7 +802,7 @@ const waitingForHands: (() => void)[] = [];
 const listsHands = (id: string): Promise<boolean> => engine.request("mcpServerStatus/list", { threadId: id })
   .then((r) => r.data.some((s: any) => s.name === "computer" && Object.keys(s.tools ?? {}).length > 0), () => false);
 async function haveHands(id: string, again = false): Promise<void> {
-  if (!settings.computer || !hasTools()) return;
+  if (!settings.computer || !hasTools() || handless(id)) return;
   for (const end = Date.now() + 20_000; !hands.has(id) && state.sessions[id] && Date.now() < end;) {
     if (!starting.has(id) && (await listsHands(id)) && !starting.has(id)) hands.set(id, true);
     else if (!hands.has(id)) await new Promise<void>((r) => { waitingForHands.push(r); setTimeout(r, 500); });
@@ -770,6 +827,7 @@ function showSent(id: string, text: string, images: string[]) {
 const unshow = (id: string) => state.sessions[id] && set("sessions", id, "items", (i) => i.filter((x) => !x.local));
 
 async function submitHere(text: string, images: string[] = []) {
+  heardDone(text);
   goesOn = null;
   let s = current(), made = false;
   if (!s) {
@@ -789,6 +847,7 @@ async function submitHere(text: string, images: string[] = []) {
   if (!made && !s.turn && !(await lookAt(s.id))) throw "The folder of this chat is missing, so nothing was sent.";
   // What was sent shows at once, whatever still has to start before the model gets it.
   const id = s.id;
+  join(id);
   archiveHere(id, false);
   showSent(id, text, images);
   try {
@@ -813,6 +872,7 @@ async function leaveOut() {
   const back = rewound();
   if (!back) return;
   setRewound(null);
+  invoke("job_keep", { id: back.before, job: "", plan: [] }).catch(() => {});
   if (settings.order.includes(back.before)) change("order", settings.order.map((x: string) => (x === back.before ? back.now : x)));
   if (settings.pinned.includes(back.before)) { mark("pinned", back.before, false); mark("pinned", back.now, true); }
   await engine.request("thread/archive", { threadId: back.before }).then(() => set("sessions", back.before, undefined!), () => set("sessions", back.before, "hidden", false));
@@ -844,7 +904,8 @@ async function send(id: string, text: string, images: string[] = [], shown = fal
         invoke("computer_hears", { on: false }).catch(() => {});
         invoke("computer_spoke", { session: id, words: "", moment: "never" }).catch(() => {});
       }
-      const r = await engine.request("turn/start", { threadId: id, input, model: state.model, effort: state.effort || null, ...turnPolicy(), ...where(id) });
+      atEase(id);
+      const r = await engine.request("turn/start", { threadId: id, input, model: state.model, effort: state.effort || null, ...turnPolicy(isAlone(id)), ...where(id) });
       if (r.turn.status === "inProgress") set("sessions", id, "turn", r.turn.id);
     }
   } catch (e) {
@@ -852,6 +913,29 @@ async function send(id: string, text: string, images: string[] = [], shown = fal
     set("sessions", id, "items", (i) => !!i.local, { local: false, failed: true });
     set("sessions", id, "error", sentence(e));
   }
+}
+
+/** Starts a chat for a task while nobody is there. The user's own chat stays open. It fails only as long as nothing was sent. */
+export async function beginAlone(title: string, words: string, more: { folder: string; screen: boolean; note: string }): Promise<string> {
+  if (more.folder && !(await isThere(more.folder))) throw "Its folder is not there any more.";
+  const cwd = more.folder || (await invoke<string>("chat_open", { name: stamp() }));
+  const r = await engine.request("thread/start", { cwd, model: state.model, sandbox: sandbox(true), ...approvals(true), ...aloneTools(more.screen), developerInstructions: `${more.note}${more.folder ? "" : ` ${NO_FOLDER}`}` });
+  const id = r.thread.id as string;
+  beAlone(id, more.screen);
+  // From here on only this chat and its helpers are held back, and no longer the user's own. The tools know a chat by this number.
+  await invoke("alone", { on: true, chat: r.thread.sessionId || id });
+  set("sessions", id, { ...blank(id, r.cwd), title, loaded: true });
+  showSent(id, words, []);
+  try { if (more.screen) await haveHands(id); } catch (e) { await removeHere(id, !!more.folder); noMore(id); throw e; }
+  await send(id, words, [], true);
+  engine.request("thread/name/set", { threadId: id, name: title }).catch(() => {});
+  return id;
+}
+/** Ends the work in a chat that need not be the open one. */
+export function halt(id: string) {
+  const s = state.sessions[id];
+  if (s) stopCheck(id);
+  if (s?.turn) engine.request("turn/interrupt", { threadId: id, turnId: s.turn }).catch(() => {});
 }
 
 function stopHere() {

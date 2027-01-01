@@ -15,6 +15,7 @@ import { short } from "./ContextPanel";
 import { toggle, toggleContext } from "./panel";
 import { drag } from "./drag";
 import { change, fmtPct, settings } from "./settings";
+import { doneIn, isOpen } from "./plan";
 import { archive, compactNow, exportSession, fork, isChat, keyOf, current, currentModel, newSession, open, pin, remove, removeAll, rename, sentence, state } from "./store";
 import { renameFolder } from "./folders";
 
@@ -77,6 +78,7 @@ function Row(p: { id: string }) {
           <Show when={state.approvals.some((a) => a.threadId === p.id)} fallback={<Show when={s()?.turn || s()?.checking}><Spinner class="working" /></Show>}>
             <span class="wait">needs you</span>
           </Show>
+          <Show when={s() && !s()!.turn && isOpen(s()!.plan)}><span class="wait" title="A job with points left to do">{doneIn(s()!.plan)} of {s()!.plan.length}</span></Show>
           {s()?.title}
         </button>
       }>

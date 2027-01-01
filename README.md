@@ -93,6 +93,21 @@ With Local address on, Tephra also opens in a browser on the PC, at `http://127.
 Invoke-RestMethod http://127.0.0.1:7777/do -Method Post -Headers @{ 'X-Tephra' = '1' } -Body '{"do":"send","text":"Run the tests"}'
 ```
 
+## Have it done at a time
+
+Say or write "every morning at 8, sort my downloads", and Tephra does it from then on. **Settings → Scheduled tasks** lists every task with
+its next and last run and how that went. There you can switch each one off, change it, run it at once or delete it. Nothing is scheduled
+until you ask for it.
+
+- **Each run is a chat** that you can read and go on with. Tasks run one after another, and wait while another chat is at work.
+- **Nobody is watching, so it does less.** A task changes files only in its folder. Whatever sends, buys, pays or deletes is not done:
+  it waits in the chat until you say yes. Any program or script that Tephra does not know to be harmless waits too. An existing file can be
+  written anew.
+- **It keeps out of your way.** A task waits while you are in a game or a full-screen program, and one that needs the screen waits until your
+  mouse and keyboard have rested for two minutes.
+- **Tephra has to run,** in its window or in the tray, and so does Basalt. The PC is not woken. A missed run is made up for once, up to a day
+  late, or skipped if you want that.
+
 ## See where the context goes
 
 Click the numbers at the bottom left. The panel shows what fills the session, what each request cost, how much was
@@ -123,6 +138,8 @@ Every message, answer and command output has a copy button. Edit an earlier mess
 stay as they are. Delete a message, and it goes with everything after it. Fork any answer into a session of its own. Ctrl+F finds text in the session, and Up in an empty message box
 brings back what you asked before.
 
+**Undo what it did to your files.** Before the model changes a file, by a command, an edit or in a window such as Word, Excel or Notepad, Tephra keeps a copy. Say "undo that" or press **Undo changes** under the request, and the files are as they were. If you changed one of them since, Tephra asks first. If a program still has it open, Tephra says so, as that would write its own version over it; Word, Excel and PowerPoint close it and open it again by themselves when all is saved. What was sent, bought or deleted elsewhere cannot be undone, and Tephra says that too. The copies stay on your PC for 14 days and take 500 MB at most. You can see, delete and switch them off under **Settings > Undo for its work**.
+
 Pin the chats you come back to, and archive the ones you are done with. They fold away at the end of the list.
 
 ## Talk instead of typing
@@ -132,9 +149,13 @@ it. Esc throws them away.
 
 Press Ctrl+H, or the button beside the mic, to talk hands-free: the mic stays on and each message is sent when you pause, a little later if you stop in the middle of a sentence. While you talk, the model clicks and presses nothing. Press Ctrl+H again, or End, to stop. Esc twice stops the model at its work, whatever program you are in.
 
+To start without a key, turn on **Settings → Voice → Start by voice** and say "Tephra", or "Hey Tephra", at the start of a sentence: "Tephra, open my mail." Hands-free starts and takes the rest of the sentence as your message. After a minute in which nobody speaks and nothing is being done, it goes back to waiting for its name. This is off at first and needs a speech model of 35 MB, once. While it is on, the microphone is on, and a line beside the message box says so. The start of what is said is read on the processor, and nothing of it is kept or sent. While another program uses the microphone, such as in a call, Tephra closes it and waits.
+
 Talk while the model works, too. Your words reach it together with a fresh picture of its window, and an action it had planned before it heard you is not carried out. A series of clicks or a key it holds stops at your first words, and the model learns how far it came.
 
-You can also talk to Tephra itself: "start a new chat", "open my budget chat", "call this one Trading", "put the numbers in the middle right". The model starts, opens and names chats and changes a few settings: chat detail, thinking, the on-screen numbers and chat, the speech model, when a chat is summed up, and the context length, which Basalt takes at its next start. Each change shows above the message box with **Undo**. Full access, administrator rights, sharing your mouse, linking phones and deleting chats stay in your hands.
+For a job of several points the model keeps a list in the chat and ticks off what is done. The list stays through your messages, a summary of the chat, a crash and a restart. If a job breaks off, press Go on: the model first looks how things stand, so that nothing is done twice. After a restart of Tephra it always waits for you. If only Basalt or Codex broke off, it can go on by itself after half a minute, if you turn that on in Settings.
+
+You can also talk to Tephra itself: "start a new chat", "open my budget chat", "call this one Trading", "pin this chat", "archive the budget chat", "put the numbers in the middle right". The model starts, opens, names, pins and archives chats, brings them back, and changes a few settings: chat detail, thinking, the on-screen numbers and chat, the speech model, when a chat is summed up, and the context length, which Basalt takes at its next start. Each change shows above the message box with **Undo**. Full access, administrator rights, sharing your mouse, linking phones and deleting chats stay in your hands.
 
 By default Tephra downloads [Cohere Transcribe 2](https://huggingface.co/CohereLabs/cohere-transcribe-2.0) as `Q5_K_M` (1.66 GB, the best overall pick) once, with [Cohere Transcribe 2 Nano](https://huggingface.co/CohereLabs/cohere-transcribe-2.0-nano) (528 MB, fastest) or the full `Q8_0` (2.35 GB), or any local [transcribe.cpp](https://github.com/handy-computer/transcribe.cpp) `.gguf` or `whisper.cpp` `.bin` model selectable right when you first click the mic or under **Settings → Voice**. It writes 14 languages (using the one Windows is set to), stays warm while you talk, and unloads when you stop so the GPU stays free for Basalt.
 
@@ -181,6 +202,18 @@ Tried with Firefox, Balatro and STONKS-9800. Programs differ, so this is what to
 
 You find the switches under **Use this PC** in Settings.
 
+## Show it once
+
+Turn on **Let me show it tasks** under **Settings > Shown tasks**. Say "watch me do this", do the task with your own mouse and keyboard, and say "done". From then on, "do the weekly report" is enough. It also works in a window of another size and with other values.
+
+- **It is a text you can read.** Tephra writes down which program, which button by its name, and what went into which field. Open, change, rename or delete it in Settings, or ask the model to.
+- **It is a guide, and nothing is played back.** The model does each step itself and looks at the result. If a step no longer fits, it looks for the same thing elsewhere or asks you.
+- **You see when it watches.** A mark stands at the top of every screen. Without the mark it does not watch. It ends when you say done hands-free or type it, press **Done** or **Throw away**, after 5 minutes without anything new, and after 30 minutes.
+- **Passwords stay yours.** Tephra does not follow your letters at all. It reads a field after you filled it in, and only if Windows says that it is an ordinary one. Password fields, payment card numbers, fields without a name, password managers and private browser windows are left out, and the model asks you there. Opera, Vivaldi and other browsers that do not tell are left out altogether.
+- **It stays on this PC,** in the folder `learned`. If the model on your PC does the task, it reads that text like any message.
+
+What has no name, as in games, is kept as a small picture of the spot. A program that runs as administrator can only be watched if Tephra does too.
+
 ## Full computer use
 
 Press Ctrl+U, or **Use this PC** under the message box, and the model can see your screen, click, drag, scroll and type. It
@@ -210,7 +243,7 @@ on an RTX 5090.
 | | |
 | --- | --- |
 | Shortcuts | Ctrl+D dictate, Ctrl+H hands-free, Ctrl+U use this PC, Ctrl+B hide or show the sidebar, Ctrl+E File Explorer, Ctrl+F find, Alt+Up and Alt+Down jump between messages, Up earlier messages, Ctrl+N new session, Ctrl+, settings |
-| Commands | Type `/` in an empty message box: `/compact`, `/new`, `/pc`, `/numbers`, `/effort`, `/mode`, `/fork`, `/rename`, `/context`, `/export`. Tephra does them itself, so they never reach the model |
+| Commands | Type `/` in an empty message box: `/compact`, `/new`, `/pc`, `/watch`, `/numbers`, `/effort`, `/mode`, `/fork`, `/rename`, `/context`, `/export`. Tephra does them itself, so they never reach the model |
 | Projects | A project is a real folder. Drag it by its name to order the list, or click the pencil to rename it, here and on the PC. If you rename it in Windows, its chats ask before they use the new name |
 | Permissions | Auto (works in the folder without asking, the default), Ask first or Full |
 | While it works | Enter steers it, Tab queues a message for after, Esc stops it |
@@ -251,6 +284,9 @@ com.summonlabs.tephra\
 com.summonlabs.tephra\
 ├─ EBWebView\                the window's browser data, with your Tephra settings
 ├─ engines\<version>\        Codex versions that Tephra downloaded
+├─ jobs\                     lists of jobs that are not finished yet, one file per chat
+├─ learned\                  tasks you have shown, one text file each, with pictures of what has no name
+├─ undo\                     copies of files from before the model changed them, and what it changed
 ├─ voice\                    downloaded voice models and choice.json, after you first turn on the mic
 └─ computer\                 after you first turn on Use this PC
    ├─ on, spoke              whether it is on, and a note that you sent a message

@@ -40,7 +40,7 @@ type Call = { do: "call"; id: number; name: string; args: any[]; chat: string | 
 type Order = { do: "send"; chat?: string | null; text: string } | { do: "open"; chat: string } | { do: "new" } | { do: "stop"; chat?: string };
 
 /** What works on the chat that is open here, which has to be the one the other device shows. */
-const ON_CHAT = new Set(["submit", "stop", "enqueue", "compactNow", "findFiles", "undoEdit", "dropEdit"]);
+const ON_CHAT = new Set(["submit", "stop", "enqueue", "compactNow", "findFiles", "undoEdit", "dropEdit", "takeUp", "notNow", "dropJob"]);
 async function goTo(chat: string | null, folder = "") {
   if (chat === state.active && (chat || folder === state.folder)) return;
   if (!chat) return newSession(folder);

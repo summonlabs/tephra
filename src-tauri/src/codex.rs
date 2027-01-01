@@ -39,7 +39,8 @@ const NO_SCREEN: &str = " You cannot see or use the user's screen here. The user
 const SCREEN: &str = " Only the mcp__computer tools see and use the user's screen, whatever earlier messages say. They work while Use this PC \
 is on. The user can switch it at any moment with Ctrl+U; while it is off the tools answer that. \
 You run in the window titled Tephra, and its Stop button or Esc twice ends your work. When the user asks where something is or how it is done, show it with point_out. \
-In programs with buttons and fields use_control is surer and quicker than clicks. Before you say that something is done, compare the last picture with every part of what the user asked for, and after saving or sending look whether it really happened. When something you do comes back to the same state twice, that way is wrong: stop, say in one sentence what is in the way, and take another. \
+In programs with buttons and fields use_control is surer and quicker than clicks. \
+Every call takes the user's time, so put what you already know to come next into one call of steps, above all the save after a change. Do alone only what you have to look at before you can go on. Before you say that something is done, compare the last picture with every part of what the user asked for, and after saving or sending look whether it really happened. When something you do comes back to the same state twice, that way is wrong: stop, say in one sentence what is in the way, and take another. \
 When the user wishes for something while you work, do it at the first place where it can be done, for example in a menu you are just passing, \
 and before anything you planned yourself. \
 The user mostly speaks, and a program writes it down. A word that makes no sense was misheard, above all a name: take what sounds alike and fits what is on the screen, \
@@ -47,10 +48,15 @@ and ask only if it matters and you cannot tell. What they say later does not can
 Close programs cleanly with their Close button or Alt+F4 instead of force-killing their process, which triggers crash-recovery prompts on reopen. For long or formatted documents and spreadsheets, write or edit the file on disk and open it instead of typing whole pages keystroke by keystroke.";
 
 /// The user talks to the model and to Tephra through the same microphone.
-const OWN: &str = " With the mcp__tephra tools you start, open and name the user's chats in Tephra and change some of its settings, when they ask for that.";
+const OWN: &str = " With the mcp__tephra tools you start, open and name the user's chats in Tephra, change some of its settings, and undo what you did to their files, when they ask for that. What they want done at a certain time, or again and again, becomes a scheduled task there.";
+
+/// Codex offers its list only if the settings say so (`resolve_update_plan_enabled`), and without these words a model has no reason to use it.
+const LIST: &str = " For work of four or more separate points, keep a list with tools.update_plan: one point for each thing the user will find done, in their words. \
+Mark a point completed once you have seen that it is done, in the same script as the first action of the next point, and go on by yourself until all are done or you need the user. \
+When work was cut off, look how things stand before you repeat a point, above all one that sends, buys or deletes something.";
 
 fn instructions(screen: bool, own: bool) -> String {
-    [INSTRUCTIONS, TOOL_NOTES, if cfg!(windows) { WINDOWS_NOTES } else { "" }, if screen { SCREEN } else { NO_SCREEN }, if own { OWN } else { "" }].concat()
+    [INSTRUCTIONS, TOOL_NOTES, if cfg!(windows) { WINDOWS_NOTES } else { "" }, if screen { SCREEN } else { NO_SCREEN }, if own { OWN } else { "" }, LIST].concat()
 }
 
 /// The user's own Codex. The native program inside an npm install starts faster than its Node wrapper.
@@ -83,7 +89,7 @@ pub fn command(codex: &Path) -> Command {
         cmd.creation_flags(0x0800_0000);
         if let Some(path) = std::env::var_os("PATH") {
             let dirs = std::env::split_paths(&path)
-                .filter(|d| !d.to_string_lossy().to_lowercase().trim_end_matches('\\').ends_with("microsoft\\windowsapps"));
+                .filter(|d| !d.to_string_lossy().to_lowercase().contains("\\windowsapps"));
             if let Ok(clean) = std::env::join_paths(dirs) {
                 cmd.env("PATH", clean);
             }
@@ -189,6 +195,9 @@ in_app_browser = false
 computer_use = false
 memories = false
 
+[tools.update_plan]
+enabled = true
+
 [windows]
 sandbox = "unelevated"
 {computer}{own}{guard}"#,
@@ -251,6 +260,7 @@ pub fn engine_start(app: AppHandle, engine: State<Engine>, name: String, version
         let context = models["data"].as_array().into_iter().flatten().find(|m| m["id"] == model.as_str()).and_then(|m| m["context_length"].as_u64()).unwrap_or(131_072);
         crate::relay::set_room(compact.unwrap_or(context * 9 / 10) as usize);
     }
+    if name == "main" { if let Some(kept) = crate::keep::Store::own() { kept.mend(); } }
     if let Some(folder) = &computer {
         crate::computer::forget_answers(folder);
         crate::veil::mend(folder);
@@ -266,9 +276,12 @@ pub fn engine_start(app: AppHandle, engine: State<Engine>, name: String, version
     let mut child = cmd.spawn().map_err(|e| format!("Codex could not start: {e}"))?;
     let stdin = child.stdin.take().unwrap();
     let stdout = child.stdout.take().unwrap();
+    let main = name == "main";
     std::thread::spawn(move || {
         for line in BufReader::new(stdout).lines().map_while(Result::ok) {
             crate::early::used(&line);
+            crate::jobs::note(&line);
+            if main { crate::keep::note(&line, &events); }
             if let Some(folder) = &computer { crate::relay::note(&line, folder); }
             if events.send(slim(line)).is_err() {
                 return;
@@ -315,6 +328,7 @@ mod tests {
         eprintln!("READY {id}");
         for line in std::io::stdin().lines().map_while(Result::ok) {
             crate::early::used(&line);
+            crate::jobs::note(&line);
             crate::relay::note(&line, &tools);
         }
     }
@@ -340,7 +354,8 @@ mod tests {
         let home = Path::new(env!("CARGO_MANIFEST_DIR")).join("target/test-home");
         let models = json!({ "data": [{ "id": "m", "architecture": { "input_modalities": ["text", "image"] }, "reasoning": { "supported_efforts": ["low"], "default_effort": "low" } }] });
         write_home(&home, &models, "m", None, None, None).unwrap();
-        assert!(!fs::read_to_string(home.join("config.toml")).unwrap().contains("mcp_servers"));
+        let config = fs::read_to_string(home.join("config.toml")).unwrap();
+        assert!(!config.contains("mcp_servers") && config.contains("\n[tools.update_plan]\nenabled = true\n"));
         let told = || fs::read_to_string(home.join("catalog.json")).unwrap().contains("You cannot see or use the user's screen here");
         assert!(told());
         write_home(&home, &models, "m", Some(50_000), Some(Path::new("C:\\a b\\c")), Some(Path::new("C:\\o"))).unwrap();

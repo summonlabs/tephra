@@ -5,9 +5,11 @@ import { describe, plainCommand } from "./command";
 import { moveWords } from "./folders";
 import { onScreen } from "./computer";
 import { onOwn } from "./own";
+import { UndoButton } from "./Copies";
 import { Markdown } from "./Markdown";
 import { Button } from "@opencode/ui/button";
 import { TextShimmer } from "@opencode/ui/text-shimmer";
+import { Job } from "./Job";
 import { Fold, Tool } from "./parts";
 import { settings } from "./settings";
 import { ago, Copy, enlarge } from "./chat";
@@ -356,9 +358,6 @@ export function Turn(p: { id: string; last: boolean }) {
           <div class="steps"><Rows rows={each()}>{(r) => <Step item={r.items()[0]} />}</Rows></div>
         </Fold>
       </Show>
-      <Show when={live() && current()!.plan.length}>
-        <ul class="plan"><For each={current()!.plan}>{(s) => <li class={s.status}>{s.step}</li>}</For></ul>
-      </Show>
       <Show when={answer()}><Markdown text={answer()!.text} /></Show>
       <Show when={!live() && (answer() || stopped())}>
         <div class="acts">
@@ -380,6 +379,8 @@ export function Turn(p: { id: string; last: boolean }) {
           <Show when={checks().length && !live()}><Badge checks={checks()} /></Show>
         </div>
       </Show>
+      <Show when={p.last}><Job live={live()} /></Show>
+      <Show when={!live()}><UndoButton turns={[...spans().keys()]} /></Show>
       <For each={moves()}>{(m) => <div class="moved" title={`${m.from}\n${m.to}`}>{moveWords(m.from, m.to)}</div>}</For>
     </section>
   );

@@ -14,21 +14,25 @@ import { forget, remote, switchPhone, switchRemote } from "./remote";
 import { goBack, runUpdate, update } from "./update";
 import { VOICE_MODELS, VOICE_NAMES, VOICE_SHORT, VOICE_SIZES, fmtVoiceSize, chooseVoice, getVoice, pickCustomVoice, refreshVoice, removeVoice, voice } from "./voice";
 import { fmtRate } from "./rate";
+import { getWake, removeWake, WAKE_SIZE, wake } from "./wake";
 import { hush, say, SPEAKS, voiceNames } from "./speak";
+import { Schedule } from "./Tasks";
 import { Copy } from "./chat";
+import { ShownTasks } from "./ShownTasks";
+import { Copies, copiesNow } from "./Copies";
 
 /** `line` keeps what is set on the right, also beside a long name. */
-const Row = (p: { name: string; hint?: string; line?: boolean; children: JSX.Element }) => (
+export const Row = (p: { name: string; hint?: string; line?: boolean; children: JSX.Element }) => (
   <div class="setting" classList={{ line: p.line }}><div><div>{p.name}</div><Show when={p.hint}><small>{p.hint}</small></Show></div><div class="control">{p.children}</div></div>
 );
-const Toggle = (p: { name: string; hint?: string; on: boolean; set: (on: boolean) => void }) => (
+export const Toggle = (p: { name: string; hint?: string; on: boolean; set: (on: boolean) => void }) => (
   <Row name={p.name} hint={p.hint}><Switch checked={p.on} onChange={p.set} hideLabel>{p.name}</Switch></Row>
 );
 
 /** Which rows are open. They stay so while Tephra runs. */
 const [opened, setOpened] = createSignal<string[]>([]);
 /** One heading as a row that opens. Closed, it says in a few words how things stand. */
-function Group(p: { name: string; now?: string; children: JSX.Element }) {
+export function Group(p: { name: string; now?: string; children: JSX.Element }) {
   const open = () => opened().includes(p.name);
   return (
     <section class="group-row" classList={{ open: open() }}>
@@ -166,7 +170,7 @@ function Restore() {
     <Group name="Start over">
       <div class="card">
         <Row name="Original settings" hint={WEB ? "Puts the look of Tephra on this device back to how it was at first. The PC's settings stay as they are."
-          : "Puts everything here back to how it was when you first opened Tephra. Your chats stay. Linked devices are removed, and Tephra restarts if it runs as administrator."}>
+          : "Puts everything here back to how it was when you first opened Tephra. Your chats and scheduled tasks stay. Linked devices are removed, and Tephra restarts if it runs as administrator."}>
           <Show when={sure()} fallback={<Button onClick={() => setSure(true)}>Restore</Button>}>
             <Button variant="danger" onClick={go}>Restore</Button><Button onClick={() => setSure(false)}>Cancel</Button>
           </Show>
@@ -315,6 +319,20 @@ function Voice() {
             <Button onClick={() => removeVoice(id).catch((e) => setError(sentence(e)))}>Remove</Button>
           </Row>
         )}</For>
+        <Show when={wake.here} fallback={
+          <Row name="Start by voice" hint="Say “Tephra” instead of pressing Ctrl+H. Needs a small speech model, once.">
+            <Button disabled={wake.getting} onClick={getWake}>{wake.getting ? `Getting it: ${Math.round(wake.done / 1e6)} of ${Math.round(WAKE_SIZE / 1e6)} MB` : `Download (${fmtVoiceSize(WAKE_SIZE)})`}</Button>
+          </Row>
+        }>
+          <Toggle name="Start by voice" hint="Say “Tephra” and go on talking. The microphone stays on for that. Sound is read on the processor of this PC, and none of it is kept or sent." on={settings.wake.on} set={(v) => change("wake", "on", v)} />
+          <Show when={settings.wake.on && !info()?.ready}><p class="error">It starts once the speech model above is downloaded.</p></Show>
+          <For each={wake.by}>{(name) => (
+            <Row name={`Paused: ${name} is using the microphone`} hint="If that is no call, such as a program that filters noise, Tephra can listen beside it."><Button onClick={() => change("wake", "beside", (all: string[]) => [...all, name])}>Listen anyway</Button></Row>
+          )}</For>
+          <For each={settings.wake.beside}>{(name) => <Row name={`Listens beside ${name}`}><Button onClick={() => change("wake", "beside", (all: string[]) => all.filter((n) => n !== name))}>Remove</Button></Row>}</For>
+          <Show when={!settings.wake.on}><Row name="Start by voice: the small model" hint="Saved on disk."><Button onClick={removeWake}>Remove</Button></Row></Show>
+        </Show>
+        <Show when={wake.problem}><p class="error">{wake.problem}</p></Show>
         <Show when={SPEAKS}>
           <Toggle name="Talk back" hint="Hands-free, reads answers aloud. Say something and it stops." on={settings.speak.on} set={(v) => { change("speak", "on", v); if (v) say("I will read my answers to you like this."); else hush(); }} />
           <Show when={settings.speak.on && voiceNames().length > 1}>
@@ -341,13 +359,17 @@ export function SettingsPanel() {
           <Row name="View" hint={VIEWS.find((v) => v.value === settings.view)?.hint}><Pick label="Chat view" value={settings.view} choices={VIEWS} onPick={(v) => change("view", v)} /></Row>
           <Toggle name="Open the last chat" hint="At launch, instead of the start screen." on={settings.reopen} set={(v) => change("reopen", v)} />
           <Toggle name="Checker" hint="A second session checks finished work." on={settings.checker} set={(v) => change("checker", v)} />
+          <Toggle name="Go on after a break" hint="When Basalt or Codex breaks off a job with a list, it goes on by itself half a minute later. After a restart of Tephra it waits for you." on={settings.carryOn} set={(v) => change("carryOn", v)} />
           </div>
         </Group>
+        <Show when={!WEB}><Schedule /></Show>
         <Compaction />
         <Show when={!WEB}><Group name="Use this PC" now={admin() ? "As administrator" : "Not as administrator"}>
           <div class="card"><Admin on={!!admin()} /></div>
           <OwnMouse />
         </Group></Show>
+        <Show when={!WEB}><ShownTasks /></Show>
+        <Show when={!WEB}><Group name="Undo for its work" now={copiesNow()}><div class="card"><Copies /></div></Group></Show>
         <Show when={!WEB}><Group name="Window" now={settings.tray ? "Closes to tray" : undefined}>
           <div class="card"><Toggle name="Close to tray" hint="Closing the window leaves Tephra running beside the clock, so work goes on and your phone stays connected. Right-click its icon there to quit." on={settings.tray} set={(v) => change("tray", v)} /></div>
         </Group></Show>

@@ -13,10 +13,14 @@ import { menu, panel, setMenu, setPanel } from "./panel";
 import { before } from "./sync";
 import { Left } from "./Left";
 import { rpc } from "./bridge";
+import { watchJobs } from "./jobs";
 import { change, settings } from "./settings";
 import { SettingsPanel } from "./SettingsPanel";
+import { Held } from "./Tasks";
+import { tick } from "./schedule";
 import { feedLines, Turn, turns } from "./Turn";
 import { lookForUpdate } from "./update";
+import { WatchBar } from "./ShownTasks";
 import { hideNotice, listenToModel, notice, undo } from "./own";
 import { Preview } from "./Preview";
 import { Button } from "@opencode/ui/button";
@@ -113,7 +117,7 @@ export function App() {
     if (!WEB) {
       connect();
       openRemote();
-      const clocks = [setInterval(pollSpeed, 1000), setInterval(pollReading, 200), setInterval(followModel, 3000), setInterval(() => { if (computer.hidden || Object.values(state.sessions).some((s) => s.turn)) lookHidden(); }, 1500), setInterval(lookForUpdate, 6 * 3600_000)];
+      const clocks = [setInterval(pollSpeed, 1000), setInterval(pollReading, 200), setInterval(followModel, 3000), setInterval(watchJobs, 3000), setInterval(() => { if (computer.hidden || Object.values(state.sessions).some((s) => s.turn)) lookHidden(); }, 1500), setInterval(lookForUpdate, 6 * 3600_000), setInterval(tick, 5000)];
       lookForUpdate();
       listenToModel().catch((e) => console.error(e));
       addEventListener("focus", lookAgain);
@@ -227,6 +231,7 @@ export function App() {
               <Show when={before()}><Button class="earlier" onClick={() => rpc("earlier", [])}>Show earlier messages</Button></Show>
               <For each={ids()}>{(id, i) => <Turn id={id} last={i() === ids().length - 1} />}</For>
               <For each={approvals()}>{(a) => <Ask a={a} />}</For>
+              <Show when={!WEB}><Held /></Show>
               <Show when={current()!.error}><div class="error">{current()!.error}</div></Show>
             </Show>
             <Show when={state.active && state.phase !== "ready"}><div class="error">{state.message}</div></Show>
@@ -235,8 +240,9 @@ export function App() {
         <Show when={finding()}><Find in={() => content} close={() => { setFinding(false); document.querySelector<HTMLElement>(".composer textarea")?.focus(); }} /></Show>
         <div class="latest"><Show when={far() && state.active}><IconButton size="large" variant="neutral" icon={<Icon name="arrow-up" />} onClick={latest} aria-label="Jump to latest" title="Jump to latest" /></Show></div>
         <Show when={notice()}>
-          <div class="own" role="status"><span>{notice()!.words}</span><Button size="small" onClick={undo}>Undo</Button><IconButton variant="ghost" icon={<Icon name="close" />} onClick={hideNotice} aria-label="Dismiss" title="Dismiss" /></div>
+          <div class="own" role="status"><span title={notice()!.words}>{notice()!.words}</span><Show when={notice()!.undo}><Button size="small" onClick={undo}>{notice()!.label ?? "Undo"}</Button></Show><IconButton variant="ghost" icon={<Icon name="close" />} onClick={hideNotice} aria-label="Dismiss" title="Dismiss" /></div>
         </Show>
+        <Show when={!WEB}><WatchBar /></Show>
         <Composer />
         <Show when={WEB}><Stats class="below" /></Show>
       </main>

@@ -112,12 +112,25 @@ pub fn system(class: &str) -> bool {
     ["Shell_TrayWnd", "Shell_SecondaryTrayWnd", "Progman", "WorkerW", "Windows.UI.Core.CoreWindow", "XamlExplorerHostIslandWindow", "TaskListThumbnailWnd", "ForegroundStaging", "TopLevelWindowForOverflowXamlIsland"].contains(&class)
 }
 
+/// Whether this runs on the desktop that the user sees. If Windows does not say, it does.
+pub fn users_desktop() -> bool {
+    use windows_sys::Win32::System::{StationsAndDesktops::{GetThreadDesktop, GetUserObjectInformationW, UOI_NAME}, Threading::GetCurrentThreadId};
+    let (mut name, mut size) = ([0u16; 128], 0u32);
+    let told = unsafe { GetUserObjectInformationW(GetThreadDesktop(GetCurrentThreadId()) as _, UOI_NAME, name.as_mut_ptr() as _, size_of_val(&name) as u32, &mut size) } != 0;
+    !told || String::from_utf16_lossy(&name).trim_end_matches('\0').eq_ignore_ascii_case("default")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     const MAIN: [i32; 4] = [0, 0, 3840, 2160];
     const RIGHT: [i32; 4] = [3840, -300, 1440, 2560];
 
+    /// The tests run on a desktop of their own, where OSDCM_RUN is set.
+    #[test]
+    fn a_hidden_desktop_is_not_the_users() {
+        assert_eq!(users_desktop(), std::env::var_os("OSDCM_RUN").is_none());
+    }
     #[test]
     fn a_window_goes_where_it_is_asked_to() {
         // Small, at the top of the upright screen, in points of its picture of 900 x 1600.

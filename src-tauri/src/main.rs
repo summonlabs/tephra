@@ -2,6 +2,7 @@
 
 mod ask;
 mod admin;
+mod alone;
 mod basalt;
 mod chats;
 mod clip;
@@ -16,12 +17,17 @@ mod effect;
 mod engines;
 mod folders;
 mod guard;
+mod held;
 mod hotkey;
+mod jobs;
+mod lessons;
+mod keep;
 mod links;
 mod logs;
 mod pointer;
 mod quiet;
 mod readout;
+mod recorder;
 mod relay;
 mod remote;
 mod rounds;
@@ -43,6 +49,7 @@ fn windows_of_a_test() -> std::sync::MutexGuard<'static, ()> {
     TURN.lock().unwrap_or_else(|e| e.into_inner())
 }
 mod voice;
+mod wake;
 
 use tauri::{Manager, RunEvent};
 
@@ -93,6 +100,7 @@ fn main() {
             basalt::basalt_address,
             admin::admin,
             admin::set_admin,
+            alone::alone, alone::alone_holds, alone::user_now,
             computer::computer_ready,
             computer::computer_switch,
             computer::computer_spoke,
@@ -127,8 +135,23 @@ fn main() {
             logs::all_sessions,
             logs::session_export,
             logs::session_text,
+            jobs::job_keep,
+            jobs::job_lists,
+            keep::undo_list, keep::undo_run, keep::undo_forget, keep::undo_switch,
             links::forget_pages,
             links::explore,
+            lessons::lesson_list,
+            lessons::lesson_read,
+            lessons::lesson_change,
+            lessons::lesson_rename,
+            lessons::lesson_remove,
+            lessons::lesson_restore,
+            lessons::lesson_open,
+            recorder::watch_events,
+            recorder::watch_start,
+            recorder::watch_end,
+            recorder::watch_keep,
+            recorder::watch_drop,
             notify::notify,
             own::own_listen,
             own::own_answer,
@@ -149,7 +172,13 @@ fn main() {
             voice::voice_download,
             voice::voice_remove,
             voice::voice_release,
-            voice::voice_text
+            voice::voice_text,
+            wake::wake_here,
+            wake::wake_download,
+            wake::wake_remove,
+            wake::wake_text,
+            wake::wake_release,
+            wake::mic_users
         ])
         .build(context)
         .expect("Tephra could not start")

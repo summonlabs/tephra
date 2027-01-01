@@ -21,7 +21,7 @@ const SCRIPTS: &[&str] = &["ps1", "psm1", "py", "pyw", "js", "mjs", "cjs", "ts",
 fn calls(text: &str) -> bool { let text = text.to_lowercase(); CALLS.iter().any(|c| text.contains(c)) }
 
 /// The words of a command, one list for each program in it. Quotes hold a word together.
-fn programs(command: &str) -> Vec<Vec<String>> {
+pub fn programs(command: &str) -> Vec<Vec<String>> {
     let (mut all, mut words, mut word, mut quote) = (vec![], vec![], String::new(), None);
     for c in command.chars() {
         match (quote, c) {
@@ -83,7 +83,8 @@ fn homemade(command: &str, folder: &Path, seen: &mut HashSet<PathBuf>) -> bool {
 }
 
 fn answer(ask: &Value) -> Option<Value> {
-    let command = ask["tool_input"]["command"].as_str()?;
+    // A patch only writes files, whatever stands in them.
+    let command = ask["tool_input"]["command"].as_str().filter(|_| ask["tool_name"] != "apply_patch")?;
     homemade(command, Path::new(ask["cwd"].as_str().unwrap_or(".")), &mut HashSet::new()).then(|| json!({ "hookSpecificOutput": {
         "hookEventName": "PreToolUse", "permissionDecision": "deny", "permissionDecisionReason": REFUSED } }))
 }
@@ -93,13 +94,15 @@ pub fn serve() {
     // Without a readable question Codex gets an error, and it then refuses the command.
     let ask = std::io::stdin().read_to_string(&mut text).ok().and_then(|_| serde_json::from_str::<Value>(&text).ok());
     let Some(ask) = ask else { std::process::exit(1) };
-    if let Some(no) = answer(&ask) { println!("{no}"); }
+    if let Some(no) = answer(&ask) { return println!("{no}"); }
+    // What is about to be changed is copied first. If that fails or takes long, the command runs all the same.
+    let _ = crate::held::asking(std::time::Duration::from_secs(10), move || crate::keep::before_tool(&ask));
 }
 
 /// The part of Codex's settings that makes it ask. Codex starts it through cmd or PowerShell, and this line works in both.
 /// Tephra then has to approve it, as Codex runs no check it does not know.
 pub fn settings(program: &Path) -> String {
-    format!("\n[[hooks.PreToolUse]]\nmatcher = \"^Bash$\"\n[[hooks.PreToolUse.hooks]]\ntype = \"command\"\ncommand = {}\ntimeout = 30\nonFailure = \"block\"\n",
+    format!("\n[[hooks.PreToolUse]]\nmatcher = \"^(Bash|apply_patch)$\"\n[[hooks.PreToolUse.hooks]]\ntype = \"command\"\ncommand = {}\ntimeout = 30\nonFailure = \"block\"\n",
         json!(format!("cmd /d /c \"{}\" --guard", program.to_string_lossy())))
 }
 
@@ -124,6 +127,8 @@ mod tests {
             "python -m pip install -q easyocr 2>&1 | Select-Object -Last 5", "winget install UB-Mannheim.TesseractOCR", "tesseract shot.png out"] { assert!(no(c), "let through: {c}"); }
         for c in ["rg SendInput src", "Get-Content drive.ps1", "git add drive.ps1", "git commit -m \"Fix SendInput\"", "cargo build", ".\\build.ps1",
             "npm test", "python -m pip install requests", "Remove-Item drive.ps1", "Start-Process notepad", "node -e \"console.log(1)\""] { assert!(!no(c), "refused: {c}"); }
+        let ask = |tool: &str| answer(&json!({ "tool_name": tool, "cwd": dir, "tool_input": { "command": "powershell -File drive.ps1" } }));
+        assert!(ask("Bash").is_some() && ask("apply_patch").is_none(), "only what runs is refused");
         fs::remove_dir_all(dir).unwrap();
     }
 }

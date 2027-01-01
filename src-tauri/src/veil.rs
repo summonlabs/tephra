@@ -53,8 +53,13 @@ fn give_back(user: usize) {
         SetForegroundWindow(user as _);
     }
 }
+/// The window that was opened out of the taskbar and has not been told yet that it is in use again.
+static ASLEEP: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+/// True once for a window that was opened here, before its first shortcut.
+pub fn was_asleep(window: usize) -> bool { ASLEEP.compare_exchange(window, 0, Ordering::Relaxed, Ordering::Relaxed).is_ok() }
 /// Opens a minimized window without moving to it.
 fn open(window: usize) {
+    ASLEEP.store(window, Ordering::Relaxed);
     let mut place: WINDOWPLACEMENT = unsafe { std::mem::zeroed() };
     place.length = size_of::<WINDOWPLACEMENT>() as u32;
     unsafe {

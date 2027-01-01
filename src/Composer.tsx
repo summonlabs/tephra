@@ -14,6 +14,7 @@ import { fmtRate } from "./rate";
 import { settings } from "./settings";
 import { carryOut, MODES, type Offer, offers } from "./slash";
 import { VOICE_MODELS, VOICE_SHORT, VOICE_SIZES, type VoiceKind, finish, getVoice, pickCustomVoice, quiet, sendSpoken, setVoicePick, speaking, talk, voice } from "./voice";
+import { WakeSign, waitForCall } from "./wake";
 import { away, canSee, choose, current, currentModel, enqueue, findFiles, canUndoEdit, clearDraft, dropEdit, isChat, isFix, newSession, type Queued, sentence, state, stop, submit, textOf, undoEdit, unqueue } from "./store";
 
 const LONGEST = 2048;
@@ -227,6 +228,7 @@ export function Composer() {
     addEventListener("drop", drop);
     onCleanup(() => { removeEventListener("keydown", shortcut); removeEventListener("dragover", over); removeEventListener("drop", drop); });
   });
+  waitForCall((head) => talk(begin, post, true, head));
   createEffect(() => { state.active; state.fresh; back = 0; reach(); });
   createEffect(() => { const d = state.draft; if (!d || away.on) return; clearDraft(); setImages([...d.images]); fill(d.text); });
 
@@ -293,6 +295,7 @@ export function Composer() {
       />
       <Show when={note() || voice.problem || computer.problem}><div class="note">{note() || voice.problem || computer.problem}</div></Show>
       <div class="go">
+        <WakeSign />
         <Show when={voice.stage === "offer"}>
           <Pick up label="Speech model" value={voice.pick} choices={VOICE_MODELS}
             onPick={(v) => (v === "custom" ? pickCustomVoice().catch(() => {}) : setVoicePick(v as VoiceKind))} />

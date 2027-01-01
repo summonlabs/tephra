@@ -578,13 +578,68 @@ pub fn front_wheel(at: (i32, i32), direction: &str, steps: i32) -> Result<Option
     Ok(tick)
 }
 
+/// The small window in which Excel has a cell written. It is shown only meanwhile.
+fn in_cell(target: usize) -> Option<usize> {
+    if class(target) != "EXCEL7" { return None; }
+    let name: Vec<u16> = "EXCEL6".encode_utf16().chain([0]).collect();
+    Some(unsafe { FindWindowExW(GetParent(target as _), std::ptr::null_mut(), name.as_ptr(), std::ptr::null()) } as usize).filter(|e| *e != 0)
+}
+/// Whether there is a key of that name.
+pub fn known(key: &str) -> bool { code(key).is_some() || ["win", "windows", "cmd", "meta"].contains(&key) }
+/// Waits until a program has done with the keys it got. Excel takes the letter that belongs to a Tab out of the queue itself, and when it was
+/// slow, that was the first letter of what was typed next: "ales in euros". A question gets its answer only between two keys, and one that
+/// is asked while a key is worked on is answered in the middle of it, so it is asked until the answers come at once.
+fn taken(target: usize, enough: &dyn Fn() -> bool) {
+    let (began, mut quick) = (Instant::now(), 0);
+    while quick < 3 && began.elapsed() < Duration::from_secs(4) {
+        let (asked, mut r) = (Instant::now(), 0usize);
+        unsafe { SendMessageTimeoutW(target as _, WM_NULL, 0, 0, SMTO_ABORTIFHUNG, 2000, &mut r); }
+        // A game answers once in each picture, which at thirty a second is every 33 ms.
+        quick = if asked.elapsed() < Duration::from_millis(45) { quick + 1 } else { 0 };
+        if quick == 0 && enough() { break; }
+        sleep(Duration::from_millis(3));
+    }
+}
 /// Types text into the part that was used last. If `enough` ends it early, says how many letters were typed.
 pub fn text(target: usize, words: &str, gap: Duration, enough: &dyn Fn() -> bool) -> Result<Option<usize>, String> {
+    let editor = in_cell(target);
     // The field of Windows 11's Notepad makes a new line only for the key, not for its letter.
     let by_key = class(target).to_lowercase().starts_with("richedit");
+    let web = class(target).to_lowercase().contains("chrome");
+    taken(target, enough);
+    // A field of Windows takes its text as a whole. Letter by letter, the one of Windows 11's Notepad changed the order of two of them in
+    // every third text: 0171 became 1071.
+    if by_key || class(target).eq_ignore_ascii_case("edit") {
+        const EM_REPLACESEL: u32 = 0xC2;
+        let (all, mut done): (Vec<char>, usize) = (words.replace("\r\n", "\n").chars().collect(), 0);
+        for part in all.chunks(200) {
+            if enough() { return Ok(Some(done)); }
+            // The old field wants both signs for a new line.
+            let text: String = part.iter().collect::<String>().replace('\n', if by_key { "\r" } else { "\r\n" });
+            let (wide, mut r): (Vec<u16>, usize) = (text.encode_utf16().chain([0]).collect(), 0);
+            if unsafe { SendMessageTimeoutW(target as _, EM_REPLACESEL, 1, wide.as_ptr() as isize, SMTO_ABORTIFHUNG, 3000, &mut r) } == 0 { return Err("the field did not take the text.".into()); }
+            done += part.len();
+        }
+        return Ok(None);
+    }
     for (n, c) in words.replace("\r\n", "\n").chars().enumerate() {
         if enough() { return Ok(Some(n)); }
-        if c == '\n' && by_key { press(target, &["enter".to_string()], Duration::from_millis(12), &|| false)?; sleep(gap.max(Duration::from_millis(12))); continue; }
+        // The first letter opens the cell for writing, which can be seen. Without that it was lost, and it is typed again.
+        if let (0, Some(editor), false) = (n, editor, c.is_control()) { if unsafe { IsWindowVisible(editor as _) } == 0 {
+            for _ in 0..2 {
+                for unit in c.encode_utf16(&mut [0; 2]) { post(target, WM_CHAR, *unit as usize, 1)?; }
+                let sent = Instant::now();
+                while unsafe { IsWindowVisible(editor as _) } == 0 && sent.elapsed() < Duration::from_millis(500) { sleep(Duration::from_millis(5)); }
+                if unsafe { IsWindowVisible(editor as _) } != 0 { break; }
+                taken(target, enough);
+                // In a text box or the title of a chart, or if Excel is set to write above the sheet only, the letter arrives without that
+                // window. It is typed again only if the line above the sheet is empty.
+                if unsafe { IsWindowVisible(editor as _) } != 0 || crate::ask::formula(unsafe { GetAncestor(target as _, GA_ROOT) } as usize).is_none_or(|f| !f.is_empty()) { break; }
+            }
+            continue;
+        } }
+        // A page takes the sign for a new line only with its key. With Shift, as Enter alone sends the message in most chats.
+        if c == '\n' && web { press(target, &["shift".to_string(), "enter".to_string()], Duration::from_millis(12), &|| false)?; sleep(Duration::from_millis(12)); continue; }
         for unit in if c == '\n' { '\r' } else { c }.encode_utf16(&mut [0; 2]) { post(target, WM_CHAR, *unit as usize, 1)?; }
         sleep(if c == '\n' { gap.max(Duration::from_millis(12)) } else { gap });
     }
@@ -600,7 +655,7 @@ pub fn empty(target: usize) -> Result<(), String> {
         return post(target, WM_CLEAR, 0, 0);
     }
     // In a cell of LibreOffice what is typed takes the place of what was there, and the key that deletes opens a window.
-    if kind.starts_with("sal") { return Ok(()); }
+    if kind.starts_with("sal") || kind == "excel7" { return Ok(()); }
     let press = |key: &str| press(target, &[key.to_string()], Duration::from_millis(12), &|| false);
     press("end")?;
     for _ in 0..80 { press("backspace")?; sleep(Duration::from_millis(6)); }
@@ -667,6 +722,12 @@ pub fn front_press(window: usize, key: &str, hold: Duration, enough: &dyn Fn() -
 /// Presses keys together, such as ctrl+a. A program asks Windows whether Ctrl is down at the moment it gets the other key, so for
 /// that moment it is down in the keyboard state of the program's own thread, which joining the two threads makes shared. The real
 /// keyboard, and what the user types elsewhere, are not touched. AutoHotkey sends keys to windows behind others in the same way.
+/// The state of the keyboard with these keys held and none that the user holds.
+fn only(mut state: [u8; 256], held: &[(u16, u16)]) -> [u8; 256] {
+    for k in [VK_SHIFT, VK_LSHIFT, VK_RSHIFT, VK_CONTROL, VK_LCONTROL, VK_RCONTROL, VK_MENU, VK_LMENU, VK_RMENU, VK_LWIN, VK_RWIN] { state[k as usize] &= !0x80; }
+    for (k, left) in held { state[*k as usize] = 0x80; state[*left as usize] = 0x80; }
+    state
+}
 fn chord(target: usize, keys: &[String], hold: Duration) -> Result<(), String> {
     let (last, held) = keys.split_last().ok_or("There is no key.")?;
     let mut mods = vec![];
@@ -689,8 +750,7 @@ fn chord(target: usize, keys: &[String], hold: Duration) -> Result<(), String> {
         if me == it || AttachThreadInput(me, it, 1) == 0 { return Err("That program does not take keys together in a window of your own.".into()); }
         let mut was = [0u8; 256];
         GetKeyboardState(was.as_mut_ptr());
-        let mut now = was;
-        for (m, left) in &mods { now[*m as usize] = 0x80; now[*left as usize] = 0x80; }
+        let now = only(was, &mods);
         SetKeyboardState(now.as_ptr());
         let mut done = Ok(());
         for (m, _) in &mods { done = done.and_then(|_| post(target, down, *m as usize, about(*m, false))); }
@@ -722,6 +782,13 @@ pub fn part_of(part: usize, window: usize) -> bool {
         && !["Windows.UI.", "Microsoft.UI."].iter().any(|n| class(part).starts_with(n))
 }
 /// The part of a window that has the text cursor, as far as the program says. A click on a button or in a ribbon does not move it.
+/// A browser that was minimized takes keys for its page again, but no shortcuts of its own such as Ctrl+S or Ctrl+L, until it is clicked or
+/// hears that it is in use. These are messages to it alone, so the window in front stays.
+pub fn in_use(window: usize) {
+    const WM_ACTIVATE: u32 = 6;
+    if unsafe { GetForegroundWindow() } as usize == window || !class(window).to_lowercase().contains("chrome") { return; }
+    for on in [0, 1] { let mut r = 0usize; unsafe { SendMessageTimeoutW(window as _, WM_ACTIVATE, on, 0, SMTO_ABORTIFHUNG, 1000, &mut r); } }
+}
 pub fn focus(window: usize) -> Option<usize> { Some(threads(window).hwndFocus as usize).filter(|f| part_of(*f, window)) }
 /// The part of an Office dialog that draws its buttons and takes the keys for them, or 0. The dialog itself takes none.
 pub fn canvas(window: usize) -> usize {
@@ -768,7 +835,21 @@ pub fn sheet(window: usize, target: usize) -> usize {
     sheet
 }
 /// Where keys go in a window that does not say what has the text cursor: to the part at the point that was used last.
-pub fn typing(window: usize, last: Option<(i32, i32)>) -> usize { last.map_or(window, |(x, y)| part(window, x, y)) }
+pub fn typing(window: usize, last: Option<(i32, i32)>) -> usize {
+    let at = last.map_or(window, |(x, y)| part(window, x, y));
+    // Word has no cursor at all after some of its dialogs. Its frame swallowed whole texts and shortcuts then, so they go to the page.
+    if class(window) == "OpusApp" && class(at) != "_WwG" { page(window).unwrap_or(at) } else { at }
+}
+/// The page of a Word window.
+fn page(window: usize) -> Option<usize> {
+    let mut at = window;
+    for name in ["_WwF", "_WwB", "_WwG"] {
+        let wide: Vec<u16> = name.encode_utf16().chain([0]).collect();
+        at = unsafe { FindWindowExW(at as _, std::ptr::null_mut(), wide.as_ptr(), std::ptr::null()) } as usize;
+        if at == 0 { return None; }
+    }
+    Some(at)
+}
 
 #[cfg(test)]
 mod tests {
@@ -839,6 +920,54 @@ mod tests {
         told.recv().unwrap()
     }
 
+    /// The user may hold Shift while they type elsewhere, and Ctrl+S of the model would then be Ctrl+Shift+S.
+    #[test]
+    fn a_key_the_user_holds_is_not_part_of_the_models() {
+        let mut was = [0u8; 256];
+        for k in [VK_SHIFT, VK_RSHIFT, VK_MENU, VK_LMENU, VK_LWIN] { was[k as usize] = 0x80; }
+        was[VK_CAPITAL as usize] = 1;
+        let now = only(was, &[(VK_CONTROL, VK_LCONTROL)]);
+        let down: Vec<usize> = (0..256).filter(|k| now[*k] & 0x80 != 0).collect();
+        assert_eq!(down, [VK_CONTROL as usize, VK_LCONTROL as usize]);
+        assert_eq!(now[VK_CAPITAL as usize], 1, "what is switched on stays on");
+    }
+    /// As Excel does it: it takes the letter that belongs to a key out of the queue itself. If it is slow, the next one is a letter of ours.
+    #[test]
+    fn a_slow_program_loses_no_letter_after_a_key() {
+        static GOT: Mutex<String> = Mutex::new(String::new());
+        unsafe extern "system" fn slow(w: HWND, m: u32, a: WPARAM, l: LPARAM) -> LRESULT {
+            if m == WM_KEYDOWN {
+                sleep(Duration::from_millis(250));
+                let mut own: MSG = std::mem::zeroed();
+                PeekMessageW(&mut own, w, WM_CHAR, WM_CHAR, PM_REMOVE);
+                return 0;
+            }
+            if m == WM_CHAR { GOT.lock().unwrap().push(char::from_u32(a as u32).unwrap_or('?')); return 0; }
+            DefWindowProcW(w, m, a, l)
+        }
+        let _turn = crate::windows_of_a_test();
+        let (tell, told) = mpsc::channel();
+        std::thread::spawn(move || unsafe {
+            let name: Vec<u16> = "tephra slow test\0".encode_utf16().collect();
+            let mut c: WNDCLASSW = std::mem::zeroed();
+            c.lpfnWndProc = Some(slow);
+            c.lpszClassName = name.as_ptr();
+            RegisterClassW(&c);
+            let w = CreateWindowExW(0, name.as_ptr(), name.as_ptr(), WS_POPUP, -3000, 100, 40, 30, std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null());
+            tell.send(w as usize).unwrap();
+            let mut m = std::mem::zeroed();
+            // No TranslateMessage, so the letter of the key itself never comes and only ours can be taken.
+            while GetMessageW(&mut m, std::ptr::null_mut(), 0, 0) > 0 { DispatchMessageW(&m); }
+        });
+        let w = told.recv().unwrap();
+        for _ in 0..3 {
+            press(w, &["tab".to_string()], Duration::from_millis(80), &|| false).unwrap();
+            sleep(Duration::from_millis(60));
+            text(w, "Sales", Duration::from_millis(15), &|| false).unwrap();
+        }
+        sleep(Duration::from_millis(900));
+        assert_eq!(*GOT.lock().unwrap(), "SalesSalesSales");
+    }
     #[test]
     fn a_window_is_used_without_the_mouse() {
         let _turn = crate::windows_of_a_test();

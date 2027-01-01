@@ -4,6 +4,10 @@ const OPEN = /(?:[,:;–—-]|\b(?:and|but|or|so|because|cause|like|the|an?|to|o
 /** Whether the words stop where a sentence would go on. The model often puts a full stop after them anyway. */
 export const unfinished = (words: string) => !/[.!?。！？؟]["'”’)]*$/.test(words) || /(?:…|\.\.\.)$/.test(words) || OPEN.test(words.replace(/[.\s]+$/, ""));
 
+/** A "Now" on its own, with which somebody begins and then thinks. All the speech models write it as "No." half the time (measured on
+ *  2026-12-31), and get it right once the sentence follows. */
+export const opener = (words: string) => /^(?:(?:okay|ok|and|so|alright|all right)[\s,]+)?(?:now|no)[\s.,!…]*$/i.test(words.trim());
+
 const SOUNDS = new Set("a i the and so but ah aah aha eh er erm ha hah haha heh hm hmm hmmm huh mhm mm mmm oh ohh oof ooh oops ouch phew ugh uh um umm whoa woah wow".split(" "));
 /** Whether nothing was said but sounds like "oh" or "hmm", or a single small word such as "I" that noise is often taken for. */
 export const chatter = (words: string) => (words.toLowerCase().match(/[\p{L}\p{N}]+/gu) ?? []).every((w) => SOUNDS.has(w));

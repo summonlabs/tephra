@@ -7,7 +7,7 @@ use windows::Win32::{Foundation::{HWND, RECT}, System::{Com::*, Variant::{VARIAN
 const LONGEST: Duration = Duration::from_millis(2500);
 
 /// Asks beside the work, which goes on if the program never answers.
-fn aside<T: Send + 'static>(f: impl FnOnce() -> Option<T> + Send + 'static) -> Option<T> {
+pub fn aside<T: Send + 'static>(f: impl FnOnce() -> Option<T> + Send + 'static) -> Option<T> {
     let (tell, told) = mpsc::channel();
     std::thread::spawn(move || {
         let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
@@ -16,6 +16,69 @@ fn aside<T: Send + 'static>(f: impl FnOnce() -> Option<T> + Send + 'static) -> O
     told.recv_timeout(LONGEST).ok().flatten()
 }
 
+/// What stands in the line above the sheet of Excel, which shows the cell that is written in. None if it does not say.
+pub fn formula(window: usize) -> Option<String> {
+    aside(move || unsafe {
+        let uia: IUIAutomation = CoCreateInstance(&CUIAutomation8, None, CLSCTX_INPROC_SERVER).ok()?;
+        let named = uia.CreatePropertyCondition(UIA_AutomationIdPropertyId, &VARIANT::from("FormulaBar")).ok()?;
+        let e = uia.ElementFromHandle(HWND(window as _)).ok()?.FindFirst(TreeScope_Descendants, &named).ok()?;
+        Some(e.GetCurrentPatternAs::<IUIAutomationTextPattern>(UIA_TextPatternId).ok()?.DocumentRange().ok()?.GetText(200).ok()?.to_string().trim().to_string())
+    })
+}
+/// What `replace` may take the place of, where the cursor is.
+#[derive(Debug, PartialEq)]
+pub enum Instead {
+    /// All that is in the field, which lies at this point.
+    Field((i32, i32)),
+    /// Only what is selected: typing over it does that.
+    Selected,
+    /// It is a document with nothing selected, so all of it would be gone.
+    Nothing,
+    Unknown,
+}
+/// Finds the field or the document with the cursor. `at` is where the cursor was put last, if that is known; `real` says that the keys come
+/// from the user's keyboard, which go to the one place that has the focus of the whole PC.
+pub fn instead(windows: &[usize], at: Option<(i32, i32)>, real: bool) -> Instead {
+    const WRITTEN_IN: [UIA_CONTROLTYPE_ID; 4] = [UIA_EditControlTypeId, UIA_ComboBoxControlTypeId, UIA_SpinnerControlTypeId, UIA_DocumentControlTypeId];
+    let list = windows.to_vec();
+    aside(move || unsafe {
+        let uia: IUIAutomation = CoCreateInstance(&CUIAutomation8, None, CLSCTX_INPROC_SERVER).ok()?;
+        let walk = uia.RawViewWalker().ok()?;
+        let up_to_field = |mut e: IUIAutomationElement, web: bool| { for _ in 0..4 {
+            let kind = e.CurrentControlType().ok()?;
+            // A page in a browser is a document as well, but its fields count by themselves.
+            if WRITTEN_IN.contains(&kind) { return if web && kind == UIA_DocumentControlTypeId { None } else { Some(e) }; }
+            e = walk.GetParentElement(&e).ok()?;
+        } None };
+        let is_web = |w: usize| { let c = crate::quiet::class(w).to_lowercase(); c.contains("chrome") || c.contains("mozilla") };
+        // The place that was clicked counts first, in whichever of the windows it is.
+        let clicked = at.and_then(|(x, y)| list.iter().find_map(|w| find(*w, x, y).ok().flatten().and_then(|f| up_to_field(f.2, is_web(*w)))));
+        let (has, document) = (uia.CreatePropertyCondition(UIA_HasKeyboardFocusPropertyId, &VARIANT::from(true)).ok()?, uia.CreatePropertyCondition(UIA_ControlTypePropertyId, &VARIANT::from(UIA_DocumentControlTypeId.0)).ok()?);
+        for w in list {
+            let web = is_web(w);
+            let root = uia.ElementFromHandle(HWND(w as _)).ok();
+            let program = root.as_ref().and_then(|r| r.CurrentProcessId().ok());
+            // The user may stand in a field of another program meanwhile. Only one of this program is meant.
+            let focus = || if real { uia.GetFocusedElement().ok().filter(|e| e.CurrentProcessId().ok() == program) } else { root.as_ref()?.FindFirst(TreeScope_Descendants, &has).ok() }
+                .or_else(|| crate::quiet::focus(w).filter(|_| !web).and_then(|f| uia.ElementFromHandle(HWND(f as _)).ok())).and_then(|e| up_to_field(e, web));
+            let found = clicked.clone().or_else(focus)
+                // A browser gets its page ready only once somebody asks.
+                .or_else(|| if web { (0..8).find_map(|_| { std::thread::sleep(Duration::from_millis(40)); focus() }) } else { None })
+                .or_else(|| if web { None } else { root.as_ref()?.FindFirst(TreeScope_Descendants, &document).ok() });
+            let Some(e) = found else { continue };
+            let is_document = e.CurrentControlType().ok()? == UIA_DocumentControlTypeId;
+            let r = e.CurrentBoundingRectangle().ok()?;
+            let here = Instead::Field(((r.left + r.right) / 2, (r.top + r.bottom) / 2));
+            let Ok(text) = e.GetCurrentPatternAs::<IUIAutomationTextPattern>(UIA_TextPatternId) else { if is_document { return Some(Instead::Nothing); } return Some(here); };
+            let all = text.DocumentRange().ok()?.GetText(4000).ok()?.to_string();
+            let mut chosen = 0;
+            if let Ok(ranges) = text.GetSelection() { for i in 0..ranges.Length().ok()? { chosen += ranges.GetElement(i).ok()?.GetText(4000).ok()?.to_string().chars().count(); } }
+            let lines = all.trim().contains(['\r', '\n', '\u{b}']);
+            return Some(if chosen > 0 && (is_document || lines) { Instead::Selected } else if is_document && !all.trim().is_empty() { Instead::Nothing } else { here });
+        }
+        None
+    }).unwrap_or(Instead::Unknown)
+}
 /// What the text field at a point holds. Nothing for a password, or if the program does not say.
 pub fn holds(window: usize, x: i32, y: i32) -> Option<String> {
     aside(move || unsafe { sure(window, x, y)?.1.CurrentValue().ok().map(|v| v.to_string()) })
@@ -195,6 +258,57 @@ unsafe fn gather(windows: &[usize]) -> windows::core::Result<Vec<(Control, IUIAu
     }
     Ok(all)
 }
+/// What a click at a point of a page would really reach: its name and those of what it is in, the inner one first. The page itself answers,
+/// so a message that lies over a button is known, also in a window behind others. None if it does not tell.
+pub fn reached(window: usize, x: i32, y: i32) -> Option<Vec<String>> {
+    use windows::Win32::UI::Accessibility::{AccessibleObjectFromWindow, IAccessible};
+    use windows_core::Interface;
+    const CLIENT: u32 = -4i32 as u32;
+    aside(move || unsafe {
+        let itself = VARIANT::from(0i32);
+        let ask = || -> Option<Vec<String>> {
+            let mut found = std::ptr::null_mut();
+            AccessibleObjectFromWindow(HWND(window as _), CLIENT, &IAccessible::IID, &mut found).ok()?;
+            let page = IAccessible::from_raw(found);
+            let mut at = page.clone();
+            for _ in 0..8 {
+                let Ok(hit) = at.accHitTest(x, y) else { break };
+                let v = &hit.Anonymous.Anonymous;
+                if v.vt != windows::Win32::System::Variant::VT_DISPATCH { break; }
+                let Some(inner) = v.Anonymous.pdispVal.as_ref().and_then(|d| d.cast::<IAccessible>().ok()) else { break };
+                if inner == at { break; }
+                at = inner;
+            }
+            if at == page { return None; }
+            let mut names = vec![];
+            for _ in 0..4 {
+                names.push(at.get_accName(&itself).map(|n| n.to_string()).unwrap_or_default());
+                let Some(up) = at.accParent().ok().and_then(|d| d.cast::<IAccessible>().ok()).filter(|u| *u != page) else { break };
+                at = up;
+            }
+            Some(names)
+        };
+        // The first answer may still be the one of a moment ago: the page looks it up while it answers.
+        ask()?;
+        std::thread::sleep(Duration::from_millis(40));
+        ask()
+    })
+}
+/// What each field that can be written in holds, also an empty one. None for one that does not tell, such as for a password.
+pub fn fields(window: usize) -> Vec<Option<String>> {
+    aside(move || unsafe {
+        let uia: IUIAutomation = CoCreateInstance(&CUIAutomation8, None, CLSCTX_INPROC_SERVER).ok()?;
+        if let Ok(two) = windows_core::Interface::cast::<IUIAutomation2>(&uia) { let _ = two.SetAutoSetFocus(false); }
+        let wants = uia.CreateCacheRequest().ok()?;
+        for p in NEEDED { wants.AddProperty(p).ok()?; }
+        let found = uia.ElementFromHandle(HWND(window as _)).ok()?.FindAllBuildCache(TreeScope_Descendants, &uia.ControlViewCondition().ok()?, &wants).ok()?;
+        Some((0..found.Length().ok()?).filter_map(|n| found.GetElement(n).ok()).filter_map(|e| {
+            if yes(&e, UIA_IsPasswordPropertyId) { return Some(None); }
+            let writes = yes(&e, UIA_IsValuePatternAvailablePropertyId) && !yes(&e, UIA_ValueIsReadOnlyPropertyId);
+            writes.then(|| e.GetCachedPropertyValue(UIA_ValueValuePropertyId).ok().map(|v| words(&v).unwrap_or_default()))
+        }).collect())
+    }).unwrap_or_default()
+}
 /// What can be used in these windows. Empty if the programs do not say, such as games.
 pub fn controls(windows: &[usize]) -> Vec<Control> {
     let list = windows.to_vec();
@@ -351,6 +465,9 @@ unsafe fn tell(own: usize, what: u32, w: usize, l: isize) {
 unsafe fn put(e: &IUIAutomationElement, how: Ways, value: &str) -> windows::core::Result<Used> {
     if how.write {
         let v = e.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId)?;
+        if e.CurrentControlType()? == UIA_DocumentControlTypeId && !v.CurrentValue()?.to_string().trim().is_empty() {
+            return Ok(Used::No("This is a document with text in it, and all of that would be gone. Click where the new text belongs, or select what is to be replaced, and use type.".into()));
+        }
         let own = ribbon(e);
         // A size, unlike a font, is only taken from a field that has the cursor.
         if let Some(own) = own.filter(|_| e.CurrentControlType().is_ok_and(|k| k == UIA_SpinnerControlTypeId)) { crate::quiet::give(own); std::thread::sleep(Duration::from_millis(250)); }
@@ -458,18 +575,28 @@ unsafe fn rouse(e: &IUIAutomationElement, value: &str) -> windows::core::Result<
 pub fn work(windows: &[usize], c: &Control, value: Option<&str>) -> Used { use_it(windows, c, value, false) }
 fn use_it(windows: &[usize], c: &Control, value: Option<&str>, click: bool) -> Used {
     let (list, c, value) = (windows.to_vec(), c.clone(), value.map(String::from));
+    let value_given = value.is_some();
+    // 0 while it still looks for it, 1 once it is being used, 2 if it was given up before that. Only one of the two can come first.
+    let state = std::sync::Arc::new(std::sync::atomic::AtomicU8::new(0));
+    let (mine, order) = (state.clone(), std::sync::atomic::Ordering::SeqCst);
     let (tell, told) = mpsc::channel();
     std::thread::spawn(move || {
         let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
         let done = (|| unsafe {
             let all = gather(&list).ok()?;
             let (now, e, how) = all.into_iter().filter(|(n, ..)| n.name == c.name && n.kind == c.kind).min_by_key(|(n, ..)| (n.at.0 - c.at.0).abs() + (n.at.1 - c.at.1).abs())?;
+            if mine.compare_exchange(0, 1, order, order).is_err() { return None; }
             if now.off { return Some(Used::No("It is switched off.".into())); }
             Some(match &value { Some(v) if dormant(&e) || woken(&e) => rouse(&e, v), Some(v) => put(&e, how, v), None => match choices(&e).filter(|_| !click) { Some(all) => Ok(Used::No(format!("It is a list. Call this again with one of these as the value: {}.", all.join("; ")))), None => push(&e, how) } }.unwrap_or_else(|e| Used::No(format!("The program refused: {}.", e.message()))))
         })();
         let _ = tell.send(done.unwrap_or(Used::No("It is not there any more.".into())));
     });
-    told.recv_timeout(Duration::from_millis(1800)).unwrap_or(Used::Busy)
+    if let Ok(done) = told.recv_timeout(Duration::from_millis(1800)) { return done; }
+    // A slow program may take long to say what it holds. Used later, when nobody expects it any more, a box would be ticked twice.
+    if state.load(order) == 0 { if let Ok(done) = told.recv_timeout(Duration::from_millis(3000)) { return done; } }
+    if state.compare_exchange(0, 2, order, order).is_ok() { return Used::No("Nothing was done: the program is too slow to answer right now. Wait a moment and do it again.".into()); }
+    if value_given { return told.recv_timeout(Duration::from_millis(5000)).unwrap_or(Used::Busy); }
+    Used::Busy
 }
 /// Presses what is at a point, for a program that takes no clicks from outside. False for a canvas, a field, or if there is nothing to press.
 pub fn press_at(windows: &[usize], x: i32, y: i32) -> bool {

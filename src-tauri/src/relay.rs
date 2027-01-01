@@ -115,7 +115,7 @@ fn pass(client: &TcpStream) -> io::Result<()> {
     }
     if let Some(r) = request.as_mut() {
         rejoin(r, compacting, LONGEST);
-        if tidy(r) | mark_read(r) | pass_on(r, compacting) | forget_pictures(r, ROOM.load(Ordering::Relaxed)) | same_start(r, compacting) {
+        if tidy(r) | mark_read(r) | crate::jobs::keep_list(r) | crate::jobs::ask_list(r) | pass_on(r, compacting) | forget_pictures(r, ROOM.load(Ordering::Relaxed)) | same_start(r, compacting) {
             body = serde_json::to_vec(r)?;
         }
     }
@@ -240,7 +240,7 @@ fn without_films(request: &mut Value) {
 }
 
 /// How the summary begins that Codex puts after a compaction.
-const SUMMARY: &str = "Another language model started to solve this problem and produced a summary";
+pub const SUMMARY: &str = "Another language model started to solve this problem and produced a summary";
 const READ: &str = "[Older than the summary below, and already acted on then. The summary tells what was done since. Wishes for the whole of the work still hold.]";
 
 /// After a compaction the user's messages are still there word for word, the last one right before the summary, where it looks
@@ -332,8 +332,8 @@ fn rejoin(request: &Value, compacting: bool, longest: Duration) {
     let news = items.iter().rev().take_while(said).count();
     let Some(cut) = items.len().checked_sub(news + 1).map(|n| &items[n]).filter(|i| news > 0 && first(&i["output"]).is_some_and(|t| t.starts_with(RUNNING))) else { return };
     let Some(id) = cut["call_id"].as_str() else { return };
-    // Only a script that does nothing after its one action is over with it.
-    let one = |i: &&Value| i["call_id"] == id && i["input"].as_str().is_some_and(|s| s.matches("tools.").count() == 1 && s.contains("tools.mcp__computer__"));
+    // Only a script that does nothing after its one action is over with it. Ticking off a point of the list is none.
+    let one = |i: &&Value| i["call_id"] == id && i["input"].as_str().is_some_and(|s| s.matches("tools.").count() == 1 + s.matches("tools.update_plan(").count() && s.contains("tools.mcp__computer__"));
     if !items.iter().any(|i| one(&i)) || ADDED.lock().unwrap().iter().any(|(k, _)| k == id) { return; }
     let began = Instant::now();
     let answer = loop {
@@ -608,6 +608,11 @@ mod tests {
         assert!(pass_on(&mut r, false));
         let output = r["input"][1]["output"].clone();
         assert_eq!((output[0]["text"].as_str().unwrap().starts_with("Script completed"), &output[1], &r["input"][2]), (true, &answer[0], &you));
+        // A point ticked off in the same script changes nothing about that.
+        ANSWERS.lock().unwrap().insert("rejoin-d".into(), answer.clone());
+        let mut r = request("rejoin-d", "rd", &format!("await tools.update_plan({{plan:[]}});\n{one}"));
+        rejoin(&r, false, Duration::from_millis(40));
+        assert!(pass_on(&mut r, false) && r["input"][1]["output"][1] == answer[0]);
         // Every later request says the same, so the start of the prompt stays as it is.
         let mut later = request("rejoin-a", "ra", one);
         later["input"].as_array_mut().unwrap().push(json!({ "type": "message", "role": "assistant", "content": [{ "type": "output_text", "text": "All right." }] }));

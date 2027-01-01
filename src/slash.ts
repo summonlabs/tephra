@@ -2,6 +2,7 @@
 import { WEB } from "./bridge";
 import { computer, switchComputer } from "./computer";
 import { setPanel, setWhole } from "./panel";
+import { startWatching } from "./lessons";
 import { change, settings } from "./settings";
 import { canSee, choose, compactNow, current, currentModel, exportSession, fork, newSession, rename, state } from "./store";
 
@@ -40,6 +41,7 @@ const COMMANDS: Command[] = [
     await switchComputer();
     if (settings.computer !== was && !computer.problem) return settings.computer ? "The model can use this PC." : "The model can no longer use this PC.";
   } },
+  { name: "watch", pc: true, hint: () => "Show Tephra a task: it watches until you say done", run: async () => { await startWatching(); } },
   { name: "numbers", pc: true, hint: () => `On-screen numbers: turn ${settings.readout.on ? "off" : "on"}`, run: () => { change("readout", "on", !settings.readout.on); } },
   { name: "effort", hint: () => `How hard the model thinks: ${state.effort || "its own choice"}`, choices: () => (currentModel()?.reasoning?.supported_efforts ?? []).map((x: string) => ({ value: x, hint: x === state.effort ? "In use" : "" })), run: (word) => {
     choose("effort", word);

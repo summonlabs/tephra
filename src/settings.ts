@@ -1,6 +1,7 @@
 // What the user has chosen in Settings, kept between launches.
 import { createStore, unwrap } from "solid-js/store";
 import { far, WEB } from "./bridge";
+import type { Task } from "./schedule";
 
 export const VIEWS = [
   { value: "folded", label: "Folded", hint: "One line for the work; one click opens all of it." },
@@ -55,7 +56,11 @@ export const DEFAULTS = {
     recorded: false },
   /** Reads answers aloud while the user talks hands-free, with one of Windows' voices. The speed is in percent. */
   speak: { on: false, voice: "", rate: 110 },
+  /** Starts hands-free when somebody says "Tephra". `beside` are programs that may use the microphone meanwhile without being a call. */
+  wake: { on: false, beside: [] as string[] },
   checker: false,
+  /** A job with a list goes on by itself after Basalt or Codex broke it off. */
+  carryOn: false,
   /** Opens the session used last instead of the start screen. */
   reopen: false,
   /** The model's own mouse: whether it has one, and how its cursor looks. Without a name it has no tag. */
@@ -68,6 +73,8 @@ export const DEFAULTS = {
     careful: true,
     /** Whether the monitor it works on has a glowing edge meanwhile. */
     border: true },
+  /** Whether Tephra may watch while the user shows it a task, once they ask for it. */
+  lessons: false,
   /** Lets the model see the screen and use the mouse and keyboard. */
   computer: false,
   brightness: 50,
@@ -86,6 +93,8 @@ export const DEFAULTS = {
   phone: false,
   /** The devices let in, each by the hash of its key. */
   devices: [] as { id: string; name: string; since: number }[],
+  /** What Tephra does by itself at a time (`schedule.ts`). */
+  tasks: [] as Task[],
   /** Sessions kept at the top of the list, and those folded away at its end. */
   pinned: [] as string[],
   archived: [] as string[],
@@ -114,12 +123,12 @@ const migrateReadout = (r: any) => {
   return { ...base, order, off: [...off] };
 };
 const saved = JSON.parse(localStorage.settings ?? "{}");
-export const [settings, put] = createStore({ ...DEFAULTS, ...saved, bar: { ...DEFAULTS.bar, ...saved.bar }, readout: migrateReadout(saved.readout), pointer: { ...DEFAULTS.pointer, ...saved.pointer }, speak: { ...DEFAULTS.speak, ...saved.speak } });
+export const [settings, put] = createStore({ ...DEFAULTS, ...saved, bar: { ...DEFAULTS.bar, ...saved.bar }, readout: migrateReadout(saved.readout), pointer: { ...DEFAULTS.pointer, ...saved.pointer }, speak: { ...DEFAULTS.speak, ...saved.speak }, wake: { ...DEFAULTS.wake, ...saved.wake } });
 
 /** What each device keeps for itself: how the chat looks there. */
 export const OWN = ["view", "zoom", "brightness", "sidebar", "bare", "panel"] as const;
 /** What another device may not change. */
-const LOCKED = ["speak", "moved", "ids", "readout", "pointer", "tray", "remote", "phone", "devices"];
+const LOCKED = ["lessons", "speak", "wake", "moved", "ids", "readout", "pointer", "tray", "remote", "phone", "devices", "tasks"];
 const keep = (...args: any[]) => {
   (put as any)(...args);
   localStorage.settings = JSON.stringify(unwrap(settings));
