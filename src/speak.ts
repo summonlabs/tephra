@@ -17,10 +17,10 @@ export const voiceNames = () => voices().map((v) => v.name);
 
 /** Tephra's own voices. They are there once their model was fetched. */
 export type Talker = { name: string; own: boolean };
-export const [talkers, setTalkers] = createSignal<{ ready: boolean; voices: Talker[] }>({ ready: false, voices: [] });
+export const [talkers, setTalkers] = createSignal<{ ready: boolean; voices: Talker[]; new?: string[] }>({ ready: false, voices: [] });
 /** How a voice of Tephra's own is written in the settings, beside the names of Windows. */
 export const OWN = "tephra:";
-export const refreshTalkers = () => (WEB ? Promise.resolve() : invoke<{ ready: boolean; voices: Talker[] }>("talk_info").then((i) => { setTalkers(i); }).catch((e) => console.warn(e)));
+export const refreshTalkers = () => (WEB ? Promise.resolve() : invoke<{ ready: boolean; voices: Talker[]; new?: string[] }>("talk_info").then((i) => { setTalkers(i); }).catch((e) => console.warn(e)));
 /** The voice of Tephra's own that is used now: the one picked, or the first one if nothing was picked. */
 export const ownVoice = (): string | undefined => {
   const { ready, voices: all } = talkers(), want = settings.speak.voice;

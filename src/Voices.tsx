@@ -9,13 +9,13 @@ import { change, settings } from "./settings";
 import { Row, Slide } from "./SettingsPanel";
 import { hush, OWN, refreshTalkers, say, setTalkers, setVolume, talkers, voiceNames } from "./speak";
 
-const WHO: Record<string, string> = { Imogen: "British woman", Easton: "American man", Zoey: "American woman", Toby: "British man" };
+const WHO: Record<string, string> = { Imogen: "British woman", Easton: "American man", Zoey: "American woman", Toby: "British man", Edwin: "British man" };
 const MB = 66;
 /** Stands for nothing picked, as a list shows no empty value. */
 const ANY = "windows";
 const [done, setDone] = createSignal(-1);
 
-/** Fetches the model and the four voices, one file after the other. */
+/** Fetches what is missing of the model and its voices, one file after the other. */
 async function get() {
   let before = 0, last = 0;
   const progress = new Channel<[number, number]>();
@@ -46,8 +46,13 @@ export function Voices() {
   return (
     <>
       <Show when={!talkers().ready}>
-        <Row name="Natural voices" hint={`Imogen, Easton, Zoey and Toby. They speak English and run on this PC. ${MB} MB, once.`}>
+        <Row name="Natural voices" hint={`Imogen, Easton, Zoey, Toby and Edwin. They speak English and run on this PC. ${MB} MB, once.`}>
           <Show when={done() < 0} fallback={<span class="dim">{done()} of {MB} MB</span>}><Button onClick={attempt(get)}>Get them</Button></Show>
+        </Row>
+      </Show>
+      <Show when={talkers().new?.length}>
+        <Row name={`New: ${talkers().new!.map((n) => `${n}, ${WHO[n]}`).join("; ")}`} hint="A small file, under 1 MB. It then stands with the others.">
+          <Show when={done() < 0} fallback={<span class="dim">Getting it</span>}><Button onClick={attempt(get)}>Get it</Button></Show>
         </Row>
       </Show>
       <Show when={choices().length > 1}><Row name="Voice"><Pick label="Voice" value={now()} choices={choices()} onPick={pick} /></Row></Show>
