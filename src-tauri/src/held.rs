@@ -204,6 +204,12 @@ const OTHERS: [&str; 14] = ["chrome.exe", "msedge.exe", "firefox.exe", "brave.ex
 /// Whether windows of this program may hold a file at all. For others nothing has to be looked up.
 pub fn may(program: &str) -> bool { !OTHERS.contains(&program) }
 /// Which file a window holds. `near` are folders the model works in.
+/// Whether an Office window holds something that was never saved, so that it has a name only, such as Book1.
+pub fn nameless(window: usize) -> bool {
+    asking(Duration::from_millis(700), move || {
+        match office(window, 0) { Some(Some(open)) if unsafe { words(&open, "FullName", 0) }.is_some_and(|n| !n.contains(['/', '\\'])) => Held::Nothing, _ => Held::Unknown }
+    }) == Some(Held::Nothing)
+}
 pub fn file(window: usize, program: &str, near: &[PathBuf]) -> Held {
     let near = near.to_vec();
     if !may(program) { return Held::Nothing; }

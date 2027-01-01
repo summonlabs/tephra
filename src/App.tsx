@@ -69,7 +69,7 @@ function Ask(p: { a: Approval }) {
       <Show when={p.a.reason}><div class="dim">{p.a.reason}</div></Show>
       <div class="buttons">
         <Button variant="contrast" onClick={() => decide(p.a, "accept")}>Approve</Button>
-        <Button onClick={() => decide(p.a, "acceptForSession")}>Approve for this session</Button>
+        <Button onClick={() => decide(p.a, "acceptForSession")}>Approve for this chat</Button>
         <Button onClick={() => decide(p.a, "decline")}>Deny</Button>
       </div>
     </div>

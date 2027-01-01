@@ -47,6 +47,6 @@ export async function watchJobs() {
     tried.set(s.id, next);
     due = Date.now() + WAIT;
     set("sessions", s.id, "goesOn", true);
-    notify(s.id, `Goes on in half a minute: ${s.title}`, `${doneIn(s.plan)} of ${s.plan.length} points are done. Open Tephra to stop it.`);
+    notify(s.id, `Continues in half a minute: ${s.title}`, `${doneIn(s.plan)} of ${s.plan.length} points are done. Open Tephra to stop it.`);
   } finally { looking = false; }
 }

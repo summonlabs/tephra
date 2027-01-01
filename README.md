@@ -24,6 +24,8 @@ read everything after that again, and a long session can take minutes. Tephra is
 - **It works hands-free.** Press Ctrl+H and just talk: each message is sent when you pause.
 - **It can have a mouse of its own.** Turn it on in Settings, and the model works in one window while you go on using your PC, or shares the window in front with you if you turn that on too.
   You keep your mouse, your keyboard and the window in front, its window can be behind others or minimized, and your own input always wins.
+- **It works on the monitor you name.** Say "use my second monitor", or the left, right, upright or main one. Its edge glows for a moment,
+  and what the model opens goes there, in this chat or, if you say so, in every chat. Your other windows stay where they are.
 - **It has full computer use**, thanks to [NVIDIA NOCA](https://github.com/NVIDIA/NOCA). Press Ctrl+U, and the model sees your
   screen and uses the mouse and keyboard.
 
@@ -57,7 +59,7 @@ There is no model picker. Tephra uses whatever Basalt has loaded. Without Basalt
 
 <img src="docs/phone.png" width="560" alt="Linking a phone with a six-digit number, and Tephra's start page on it">
 
-1. In Settings, turn on **Local address**, then **Phone too**. Tephra lets phones through Windows Firewall itself; Windows may
+1. In Settings, turn on **Use in the browser**, then **Use on your phone**. Tephra lets phones through Windows Firewall itself; Windows may
    ask you once.
 2. Open the address it shows on your phone, on the same Wi-Fi.
 3. Type the six digits from the phone into Tephra on the PC. They are random, work once and last two minutes.
@@ -76,7 +78,7 @@ There is no model picker. Tephra uses whatever Basalt has loaded. Without Basalt
 >
 > **A linked device can do what you can do in Tephra.** It can send messages, switch to Full and turn on Use this PC, which lets the
 > model use your mouse, keyboard and any app. Link only your own devices, remove the ones you no longer use, and turn off
-> **Phone too** when you do not need it.
+> **Use on your phone** when you do not need it.
 
 Everything between the phone and the PC is encrypted, without a certificate to install. It is the same interface as on the PC and
 stays in step with it: chats, live answers, Stop, permissions, Use this PC, settings.
@@ -87,11 +89,15 @@ its keyboard.
 Turn on **Close to tray** in Settings, and closing the window leaves Tephra running beside the clock. Work goes on and the phone
 stays connected. Click its icon, or start Tephra again, to bring the window back; right-click the icon to quit.
 
-With Local address on, Tephra also opens in a browser on the PC, at `http://127.0.0.1:7777`. A script can send it a message there:
+With Use in the browser on, Tephra also opens in a browser on the PC, at `http://127.0.0.1:7777`. A script can send it a message there:
 
 ```powershell
 Invoke-RestMethod http://127.0.0.1:7777/do -Method Post -Headers @{ 'X-Tephra' = '1' } -Body '{"do":"send","text":"Run the tests"}'
 ```
+
+## Give it files
+
+Drop files or folders on the window, paste them, or click the paper clip, also on the phone. Each shows above the message box with its name and size until you send it, with or without words. Tephra copies them into `attachments` in the folder of the chat and tells the model where they are. It works on the copies, and your own files are never touched. Pictures go to the model as pictures. A message takes 20 files or folders of up to 20 GB each, or 500 MB each from a browser or phone.
 
 ## Have it done at a time
 
@@ -153,7 +159,7 @@ To start without a key, turn on **Settings → Voice → Start by voice** and sa
 
 Talk while the model works, too. Your words reach it together with a fresh picture of its window, and an action it had planned before it heard you is not carried out. A series of clicks or a key it holds stops at your first words, and the model learns how far it came.
 
-For a job of several points the model keeps a list in the chat and ticks off what is done. The list stays through your messages, a summary of the chat, a crash and a restart. If a job breaks off, press Go on: the model first looks how things stand, so that nothing is done twice. After a restart of Tephra it always waits for you. If only Basalt or Codex broke off, it can go on by itself after half a minute, if you turn that on in Settings.
+For a job of several points the model keeps a list in the chat and ticks off what is done. The list stays through your messages, a summary of the chat, a crash and a restart. If a job breaks off, press Continue: the model first looks how things stand, so that nothing is done twice. After a restart of Tephra it always waits for you. If only Basalt or Codex broke off, it can go on by itself after half a minute, if you turn that on in Settings.
 
 You can also talk to Tephra itself: "start a new chat", "open my budget chat", "call this one Trading", "pin this chat", "archive the budget chat", "put the numbers in the middle right". The model starts, opens, names, pins and archives chats, brings them back, and changes a few settings: chat detail, thinking, the on-screen numbers and chat, the speech model, when a chat is summed up, and the context length, which Basalt takes at its next start. Each change shows above the message box with **Undo**. Full access, administrator rights, sharing your mouse, linking phones and deleting chats stay in your hands.
 
@@ -204,7 +210,7 @@ You find the switches under **Use this PC** in Settings.
 
 ## Show it once
 
-Turn on **Let me show it tasks** under **Settings > Shown tasks**. Say "watch me do this", do the task with your own mouse and keyboard, and say "done". From then on, "do the weekly report" is enough. It also works in a window of another size and with other values.
+Turn on **Learn tasks by watching me** under **Settings > Tasks you show Tephra**. Say "watch me do this", do the task with your own mouse and keyboard, and say "done". From then on, "do the weekly report" is enough. It also works in a window of another size and with other values.
 
 - **It is a text you can read.** Tephra writes down which program, which button by its name, and what went into which field. Open, change, rename or delete it in Settings, or ask the model to.
 - **It is a guide, and nothing is played back.** The model does each step itself and looks at the result. If a step no longer fits, it looks for the same thing elsewhere or asks you.
@@ -242,11 +248,11 @@ on an RTX 5090.
 
 | | |
 | --- | --- |
-| Shortcuts | Ctrl+D dictate, Ctrl+H hands-free, Ctrl+U use this PC, Ctrl+B hide or show the sidebar, Ctrl+E File Explorer, Ctrl+F find, Alt+Up and Alt+Down jump between messages, Up earlier messages, Ctrl+N new session, Ctrl+, settings |
+| Shortcuts | Ctrl+D dictate, Ctrl+H hands-free, Ctrl+U use this PC, Ctrl+B hide or show the sidebar, Ctrl+E File Explorer, Ctrl+F find, Alt+Up and Alt+Down jump between messages, Up earlier messages, Ctrl+N new chat, Ctrl+, settings |
 | Commands | Type `/` in an empty message box: `/compact`, `/new`, `/pc`, `/watch`, `/numbers`, `/effort`, `/mode`, `/fork`, `/rename`, `/context`, `/export`. Tephra does them itself, so they never reach the model |
 | Projects | A project is a real folder. Drag it by its name to order the list, or click the pencil to rename it, here and on the PC. If you rename it in Windows, its chats ask before they use the new name |
 | Permissions | Auto (works in the folder without asking, the default), Ask first or Full |
-| While it works | Enter steers it, Tab queues a message for after, Esc stops it |
+| While it works | Enter tells it now, Tab sends a message when it is done, Esc stops it |
 | Chat view | From answers only to every step, in Settings |
 | At launch | The start page, or the last chat, in Settings |
 | Compaction | Set it by percentage or by tokens. With `"max-running": 2` or more in Basalt it happens beside the work |
@@ -286,6 +292,7 @@ com.summonlabs.tephra\
 ├─ engines\<version>\        Codex versions that Tephra downloaded
 ├─ jobs\                     lists of jobs that are not finished yet, one file per chat
 ├─ learned\                  tasks you have shown, one text file each, with pictures of what has no name
+├─ attached\                files you put into a message, until you send it; emptied at each start
 ├─ undo\                     copies of files from before the model changed them, and what it changed
 ├─ voice\                    downloaded voice models and choice.json, after you first turn on the mic
 └─ computer\                 after you first turn on Use this PC
@@ -307,7 +314,7 @@ com.summonlabs.tephra\
 | `%TEMP%\tephra-trial` | A small test project, only while a new Codex is being tried |
 | `%LOCALAPPDATA%\Tephra` | The program, if you used the installer. You can pick another folder there |
 | Windows registry, `HKEY_CURRENT_USER` | The name and icon for notifications, and the installer's entry in Windows' list of apps |
-| Windows Firewall | One rule, `Tephra phone page`, if you turn on Phone too |
+| Windows Firewall | One rule, `Tephra phone page`, if you turn on Use on your phone |
 | Basalt's config | Changed only if you set Context length in Tephra |
 
 The `codex` folder follows Codex's own layout, so a new Codex may add files or rename them. Screenshots are stored inside the

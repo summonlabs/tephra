@@ -6,7 +6,9 @@ import { Button } from "@opencode/ui/button";
 import { DockShell, DockTray } from "@opencode/ui/dock-surface";
 import { Icon } from "@opencode/ui/icon";
 import { IconButton } from "@opencode/ui/icon-button";
-import { Pick, Tool } from "./parts";
+import { type Attached, discard, type Given, given, keepCopy, MOST, single } from "./attach";
+import { createStore } from "solid-js/store";
+import { FileName, Pick, Tool } from "./parts";
 import { useFolder } from "./folders";
 import { computer, getComputer, switchComputer } from "./computer";
 import { Channel, invoke, MIC as HEARS, WEB } from "./bridge";
@@ -15,7 +17,7 @@ import { settings } from "./settings";
 import { carryOut, MODES, type Offer, offers } from "./slash";
 import { VOICE_MODELS, VOICE_SHORT, VOICE_SIZES, type VoiceKind, finish, getVoice, pickCustomVoice, quiet, sendSpoken, setVoicePick, speaking, talk, voice } from "./voice";
 import { WakeSign, waitForCall } from "./wake";
-import { away, canSee, choose, current, currentModel, enqueue, findFiles, canUndoEdit, clearDraft, dropEdit, isChat, isFix, newSession, type Queued, sentence, state, stop, submit, textOf, undoEdit, unqueue } from "./store";
+import { away, canSee, choose, current, currentModel, enqueue, findFiles, canUndoEdit, clearDraft, dropEdit, isChat, isFix, newSession, type Queued, saidIn, sentence, state, stop, submit, undoEdit, unqueue } from "./store";
 
 const LONGEST = 2048;
 const TOUCH = matchMedia("(hover: none)").matches;
@@ -44,6 +46,12 @@ async function readImage(file: File): Promise<string> {
 export function Composer() {
   const [text, setText] = createSignal("");
   const [images, setImages] = createSignal<string[]>([]);
+  /** Other files, each with how much of it is copied, until all of it is. */
+  const [attached, setAttached] = createStore<(Attached & { key: number; part?: number })[]>([]);
+  const copying = () => attached.find((f) => f.part !== undefined);
+  let made = 0;
+  const hold = (files: Attached[]) => setAttached((have) => [...have, ...files.map((f) => ({ ...f, key: ++made }))]);
+  const held = (): Attached[] => attached.map(({ id, name, about, path }) => ({ id, name, about, path }));
   const [note, setNote] = createSignal("");
   if (!WEB) {
     // Esc twice in any program stops the model.
@@ -58,14 +66,16 @@ export function Composer() {
   let search = 0;
 
   const busy = () => !!(current()?.turn || current()?.checking);
-  const filled = () => !!(text().trim() || images().length);
-  const ready = () => state.phase === "ready" && filled() && !speaking();
+  const filled = () => !!(text().trim() || images().length || attached.length);
+  const ready = () => state.phase === "ready" && filled() && !copying() && !speaking();
+  /** A message waits for its files, and says so. */
+  const early = () => { const f = copying(); if (f) setNote(`${f.name} is still being copied. Send it when that is done.`); return !!f; };
 
   const fit = () => { box.style.height = "auto"; box.style.height = `${Math.min(box.scrollHeight, 260)}px`; };
   const fill = (value: string) => { setText(value); box.value = value; fit(); reach(); };
   /** On a phone the cursor would bring up the keyboard, so there the user does that. */
   const reach = () => { if (!TOUCH) box.focus(); };
-  const clear = () => { back = 0; setImages([]); setNote(""); setFiles(null); fill(""); };
+  const clear = () => { back = 0; setImages([]); setAttached([]); setNote(""); setFiles(null); fill(""); };
   const fail = (e: any) => setNote(sentence(e));
   // Commands that start with a slash. Their list closes with Esc until something else is typed.
   const [shut, setShut] = createSignal(false);
@@ -84,11 +94,11 @@ export function Composer() {
   };
   const post = () => {
     if (command(text())) return;
-    if (state.phase !== "ready" || !filled()) return;
-    const words = text(), pictures = images();
-    submit(words.trim(), pictures).catch((e) => {
+    if (state.phase !== "ready" || !filled() || early()) return;
+    const words = text(), pictures = images(), others = held();
+    submit(words.trim(), pictures, others).catch((e) => {
       // Nothing was sent, so what was typed comes back.
-      if (!filled()) { setImages(pictures); fill(words); }
+      if (!filled()) { setImages(pictures); hold(others); fill(words); }
       fail(e);
     });
     clear();
@@ -96,7 +106,7 @@ export function Composer() {
   const send = () => { if (!speaking()) post(); };
   // Up and Down in the box go through what was asked in this session before. Whatever was being typed is at the end of it.
   let back = 0, typed = "";
-  const asked = () => [...new Set((current()?.items ?? []).filter((i) => i.type === "userMessage" && !isFix(i)).map((i) => textOf(i)).filter(Boolean).reverse())];
+  const asked = () => [...new Set((current()?.items ?? []).filter((i) => i.type === "userMessage" && !isFix(i)).map((i) => saidIn(i).words).filter(Boolean).reverse())];
   const recall = (step: number) => {
     const all = asked(), to = back + step;
     if (to < 0 || to > all.length) return false;
@@ -108,35 +118,49 @@ export function Composer() {
   };
   const queue = () => {
     if (command(text())) return;
-    if (!ready() || !busy()) return;
-    enqueue(text().trim(), images());
+    if (early() || !ready() || !busy()) return;
+    enqueue(text().trim(), images(), held());
     clear();
   };
   const sendNow = (q: Queued) => {
-    const { text, images } = q;
+    const { text, images } = q, files = q.files.map((f) => ({ ...f }));
     unqueue(current()!.id, q.id);
-    submit(text, [...images]).catch(fail);
+    // What could not be sent waits again, or it would be lost.
+    submit(text, [...images], files).catch((e) => { enqueue(text, [...images], files); fail(e); });
   };
   const edit = (q: Queued) => {
     if (speaking()) return;
     const { text: words, images: pictures } = q;
+    hold(q.files);
     unqueue(current()!.id, q.id);
     setImages([...images(), ...pictures]);
     fill([text(), words].filter(Boolean).join("\n"));
   };
 
-  const add = async (list: Iterable<File>) => {
-    const pictures = [...list].filter((f) => f.type.startsWith("image/"));
-    if (!pictures.length) return;
-    if (!currentModel()?.architecture?.input_modalities?.includes("image")) return void setNote("The loaded model cannot see images.");
+  const unhold = (key: number) => { const f = attached.find((x) => x.key === key); if (f) discard({ ...f }); setAttached((have) => have.filter((x) => x.key !== key)); };
+  /** Pictures go to the model as such. Everything else, and a picture that it cannot see or that cannot be read, goes as a file. */
+  const add = async (list: Given[]) => {
+    if (!list.length) return;
     setNote("");
-    try {
-      const read = await Promise.all(pictures.map(readImage));
-      setImages((have) => [...have, ...read]);
-    } catch {
-      setNote("That image could not be read.");
+    reach();
+    const read = await Promise.all(list.map((g) => (canSee() && !g.folder && g.files[0].file.type.startsWith("image/") ? readImage(g.files[0].file).catch(() => "") : "")));
+    setImages((have) => [...have, ...read.filter(Boolean)]);
+    const others = list.filter((_, n) => !read[n]), fit = others.slice(0, Math.max(0, MOST - attached.length)).map((g) => ({ g, key: ++made }));
+    const wrong = others.length > fit.length ? [`One message takes up to ${MOST} files, so ${others.length - fit.length} were left out. A folder counts as one.`] : [];
+    setAttached((have) => [...have, ...fit.map(({ g, key }) => ({ id: "", name: g.name, about: g.folder ? "folder" : "", key, part: 0 }))]);
+    const there = (key: number) => attached.some((x) => x.key === key);
+    for (const { g, key } of fit) {
+      if (!there(key)) continue;
+      try {
+        const got = await keepCopy(g, (part) => { setAttached((x) => x.key === key, "part", part); return there(key); });
+        if (got && there(key)) setAttached((x) => x.key === key, { ...got, part: undefined }); else if (got) discard(got);
+      } catch (e) {
+        wrong.push(String((e as any)?.message ?? e)); // as it is, or a file name at its start would get a capital
+        setAttached((have) => have.filter((x) => x.key !== key));
+      }
+      if (wrong.length) setNote(wrong.join(" "));
     }
-    box.focus();
+    if (wrong.length) setNote(wrong.join(" ")); else if (note().includes("still being copied")) setNote("");
   };
 
   // The @word the caret is in, if any.
@@ -211,9 +235,11 @@ export function Composer() {
   const folder = async () => { const dir = await askFolder(state.folder); if (dir !== undefined) newSession(dir); };
   const follow = (path: string | null) => { setNote(""); useFolder(current()!.id, path).catch(fail); };
 
+  const [over, setOver] = createSignal(false);
   onMount(() => {
-    const over = (e: DragEvent) => e.preventDefault();
-    const drop = (e: DragEvent) => { e.preventDefault(); add(e.dataTransfer?.files ?? []); };
+    const over = (e: DragEvent) => { e.preventDefault(); setOver(!!e.dataTransfer?.types.includes("Files")); };
+    const out = (e: DragEvent) => { if (!e.relatedTarget) setOver(false); };
+    const drop = (e: DragEvent) => { e.preventDefault(); setOver(false); given(e.dataTransfer).then(add); };
     const shortcut = (e: KeyboardEvent) => {
       const k = e.key.toLowerCase();
       if (!e.ctrlKey || e.shiftKey || e.altKey || !["m", "d", "h", "u"].includes(k)) return;
@@ -225,15 +251,16 @@ export function Composer() {
     };
     addEventListener("keydown", shortcut);
     addEventListener("dragover", over);
+    addEventListener("dragleave", out);
     addEventListener("drop", drop);
-    onCleanup(() => { removeEventListener("keydown", shortcut); removeEventListener("dragover", over); removeEventListener("drop", drop); });
+    onCleanup(() => { removeEventListener("keydown", shortcut); removeEventListener("dragover", over); removeEventListener("dragleave", out); removeEventListener("drop", drop); });
   });
   waitForCall((head) => talk(begin, post, true, head));
   createEffect(() => { state.active; state.fresh; back = 0; reach(); });
-  createEffect(() => { const d = state.draft; if (!d || away.on) return; clearDraft(); setImages([...d.images]); fill(d.text); });
+  createEffect(() => { const d = state.draft; if (!d || away.on) return; clearDraft(); for (const f of held()) discard(f); setImages([...d.images]); setAttached([]); hold(d.files ?? []); fill(d.text); });
 
   return (
-    <div class="composer">
+    <div class="composer" classList={{ over: over() }}>
       <Show when={slash().length}>
         <div class="files-found commands" role="listbox" aria-label="Commands">
           <For each={slash()}>{(o, i) => (
@@ -270,9 +297,9 @@ export function Composer() {
           <For each={current()!.queue}>{(q) => (
             <li>
               <span class="dim">Queued</span>
-              <button class="words" onClick={() => edit(q)} title="Edit">{q.text || "Image"}</button>
-              <Button size="small" onClick={() => sendNow(q)}>{busy() ? "Steer" : "Send"}</Button>
-              <Tool icon="close" label="Remove from queue" onClick={() => unqueue(current()!.id, q.id)} />
+              <button class="words" onClick={() => edit(q)} title={["Edit", ...q.files.map((f) => f.name)].join("\n")}>{[q.text, ...q.files.map((f) => f.name)].filter(Boolean).join(" · ") || "Image"}</button>
+              <Button size="small" onClick={() => sendNow(q)}>{busy() ? "Send now" : "Send"}</Button>
+              <Tool icon="close" label="Remove from queue" onClick={() => { for (const f of q.files) discard(f); unqueue(current()!.id, q.id); }} />
             </li>
           )}</For>
         </ul>
@@ -284,11 +311,21 @@ export function Composer() {
           )}</For>
         </div>
       </Show>
+      <Show when={attached.length}>
+        <ul class="attached" aria-label="Attached files">
+          <For each={attached}>{(f) => (
+            <li title={f.name} style={{ "--part": `${Math.round((f.part ?? 0) * 100)}%` }}>
+              <FileName name={f.name} about={f.part === undefined ? f.about : `Copying ${Math.round(f.part * 100)}%`} />
+              <Tool icon="close" label={`Remove ${f.name}`} title="Remove" onClick={() => unhold(f.key)} />
+            </li>
+          )}</For>
+        </ul>
+      </Show>
       <textarea
         ref={box} rows={1} aria-label="Message" readOnly={speaking()}
-        placeholder={busy() ? TOUCH ? "Add to the work" : "Enter steers the work, Tab queues for after" : "What should Tephra do?"}
+        placeholder={over() ? "Drop files or folders here" : busy() ? TOUCH ? "Add to the work" : "Enter: tell it now. Tab: send when it is done" : "What should Tephra do?"}
         onInput={(e) => { setShut(false); setText(e.currentTarget.value); back = 0; setNote(""); quiet(); fit(); look(); }}
-        onPaste={(e) => { if (e.clipboardData?.files.length) { e.preventDefault(); add(e.clipboardData.files); } }}
+        onPaste={(e) => { if (e.clipboardData?.files.length) { e.preventDefault(); given(e.clipboardData).then(add); } }}
         onBlur={() => { search++; setFiles(null); setShut(true); }}
         onFocus={() => setShut(false)}
         onKeyDown={keys}
@@ -306,7 +343,7 @@ export function Composer() {
         <Show when={computer.stage === "download"}><span class="hint">Getting it: {Math.round(computer.done / 1048576)} of {Math.round((computer.total || 82_556_425) / 1048576)} MB{fmtRate(computer.rate) ? ` · ${fmtRate(computer.rate)}` : ""}</span></Show>
         <Show when={listening()}><span class="wave" aria-hidden="true"><Index each={voice.wave}>{(x) => <i style={{ transform: `scaleY(${0.08 + x() * 0.92})` }} />}</Index></span><span class="hint">{voice.free ? "Hands-free: pause to send" : `Listening ${Math.floor(voice.seconds / 60)}:${String(voice.seconds % 60).padStart(2, "0")}`}</span></Show>
         <Show when={voice.stage === "writing"}><span class="hint">Writing it down</span></Show>
-        <Show when={WEB}><label class="attach" title="Add images"><input type="file" accept="image/*" multiple onChange={(e) => { add(e.currentTarget.files ?? []); e.currentTarget.value = ""; }} aria-label="Add images" /><Icon name="photo" /></label></Show>
+        <label class="attach" title={WEB ? "Attach files" : "Attach files. You can also drop or paste them"}><input type="file" multiple onChange={(e) => { add([...(e.currentTarget.files ?? [])].map(single)); e.currentTarget.value = ""; }} aria-label="Attach files" /><Icon name="paperclip" /></label>
         <Show when={HEARS}><span class="ear" style={{ "--level": `${voice.level}` }}>
           <Show when={dictating()}><i /><i /><i /></Show>
           <IconButton size="large" variant="ghost-muted" class="mic" classList={{ on: dictating() }} icon={MIC} disabled={!!voice.stage && !dictating() && voice.stage !== "offer"}
@@ -321,8 +358,8 @@ export function Composer() {
         </Show></Show>
         <Show when={busy()} fallback={<IconButton size="large" variant="submit" class="send" icon={<Icon name="arrow-up" />} disabled={!ready()} onClick={send} aria-label="Send" title="Send (Enter)" />}>
           <Show when={filled() && !speaking()} fallback={<IconButton size="large" class="stop" icon={<Icon name="stop" />} onClick={stop} aria-label="Stop" title="Stop (Esc)" />}>
-            <Button onClick={queue} title="Tab: send after this finishes">Queue</Button>
-            <IconButton size="large" variant="submit" class="send" icon={<Icon name="arrow-up" />} onClick={send} aria-label="Steer" title="Enter: add to the work now" />
+            <Button onClick={queue} title="Tab: send when it is done">Send later</Button>
+            <IconButton size="large" variant="submit" class="send" icon={<Icon name="arrow-up" />} onClick={send} aria-label="Send now" title="Enter: tell it now" />
           </Show>
         </Show>
       </div>

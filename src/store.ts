@@ -5,6 +5,7 @@ import { CHECKER, checkPrompt, fixPrompt, readVerdict, VERDICT, type Verdict } f
 import { atEase, beAlone, beganAlone, handless, harmless, holdUp, inside, isAlone, join, noMore, runner, stays } from "./alone";
 import { describe, plainCommand } from "./command";
 import * as engine from "./engine";
+import { type Attached, parted, place, withFiles } from "./attach";
 import { save as pickPlace } from "@tauri-apps/plugin-dialog";
 import { notify } from "./notify";
 import { onScreen } from "./computer";
@@ -21,7 +22,7 @@ localStorage.mode ??= localStorage.models ? "ask" : "auto";
 export type Item = { id: string; type: string; [key: string]: any };
 export type Approval = { id: number | string; kind: "command" | "file" | "computer"; threadId: string; itemId: string; reason?: string; command?: string; tool?: string; args?: any };
 /** A message waiting for the current work to finish. */
-export type Queued = { id: number; text: string; images: string[] };
+export type Queued = { id: number; text: string; images: string[]; files: Attached[] };
 export type Session = {
   id: string; title: string; cwd: string; updated: number; loaded: boolean;
   turn: string | null; items: Item[]; plan: Point[];
@@ -54,7 +55,7 @@ export const [state, set] = createStore({
   active: null as string | null,
   approvals: [] as Approval[],
   /** Goes into the message box: a message that is edited again. */
-  draft: null as { text: string; images: string[] } | null,
+  draft: null as { text: string; images: string[]; files: Attached[] } | null,
   /** Speed of the prompt just read, shown until Basalt lists that request as finished. */
   prefilled: Number(localStorage.prefilled) || 0,
   /** The prompt Basalt is reading at this moment, or null. */
@@ -82,7 +83,7 @@ function chooseHere(key: "effort" | "mode", value: string) {
 }
 
 const blank = (id: string, cwd: string): Session => ({
-  id, cwd, title: "New session", updated: Date.now() / 1000, loaded: false,
+  id, cwd, title: "New chat", updated: Date.now() / 1000, loaded: false,
   turn: null, items: [], plan: [], tokens: 0, window: 0, error: "", checking: false, queue: [], checkTokens: 0,
 });
 
@@ -458,7 +459,7 @@ async function loadSessions() {
   batch(() => {
     for (const t of data)
       if (!state.sessions[t.id])
-        set("sessions", t.id, { ...blank(t.id, settings.moved[t.id] ?? t.cwd), title: t.name || firstLine(t.preview ?? "") || "New session", updated: t.updatedAt, ...jobs[t.id] });
+        set("sessions", t.id, { ...blank(t.id, settings.moved[t.id] ?? t.cwd), title: t.name || titleOf(t.preview ?? "") || "New chat", updated: t.updatedAt, ...jobs[t.id] });
   });
 }
 
@@ -491,6 +492,8 @@ const changedSomething = (items: Item[]) =>
 
 const isPrompt = (i: Item) => i.type === "userMessage";
 export const textOf = (i: Item) => i.content.map((c: any) => c.text ?? "").join("\n");
+/** A message as the user wrote it, and the files that went with it. */
+export const saidIn = (i: Item) => parted(i.content.map((c: any) => c.text ?? "").filter(Boolean).join("\n"));
 export const isFix = (i: Item) => isPrompt(i) && textOf(i).startsWith(fixPrompt([]).split("\n")[0]);
 
 /** True once the work is settled, so a queued message may start. */
@@ -646,7 +649,8 @@ async function editHere(id: string, item: Item) {
     if (last?.now === id) removeHere(id, true); // a step back from a step back: the first one stays the one to return to
     setRewound({ now, before: last?.now === id ? last.before : id });
     set("sessions", id, "hidden", true);
-    set("draft", { text: textOf(item), images: item.content.filter((c: any) => c.type === "image" && c.url?.startsWith("data:")).map((c: any) => c.url) });
+    const { words, files } = saidIn(item);
+    set("draft", { text: words, files, images: item.content.filter((c: any) => c.type === "image" && c.url?.startsWith("data:")).map((c: any) => c.url) });
   } catch (e) {
     set("sessions", id, "error", sentence(e));
   }
@@ -657,7 +661,7 @@ function undoEditHere() {
   if (!r) return;
   setRewound(null);
   set("sessions", r.before, "hidden", false);
-  set("draft", { text: "", images: [] });
+  set("draft", { text: "", images: [], files: [] });
   openHere(r.before);
   removeHere(r.now, true);
 }
@@ -665,7 +669,7 @@ function undoEditHere() {
 /** Deletes the message being edited and all that came after it. */
 async function dropEditHere() {
   if (!canUndoEdit()) return;
-  set("draft", { text: "", images: [] });
+  set("draft", { text: "", images: [], files: [] });
   await leaveOut();
 }
 /** Deletes a message and all that came after it. Files stay as they are. */
@@ -702,6 +706,8 @@ async function openHere(id: string) {
 }
 
 const firstLine = (text: string) => text.trim().split("\n")[0].slice(0, 80);
+/** The first line of a message, or the name of its file if it has no words. */
+const titleOf = (text: string) => { const { words, files } = parted(text); return firstLine(words) || (files[0]?.name ?? ""); };
 
 async function renameHere(id: string, title: string) {
   const old = state.sessions[id].title;
@@ -761,9 +767,9 @@ async function findFilesHere(query: string): Promise<string[]> {
 }
 
 let queued = 0;
-function enqueueHere(text: string, images: string[]) {
+function enqueueHere(text: string, images: string[], files: Attached[] = []) {
   const s = current();
-  if (s) set("sessions", s.id, "queue", (q) => [...q, { id: ++queued, text, images }]);
+  if (s) set("sessions", s.id, "queue", (q) => [...q, { id: ++queued, text, images, files }]);
 }
 function unqueueHere(id: string, item: number) {
   set("sessions", id, "queue", (q) => q.filter((x) => x.id !== item));
@@ -777,13 +783,22 @@ export async function drain(id: string) {
   if (!s || s.turn || s.checking || !s.queue.length || state.phase !== "ready") return;
   if (draining.has(id)) return;
   draining.add(id);
-  const there = await lookAt(id).finally(() => draining.delete(id));
-  if (!there || !state.sessions[id] || s.turn || s.checking || !s.queue.length) return;
-  const next = s.queue[0];
+  const first = s.queue[0].id;
+  let files: Attached[] = [];
+  try {
+    if (!(await lookAt(id)) || s.queue[0]?.id !== first) return;
+    // It stays in the queue until its files are where the model finds them.
+    files = await place(s.cwd, s.queue[0].files);
+    if (files.length && state.sessions[id]) set("sessions", id, "queue", (q) => q.id === first, "files", files);
+  } catch (e) {
+    return void (state.sessions[id] && set("sessions", id, "error", sentence(e)));
+  } finally { draining.delete(id); }
+  if (!state.sessions[id] || s.turn || s.checking || s.queue[0]?.id !== first) return;
+  const next = { ...s.queue[0] };
   unqueueHere(id, next.id);
   rounds.delete(id);
   join(id);
-  send(id, next.text, [...next.images]);
+  send(id, next.text, [...next.images], false, files);
 }
 
 const NO_FOLDER = "The user chose no project. The current folder is an empty one made for this session.";
@@ -820,13 +835,13 @@ async function haveHands(id: string, again = false): Promise<void> {
 const inputOf = (text: string, images: string[]) => [...images.map((url) => ({ type: "image", url })), ...(text ? [{ type: "text", text, text_elements: [] }] : [])];
 /** Goes up with every message sent, so that the window goes to it. */
 export const [sentCount, setSentCount] = createSignal(0);
-function showSent(id: string, text: string, images: string[]) {
-  set("sessions", id, "items", (i) => [...i, { id: `local-${Date.now()}`, type: "userMessage", local: true, content: inputOf(text, images) }]);
+function showSent(id: string, text: string, images: string[], files: Attached[] = []) {
+  set("sessions", id, "items", (i) => [...i, { id: `local-${Date.now()}`, type: "userMessage", local: true, content: inputOf(withFiles(text, files), images) }]);
   if (id === state.active) setSentCount((n) => n + 1);
 }
 const unshow = (id: string) => state.sessions[id] && set("sessions", id, "items", (i) => i.filter((x) => !x.local));
 
-async function submitHere(text: string, images: string[] = []) {
+async function submitHere(text: string, images: string[] = [], files: Attached[] = []) {
   heardDone(text);
   goesOn = null;
   let s = current(), made = false;
@@ -838,7 +853,7 @@ async function submitHere(text: string, images: string[] = []) {
       cwd, model: state.model, sandbox: sandbox(), ...approvals(), ...(folder ? {} : { developerInstructions: NO_FOLDER }),
     });
     const id = r.thread.id;
-    set("sessions", id, { ...blank(id, r.cwd), title: firstLine(text) || "Image", loaded: true });
+    set("sessions", id, { ...blank(id, r.cwd), title: firstLine(text) || files[0]?.name || "Image", loaded: true });
     set("active", id);
     s = state.sessions[id];
     made = true;
@@ -849,9 +864,10 @@ async function submitHere(text: string, images: string[] = []) {
   const id = s.id;
   join(id);
   archiveHere(id, false);
-  showSent(id, text, images);
+  showSent(id, text, images, files);
   try {
     if (!s.turn) { await loading.get(id); await haveHands(id); }
+    files = await place(s.cwd, files);
   } catch (e) {
     if (!state.sessions[id]) return;
     // The words go back into the box only where they were typed. In a chat that is no longer open they stay as not sent.
@@ -863,7 +879,7 @@ async function submitHere(text: string, images: string[] = []) {
   if (!state.sessions[id]) return;
   stopCheck(s.id);
   rounds.delete(s.id);
-  await send(s.id, text, images, true);
+  await send(s.id, text, images, true, files);
   if (rewound()?.now === s.id && !state.sessions[s.id].error) await leaveOut();
 }
 
@@ -878,10 +894,10 @@ async function leaveOut() {
   await engine.request("thread/archive", { threadId: back.before }).then(() => set("sessions", back.before, undefined!), () => set("sessions", back.before, "hidden", false));
 }
 
-async function send(id: string, text: string, images: string[] = [], shown = false) {
+async function send(id: string, text: string, images: string[] = [], shown = false, files: Attached[] = []) {
   const s = state.sessions[id];
-  const input = inputOf(text, images);
-  if (!shown) showSent(id, text, images);
+  const input = inputOf(withFiles(text, files), images);
+  if (!shown) showSent(id, text, images, files);
   try {
     // A message sent while the agent works steers the work in progress.
     if (s.turn) {
@@ -895,7 +911,7 @@ async function send(id: string, text: string, images: string[] = [], shown = fal
         if (tools) invoke("computer_spoke", { session: id, words: text, moment: "never" }).catch(() => {});
         // The work ended, or cannot be steered, at that moment: send it next instead of losing it.
         unshow(id);
-        set("sessions", id, "queue", (q) => [{ id: ++queued, text, images }, ...q]);
+        set("sessions", id, "queue", (q) => [{ id: ++queued, text, images, files }, ...q]);
         drain(id);
       }
     } else {

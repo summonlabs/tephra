@@ -39,9 +39,9 @@ export function ShownTasks() {
   onMount(() => run(refreshLessons));
   const name = (l: Lesson, box: HTMLInputElement) => { const to = box.value.trim(); if (!to || to === l.name) box.value = l.name; else run(() => renameLesson(l.name, to)); };
   return (
-    <Group name="Shown tasks" now={lessons().length ? String(lessons().length) : undefined}>
+    <Group name="Tasks you show Tephra" now={lessons().length ? String(lessons().length) : undefined}>
       <div class="card">
-        <Toggle name="Let me show it tasks" hint="Say “watch me do this”, do it with your own mouse and keyboard, and say “done”. Later, ask for it by name. A mark stands at the top of the screen for as long as Tephra watches. Passwords are never read, and nothing leaves this PC."
+        <Toggle name="Learn tasks by watching me" hint="Say “watch me do this”, do it with your own mouse and keyboard, and say “done”. Later, ask for it by name. A mark stands at the top of the screen for as long as Tephra watches. Passwords are never read, and nothing leaves this PC."
           on={settings.lessons} set={(v) => { change("lessons", v); if (!v && watch()) run(dropWatching); }} />
         <Show when={settings.lessons && !watch()}><Row name="Show a task now"><Button onClick={() => run(() => startWatching())}>Watch me</Button></Row></Show>
         <For each={lessons()}>{(l) => (

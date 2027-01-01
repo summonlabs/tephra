@@ -22,6 +22,17 @@ export function Fold(p: { class?: string; head: JSX.Element; children: JSX.Eleme
   );
 }
 
+/** A file in a message. Where there is no room the end of its name still shows, as that tells what it is. */
+export function FileName(p: { name: string; about: string }) {
+  const at = () => { const n = p.about.startsWith("folder") ? -1 : p.name.lastIndexOf("."); return Math.max(0, (n > 0 && p.name.length - n < 9 ? n : p.name.length) - 5); };
+  return (
+    <>
+      <Icon name={p.about.startsWith("folder") ? "folder" : "file-document"} />
+      <span class="named"><span class="of"><span>{p.name.slice(0, at())}</span><span>{p.name.slice(at())}</span></span><small>{p.about}</small></span>
+    </>
+  );
+}
+
 export type Choice = { value: string; label: string; hint?: string };
 export function Pick(p: { label: string; value: string; choices: Choice[]; up?: boolean; disabled?: boolean; onPick: (value: string) => void }) {
   return (

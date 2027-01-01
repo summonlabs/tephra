@@ -26,7 +26,7 @@ export const Row = (p: { name: string; hint?: string; line?: boolean; children: 
   <div class="setting" classList={{ line: p.line }}><div><div>{p.name}</div><Show when={p.hint}><small>{p.hint}</small></Show></div><div class="control">{p.children}</div></div>
 );
 export const Toggle = (p: { name: string; hint?: string; on: boolean; set: (on: boolean) => void }) => (
-  <Row name={p.name} hint={p.hint}><Switch checked={p.on} onChange={p.set} hideLabel>{p.name}</Switch></Row>
+  <Row line name={p.name} hint={p.hint}><Switch checked={p.on} onChange={p.set} hideLabel>{p.name}</Switch></Row>
 );
 
 /** Which rows are open. They stay so while Tephra runs. */
@@ -75,7 +75,7 @@ function Compaction() {
   return (
     <Group name="Compaction" now={context() ? `At ${tokens().toLocaleString("en-US")} tokens` : undefined}>
       <Show when={context()} fallback={<p class="note">Load a model in Basalt to set this.</p>}>
-        <p class="note">When a session reaches this size, Codex sums it up to make room.</p>
+        <p class="note">When a chat reaches this size, Codex sums it up to make room.</p>
         <div class="pair">
           <NumberBox label="Compact at percent of context" value={percent()} unit="%" set={(n) => take("percent", n)} />
           <NumberBox label="Compact at tokens" value={tokens()} unit={`of ${context().toLocaleString("en-US")} tokens`} set={(n) => take("tokens", n)} />
@@ -147,11 +147,11 @@ function Remote() {
   return (
     <Group name="In the browser and on your phone" now={!settings.remote ? "Off" : !settings.phone ? "This PC" : settings.devices.length ? `${settings.devices.length} linked` : "Phone on"}>
       <div class="card">
-        <Toggle name="Local address" hint="Use Tephra from a web page or a script on this PC." on={settings.remote} set={switchRemote} />
+        <Toggle name="Use in the browser" hint="Use Tephra from a web page or a script on this PC." on={settings.remote} set={switchRemote} />
         <Show when={remote.error}><p class="error">{remote.error}</p></Show>
         <Show when={remote.link}><div class="link"><code>{remote.link}</code><Copy text={() => remote.link} label="Copy the address" /></div></Show>
         <Show when={settings.remote}>
-          <Toggle name="Phone too" hint="For devices on your home network that you link, one by one." on={settings.phone} set={switchPhone} />
+          <Toggle name="Use on your phone" hint="For devices on your home network that you link, one by one." on={settings.phone} set={switchPhone} />
           <Show when={remote.phone}>
             <div class="link"><code>{remote.phone}</code><Copy text={() => remote.phone} label="Copy the phone's address" /></div>
             <p class="note">{remote.asking ? "Making Windows let phones in. Say yes if it asks." : "Open it on the phone, on the same Wi-Fi. It shows a number to type here."}</p>
@@ -185,7 +185,7 @@ function Slide(p: { name: string; hint?: string; value: number; unit: string; mi
   const take = (n: number) => p.set(Math.round(Math.min(p.max, Math.max(p.min, n))));
   return (
     <Row name={p.name} hint={p.hint}>
-      <input type="range" aria-label={p.name} min={p.min} max={p.max} step={p.step ?? 1} value={p.value} onInput={(e) => take(+e.currentTarget.value)} />
+      <input type="range" aria-label={p.name} min={p.min} max={p.max} step={p.step ?? 1} value={p.value} style={{ "--at": `${((p.value - p.min) / (p.max - p.min)) * 100}%` }} onInput={(e) => take(+e.currentTarget.value)} />
       <NumberBox label={`${p.name} value`} value={p.value} unit={p.unit} set={take} />
     </Row>
   );
@@ -200,10 +200,10 @@ function OwnMouse() {
   return (
     <div class="card">
       <Toggle name="Wait before Send and Delete" hint="A click or key that cannot be taken back is shown first and waits 2.5 seconds. Say stop or press Esc to keep it from happening. Not in games." on={p().careful} set={(v) => change("pointer", "careful", v)} />
-      <Toggle name="Glowing edge around the monitor" hint="Around the monitor the model works on, for as long as it works. In the cursor's color." on={p().border} set={(v) => change("pointer", "border", v)} />
+      <Toggle name="Glowing edge around the monitor" hint="Around the monitor the model works on, for as long as it works, and for a moment when you say which monitor it should use. In the cursor's color." on={p().border} set={(v) => change("pointer", "border", v)} />
       <Toggle name="A mouse of its own" hint="The model works in one window, also behind others, and you keep your mouse and keyboard. Off, it uses yours." on={p().own} set={(v) => change("pointer", "own", v)} />
       <Show when={p().own}>
-        <Toggle name="Go on when minimized" hint="Minimize the window it works in, and it goes on unseen. Click it in the taskbar to bring it back. Off, it waits until the window is open again." on={p().unseen} set={(v) => change("pointer", "unseen", v)} />
+        <Toggle name="Keep working when minimized" hint="Minimize the window it works in, and it works on unseen. Its dialogs, such as Save as, stay hidden too. Click it in the taskbar to bring it back. Off, it waits until the window is open again." on={p().unseen} set={(v) => change("pointer", "unseen", v)} />
         <Toggle name="Share my mouse" hint="For playing or working in the same window together. While that window is in front and your hand is still, the model clicks with your mouse and puts it back. Drawing in some programs, such as Paint, needs this. Off, your mouse is never moved." on={p().share} set={(v) => change("pointer", "share", v)} />
         <Toggle name="Show its cursor in apps" hint="Where the model is in its window. Off, it works just the same and nothing is drawn." on={p().show} set={(v) => change("pointer", "show", v)} />
         <Show when={p().show}>
@@ -236,7 +236,7 @@ function OnScreen() {
           <Row name="Screen"><Pick label="Screen" value={settings.readout.screen} choices={choices()} onPick={(v) => change("readout", "screen", v)} /></Row>
           <Toggle name="Hide while Tephra is in front" hint="Tephra shows these numbers at the bottom left itself." on={settings.readout.aside} set={(v) => change("readout", "aside", v)} />
           <Toggle name="Show in recordings" hint="For demos: recordings and screenshots then show the numbers and the chat. The model sees them too while it uses this PC." on={settings.readout.recorded} set={(v) => change("readout", "recorded", v)} />
-          <Row name="Percent precision" hint="Decimals for cache, prefill and drafts, here and in the bottom bar."><Pick label="Percent precision" value={String(settings.precision)} choices={[...PRECISION]} onPick={(v) => change("precision", +v as 0 | 1 | 2)} /></Row>
+          <Row name="Percent precision" hint="Decimals for cache, prefill and drafts, here and at the bottom of Tephra."><Pick label="Percent precision" value={String(settings.precision)} choices={[...PRECISION]} onPick={(v) => change("precision", +v as 0 | 1 | 2)} /></Row>
           <Row name="Columns" hint="How many numbers stand side by side."><Pick label="Columns" value={String(settings.readout.columns)} choices={[1, 2, 3, 4, 6].map((n) => ({ value: String(n), label: String(n) }))} onPick={(v) => change("readout", "columns", +v)} /></Row>
           <Row name="Numbers" hint="Drag to change the order.">
             <ul class="arrange" aria-label="Numbers on the screen">
@@ -358,8 +358,8 @@ export function SettingsPanel() {
           <div class="card">
           <Row name="View" hint={VIEWS.find((v) => v.value === settings.view)?.hint}><Pick label="Chat view" value={settings.view} choices={VIEWS} onPick={(v) => change("view", v)} /></Row>
           <Toggle name="Open the last chat" hint="At launch, instead of the start screen." on={settings.reopen} set={(v) => change("reopen", v)} />
-          <Toggle name="Checker" hint="A second session checks finished work." on={settings.checker} set={(v) => change("checker", v)} />
-          <Toggle name="Continue interrupted jobs" hint="If Basalt or Codex stops in the middle of a job with a task list, Tephra goes on with the job by itself after 30 seconds. After a restart of Tephra it waits until you press Go on." on={settings.carryOn} set={(v) => change("carryOn", v)} />
+          <Toggle name="Checker" hint="After work that changed something, the model checks it once more, in a chat of its own." on={settings.checker} set={(v) => change("checker", v)} />
+          <Toggle name="Continue interrupted jobs" hint="If Basalt or Codex stops in the middle of a job with a task list, Tephra goes on with the job by itself after 30 seconds. After a restart of Tephra it waits until you press Continue." on={settings.carryOn} set={(v) => change("carryOn", v)} />
           </div>
         </Group>
         <Show when={!WEB}><Schedule /></Show>
@@ -376,7 +376,7 @@ export function SettingsPanel() {
         <Show when={!WEB}><OnScreen /></Show>
         <Show when={!WEB}><Voice /></Show>
         <Show when={!WEB}><Remote /></Show>
-        <Group name="Bottom bar" now={`${BAR.filter((b) => settings.bar[b.value]).length} of ${BAR.length}`}>
+        <Group name="Numbers at the bottom" now={`${BAR.filter((b) => settings.bar[b.value]).length} of ${BAR.length}`}>
           <div class="card">
           <For each={BAR}>{(b) => <Toggle name={b.label} on={settings.bar[b.value]} set={(v) => change("bar", b.value, v)} />}</For>
           <Row name="Percent precision"><Pick label="Percent precision" value={String(settings.precision)} choices={[...PRECISION]} onPick={(v) => change("precision", +v as 0 | 1 | 2)} /></Row>
@@ -384,7 +384,7 @@ export function SettingsPanel() {
         </Group>
         <Group name="Look">
           <div class="card">
-          <Row name="Start screen brightness"><input type="range" aria-label="Background brightness" min="0" max="100" value={settings.brightness} onInput={(e) => change("brightness", +e.currentTarget.value)} /><NumberBox label="Background brightness percent" value={settings.brightness} unit="%" set={(n) => change("brightness", Math.round(Math.min(100, n)))} /></Row>
+          <Row name="Start screen brightness"><input type="range" aria-label="Background brightness" min="0" max="100" value={settings.brightness} style={{ "--at": `${settings.brightness}%` }} onInput={(e) => change("brightness", +e.currentTarget.value)} /><NumberBox label="Background brightness percent" value={settings.brightness} unit="%" set={(n) => change("brightness", Math.round(Math.min(100, n)))} /></Row>
           <Row name="Text size"><NumberBox label="Text size" value={settings.zoom} unit="%" set={(n) => change("zoom", Math.round(Math.min(200, Math.max(70, n))))} /></Row>
           </div>
         </Group>

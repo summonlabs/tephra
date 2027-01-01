@@ -27,7 +27,7 @@ function PartRow(p: { part: Part; tokens: number }) {
   const [open, setOpen] = createSignal(false);
   const [text] = createResource(() => open() && current()?.id, (id) => invoke<string>("session_part", { id, line: p.part.line, sub: p.part.sub }).catch(String));
   return (
-    <Fold class="part" onOpen={setOpen} head={<><span class="path">{p.part.title || "Empty"}</span><span class="dim">{short(p.tokens)}</span></>}>
+    <Fold class="part" onOpen={setOpen} head={<><span class="path" title={p.part.title}>{p.part.title || "Empty"}</span><span class="dim">{short(p.tokens)}</span></>}>
       <pre class="output">{text() ?? "Reading…"}</pre>
     </Fold>
   );
@@ -113,8 +113,8 @@ function Session() {
   const [many, setMany] = createSignal(20);
 
   return (
-    <Show when={id()} fallback={<p class="note">Open a session to see its context.</p>}>
-      <Show when={base()} fallback={<p class="note">{wrong() || (log() ? "No requests yet." : "Reading the session…")}</p>}>
+    <Show when={id()} fallback={<p class="note">Open a chat to see what it is made of.</p>}>
+      <Show when={base()} fallback={<p class="note">{wrong() || (log() ? "No requests yet." : "Reading the chat…")}</p>}>
         <section>
           <h3>In the context <span>{n(base()!.input)} tokens, {pct(base()!.input, context())} of {n(context())}</span></h3>
           <div class="stack" role="img" aria-label="Context by kind">
@@ -126,7 +126,7 @@ function Session() {
           <For each={KINDS}>{(_, k) => <Kind kind={k()} tokens={base()!.mix[k()]} total={base()!.input} parts={live().filter((p) => p.kind === k())} />}</For>
         </section>
         <section>
-          <h3>Requests <span>{n(requests().length)}{every() > 1 ? `, ${every()} to a bar` : ""}</span></h3>
+          <h3>Requests <span>{n(requests().length)}{every() > 1 ? `, ${every()} per bar` : ""}</span></h3>
           <div class="bars" onPointerLeave={() => setOver(null)}>
             <For each={bars()}>{(i) => (
               <button aria-label={`Request ${i + 1}, ${n(requests()[i]?.input ?? 0)} tokens`} classList={{ on: picked() === i, cut: squeezed(i) }}
@@ -184,7 +184,7 @@ function Session() {
           )}</For>
           <Show when={commands().length > many()}><button class="more" onClick={() => setMany(many() + 50)}>Show more</button></Show>
         </section>
-        <div class="buttons"><Button onClick={() => exportSession(id()!)}>Export session</Button></div>
+        <div class="buttons"><Button onClick={() => exportSession(id()!)}>Export chat</Button></div>
       </Show>
     </Show>
   );
@@ -212,11 +212,11 @@ function Everything() {
   const place = () => days().findIndex((d) => d.day.toDateString() === chosen());
   const shown = () => days()[over() ?? (place() < 0 ? DAYS - 1 : place())];
   return (
-    <Show when={all()} fallback={<p class="note">{all.error ? String(all.error) : "Reading every session…"}</p>}>
+    <Show when={all()} fallback={<p class="note">{all.error ? String(all.error) : "Reading every chat…"}</p>}>
       <section>
         <h3>All time</h3>
         <div class="tiles">
-          <Tile name="sessions" value={n(all()!.sessions)} /><Tile name="requests" value={short(total(3))} /><Tile name="read" value={short(total(0))} />
+          <Tile name="chats" value={n(all()!.sessions)} /><Tile name="requests" value={short(total(3))} /><Tile name="read" value={short(total(0))} />
           <Tile name="reused" value={pct(total(1), total(0))} /><Tile name="written" value={short(total(2))} />
         </div>
       </section>

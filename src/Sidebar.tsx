@@ -78,11 +78,11 @@ function Row(p: { id: string }) {
           <Show when={state.approvals.some((a) => a.threadId === p.id)} fallback={<Show when={s()?.turn || s()?.checking}><Spinner class="working" /></Show>}>
             <span class="wait">needs you</span>
           </Show>
-          <Show when={s() && !s()!.turn && isOpen(s()!.plan)}><span class="wait" title="A job with points left to do">{doneIn(s()!.plan)} of {s()!.plan.length}</span></Show>
+          <Show when={s() && !s()!.turn && isOpen(s()!.plan)}><span class="wait" title="A job that is not finished">{doneIn(s()!.plan)} of {s()!.plan.length}</span></Show>
           {s()?.title}
         </button>
       }>
-        <input value={s()?.title} aria-label="Session name" ref={(el) => queueMicrotask(() => { el.focus(); el.select(); })}
+        <input value={s()?.title} aria-label="Chat name" ref={(el) => queueMicrotask(() => { el.focus(); el.select(); })}
           onBlur={(e) => save(e.currentTarget.value)}
           onKeyDown={(e) => {
             if (e.key === "Enter") save(e.currentTarget.value);
@@ -91,14 +91,14 @@ function Row(p: { id: string }) {
       </Show>
       <Show when={mode() === ""}>
         <Menu placement="bottom-end">
-          <Menu.Trigger as={IconButton} class="tools" size="small" variant="ghost-muted" icon={<Icon name="outline-dots" />} aria-label="Session menu" />
+          <Menu.Trigger as={IconButton} class="tools" size="small" variant="ghost-muted" icon={<Icon name="outline-dots" />} aria-label="Chat menu" />
           <Menu.Portal>
             <Menu.Content>
               <Menu.Item onSelect={() => pin(p.id, !settings.pinned.includes(p.id))}>{settings.pinned.includes(p.id) ? "Unpin" : "Pin"}</Menu.Item>
               <Menu.Item onSelect={() => setMode("rename")}>Rename</Menu.Item>
               <Menu.Item onSelect={() => fork(p.id)}>Fork</Menu.Item>
               <Menu.Item onSelect={() => exportSession(p.id)}>Export</Menu.Item>
-              <Menu.Item onSelect={() => navigator.clipboard.writeText(p.id)}>Copy session ID</Menu.Item>
+              <Menu.Item onSelect={() => navigator.clipboard.writeText(p.id)}>Copy chat ID</Menu.Item>
               <Show when={p.id === state.active && !s()?.turn}><Menu.Item onSelect={compactNow}>Compact now</Menu.Item></Show>
               <Show when={settings.archived.includes(p.id)} fallback={<Show when={!s()?.turn}><Menu.Item onSelect={() => archive(p.id, true)}>Archive</Menu.Item></Show>}>
                 <Menu.Item onSelect={() => archive(p.id, false)}>Bring back</Menu.Item>
@@ -134,7 +134,7 @@ function Folder(p: { path: string }) {
         <Show when={editing()} fallback={<>
           <span>{fileName(p.path)}</span>
           <Tool icon="edit" label="Rename folder" title="Rename this folder, here and on the PC" onClick={() => setEditing(true)} />
-          <Tool icon="plus" label="New session here" onClick={() => newSession(p.path)} />
+          <Tool icon="plus" label="New chat here" onClick={() => newSession(p.path)} />
         </>}>
           <input value={fileName(p.path)} aria-label="Folder name" readOnly={busy()} ref={(el) => queueMicrotask(() => { el.focus(); el.select(); })} onInput={() => setWrong("")}
             onKeyDown={(e) => { if (e.key === "Enter") save(e.currentTarget.value); if (e.key === "Escape") { e.stopPropagation(); leave(); } }} onBlur={() => { if (!busy()) leave(); }} />
@@ -189,10 +189,10 @@ export function Sidebar() {
   return (
     <aside>
       <Edge of="sidebar" />
-      <Button class="new" size="large" icon="new-session" onClick={() => newSession()} title="Ctrl+N">New session</Button>
+      <Button class="new" size="large" icon="new-session" onClick={() => newSession()} title="Ctrl+N">New chat</Button>
       <div class="finding">
-      <TextInput class="find" type="search" leadingIcon={<Icon name="magnifying-glass" />} placeholder="Search sessions" aria-label="Search sessions" value={find()} onInput={(e) => setFind(e.currentTarget.value)} />
-        <button class="choose" classList={{ on: !!ticked() }} aria-pressed={!!ticked()} aria-label="Select sessions" title="Select sessions to delete" disabled={busy() || (!ticked() && !seen().length)} onClick={() => (ticked() ? leave() : setTicked(new Set<string>()))}>
+      <TextInput class="find" type="search" leadingIcon={<Icon name="magnifying-glass" />} placeholder="Search chats" aria-label="Search chats" value={find()} onInput={(e) => setFind(e.currentTarget.value)} />
+        <button class="choose" classList={{ on: !!ticked() }} aria-pressed={!!ticked()} aria-label="Select chats" title="Select chats to delete" disabled={busy() || (!ticked() && !seen().length)} onClick={() => (ticked() ? leave() : setTicked(new Set<string>()))}>
           <svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true"><path d="M2.5 2.5h11v11h-11zM5 8.2l2.2 2.2L11 6" fill="none" stroke="currentColor" /></svg>
         </button>
       </div>
@@ -210,7 +210,7 @@ export function Sidebar() {
         </div>
       </Show>
       <nav>
-        <For each={folders()} fallback={<Show when={find()}><div class="dim none">No sessions match.</div></Show>}>{(key) => {
+        <For each={folders()} fallback={<Show when={find()}><div class="dim none">No chats found.</div></Show>}>{(key) => {
           const mine = createMemo(() => inOrder(shown().filter((s) => groupOf(s) === key)));
           const hold = (e: PointerEvent & { currentTarget: HTMLElement }) => {
             const row = (e.target as Element).closest<HTMLElement>(".session");
@@ -231,7 +231,7 @@ export function Sidebar() {
                   <button aria-expanded={old() || !!find()} onClick={() => setOld(!old())}>Archived ({mine().length})</button>
                 </Show></h2>
               }>
-                <Show when={key !== CHATS} fallback={<h2 title={state.chats}><span>Chats</span><Tool icon="plus" label="New session here" onClick={() => newSession("")} /></h2>}>
+                <Show when={key !== CHATS} fallback={<h2 title={state.chats}><span>Chats</span><Tool icon="plus" label="New chat here" onClick={() => newSession("")} /></h2>}>
                   <Folder path={mine()[0]?.cwd ?? key} />
                 </Show>
               </Show>
@@ -244,7 +244,7 @@ export function Sidebar() {
       <footer>
         <Stats />
         <Show when={!WEB}><span class="version">{version}</span></Show>
-        <Tool icon="window-analytics" label="All sessions" onClick={() => toggleContext(true)} />
+        <Tool icon="window-analytics" label="All chats" onClick={() => toggleContext(true)} />
         <Tool icon="settings-gear" label="Settings" title="Settings (Ctrl+,)" onClick={() => toggle("settings")} />
       </footer>
     </aside>

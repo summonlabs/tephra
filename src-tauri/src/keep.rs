@@ -416,7 +416,7 @@ impl Store {
                 let Some(e) = t.files.get_mut(&name) else {
                     let Some(state) = whole(&path) else { continue };
                     // It was opened, saved under a new name, or written over another file of which there is no copy.
-                    if state.written < d.since { self.watch(&mut t, &path, None, sure, &mut known, &mut left); continue; }
+                    if state.written + BEHIND < d.since { self.watch(&mut t, &path, None, sure, &mut known, &mut left); continue; }
                     let before = (state.made < d.since).then(State::default);
                     let doubt = (!sure && shows(&path) != Some(true)).then_some(Doubt::Name);
                     t.files.insert(name, Entry { path, before, now: Some(state), changed: true, doubt, named: sure, window: true, ..Default::default() });
@@ -427,7 +427,7 @@ impl Store {
                 let now = against(&path, &e.now);
                 if same(&now, &e.now) { continue; }
                 // Written before this began, so by somebody else.
-                if now.as_ref().is_some_and(|n| n.written < d.since) { self.watch(&mut t, &path, None, sure, &mut known, &mut left); continue; }
+                if now.as_ref().is_some_and(|n| n.written + BEHIND < d.since) { self.watch(&mut t, &path, None, sure, &mut known, &mut left); continue; }
                 (e.changed, e.now, saved) = (true, now, true);
                 if !sure && e.doubt.is_none() && shows(&path) != Some(true) { e.doubt = Some(Doubt::Name); }
             }

@@ -77,7 +77,7 @@ export function Find(p: { in: () => HTMLElement; close: () => void }) {
   onCleanup(clear);
   return (
     <div class="find-bar" role="search">
-      <input ref={box} aria-label="Find in this session" placeholder="Find in this session" onInput={search}
+      <input ref={box} aria-label="Find in this chat" placeholder="Find in this chat" onInput={search}
         onKeyDown={(e) => { if (e.key === "Enter") { e.preventDefault(); go(at() + (e.shiftKey ? -1 : 1)); } if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); p.close(); } }} />
       <span class="dim">{hits().length ? `${at() + 1} of ${hits().length}` : box?.value ? "None" : ""}</span>
       <Tool icon="chevron-down" class="up" label="Previous match" title="Previous (Shift+Enter)" onClick={() => go(at() - 1)} />

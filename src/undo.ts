@@ -45,7 +45,7 @@ export const jobTurns = (...a: Parameters<typeof jobRequests>): string[] => jobR
 const name = (path: string) => path.split(/[\\/]/).filter(Boolean).pop() ?? path;
 const list = (all: string[]) => (all.length > 4 ? `${all.slice(0, 3).join(", ")} and ${all.length - 3} more` : all.length > 1 ? `${all.slice(0, -1).join(", ")} and ${all.at(-1)}` : all[0] ?? "");
 const WHY: Record<Doubt, string> = {
-  others: "was changed by someone else as well", meanwhile: "changed while a command ran that does not name it, and may be your own work",
+  others: "was changed by someone else as well", meanwhile: "changed while a command was running, so the change may be your own",
   unsaved: "had changes that were not saved when the work began, and the copy does not have those", name: "may be another file with the same name",
 };
 /** What came of it, in a line for the user, and in full for the model. */

@@ -12,10 +12,10 @@ export function Job(p: { live: boolean }) {
       <ul class="plan"><For each={plan()}>{(s) => <li class={s.status}>{s.step}</li>}</For></ul>
       <Show when={!p.live && isOpen(plan())}>
         <div class="went-back" role="status">
-          <span>{doneIn(plan())} of {plan().length} done.{current()!.goesOn ? " Goes on by itself in half a minute." : ""}</span>
+          <span>{doneIn(plan())} of {plan().length} done.{current()!.goesOn ? " Continues by itself in half a minute." : ""}</span>
           <span class="sure">
-            <Button size="small" variant="contrast" disabled={state.phase !== "ready"} title="Looks how things stand first. What is done is not done again" onClick={takeUp}>Go on</Button>
-            <Show when={current()!.goesOn} fallback={<Button size="small" title="Forgets the list. What was done stays" onClick={dropJob}>Drop the list</Button>}>
+            <Button size="small" variant="contrast" disabled={state.phase !== "ready"} title="Looks how things stand first. What is done is not done again" onClick={takeUp}>Continue</Button>
+            <Show when={current()!.goesOn} fallback={<Button size="small" title="The job is not continued. What was done stays" onClick={dropJob}>Forget the list</Button>}>
               <Button size="small" onClick={notNow}>Not now</Button>
             </Show>
           </span>

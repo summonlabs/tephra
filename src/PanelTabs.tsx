@@ -8,7 +8,7 @@ export const PanelTabs = () => (
     <Tabs.List>
       <Tabs.Trigger value="settings">Settings</Tabs.Trigger>
       <Tabs.Trigger value="context">Context</Tabs.Trigger>
-      <Tabs.Trigger value="all">All sessions</Tabs.Trigger>
+      <Tabs.Trigger value="all">All chats</Tabs.Trigger>
     </Tabs.List>
   </Tabs>
 );

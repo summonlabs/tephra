@@ -3,7 +3,7 @@
 import { createEffect, createSignal, onCleanup, Show, untrack } from "solid-js";
 import { createStore } from "solid-js/store";
 import { Channel, invoke, WEB } from "./bridge";
-import { called, starts } from "./call";
+import { CALLS, called, starts } from "./call";
 import { hearing } from "./hearing";
 import { joined, type Mic, openMic, RATE } from "./mic";
 import { Tool } from "./parts";
@@ -51,7 +51,7 @@ function wait(start: (head: Head) => void): () => void {
   let on = true, mic: Mic | null = null;
   const shut = () => { mic?.close(); mic = null; };
   const listen = async () => {
-    const voiced = hearing(), ear = starts(voiced);
+    const voiced = hearing(CALLS), ear = starts(voiced);
     const own: Mic = await openMic((piece) => {
       const sound = ear.take(piece);
       if (sound) read(sound);

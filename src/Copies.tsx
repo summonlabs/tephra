@@ -22,7 +22,7 @@ function Asked(p: { turns: string[] }) {
   return (
     <Show when={mine()}>{(q) => (
       <div class="outcome">
-        <Fold head={<span>{q().files.length === 1 ? "One file is asked about" : `${q().files.length} files are asked about`}</span>}>
+        <Fold head={<span>{q().files.length === 1 ? "One file was left as it is" : `${q().files.length} files were left as they are`}</span>}>
           <ul><For each={q().files}>{([path, d]) => <li><code>{path}</code> <span class="dim">{why(d)}</span></li>}</For></ul>
         </Fold>
         <Button size="small" onClick={() => undoWork(q().turns, true)}>Put back anyway</Button>
@@ -51,7 +51,7 @@ export function UndoButton(p: { turns: string[] }) {
       <Show when={mine().length || job().length}>
         <div class="outcome">
           <Show when={mine().length}><Button disabled={busy()} title="Puts the files back as they were before this" onClick={() => go(mine())}>Undo changes</Button></Show>
-          <Show when={job().length}><Button disabled={busy()} title="Puts the files back as they were before the job began" onClick={() => go(job().flat())}>Undo the whole job, {job().length} requests</Button></Show>
+          <Show when={job().length}><Button disabled={busy()} title="Puts the files back as they were before the job began" onClick={() => go(job().flat())}>Undo the whole job ({job().length} requests)</Button></Show>
         </div>
       </Show>
       <Asked turns={[...p.turns, ...job().flat().map((k) => k.turn)]} />
@@ -67,7 +67,7 @@ export function Copies() {
   const forget = (turn: string | null) => invoke("undo_forget", { turn }).then(refreshKept, refreshKept);
   return (
     <>
-      <div class="setting"><div><div>Keep a copy before a file is changed</div><small>So you can take back what the model did to your files, such as a Word document or a spreadsheet. Copies stay on this PC for 14 days and take up to 500 MB. Files over 100 MB are not copied.</small></div>
+      <div class="setting line"><div><div>Keep a copy before a file is changed</div><small>So you can take back what the model did to your files, such as a Word document or a spreadsheet. Copies stay on this PC for 14 days and take up to 500 MB. Files over 100 MB are not copied.</small></div>
         <div class="control"><Switch checked={kept().on} onChange={(on) => invoke("undo_switch", { on }).then(refreshKept, refreshKept)} hideLabel>Keep a copy before a file is changed</Switch></div></div>
       <Show when={kept().size || shown().length} fallback={<div class="note">There are no copies.</div>}>
         <div class="setting"><div>All copies, {mb(kept().size)}</div><div class="control"><Button size="small" onClick={() => forget(null)}>Delete all copies</Button></div></div>

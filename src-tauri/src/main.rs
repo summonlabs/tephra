@@ -3,6 +3,7 @@
 mod ask;
 mod admin;
 mod alone;
+mod attach;
 mod basalt;
 mod chats;
 mod clip;
@@ -90,6 +91,7 @@ fn main() {
                 }
             }
             links::allow_microphone(app);
+            if !cfg!(debug_assertions) { attach::clear(app.handle()); }
             tray::listen(app.handle().clone());
             Ok(())
         })
@@ -101,6 +103,7 @@ fn main() {
             admin::admin,
             admin::set_admin,
             alone::alone, alone::alone_holds, alone::user_now,
+            attach::attach_new, attach::attach_open, attach::attach_part, attach::attach_drop, attach::attach_place,
             computer::computer_ready,
             computer::computer_switch,
             computer::computer_spoke,

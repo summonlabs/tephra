@@ -96,7 +96,7 @@ export function Changes() {
   return (
     <SidePanel label="Changes" head={
       <Tabs variant="pill" value={whole() ? "session" : "request"} onChange={(v) => setWhole(v === "session")}>
-        <Tabs.List><Tabs.Trigger value="request">This request</Tabs.Trigger><Tabs.Trigger value="session">Whole session</Tabs.Trigger></Tabs.List>
+        <Tabs.List><Tabs.Trigger value="request">This request</Tabs.Trigger><Tabs.Trigger value="session">Whole chat</Tabs.Trigger></Tabs.List>
       </Tabs>
     }>
       <div class="files"><For each={files()} fallback={<div class="note">No files changed.</div>}>{([path, changes]) => <Card path={path} changes={changes} open />}</For></div>

@@ -2,7 +2,7 @@
 import { open as pickFile } from "@tauri-apps/plugin-dialog";
 import { Channel, invoke, WEB } from "./bridge";
 import { createStore } from "solid-js/store";
-import { chatter, hearing, opener, unfinished } from "./hearing";
+import { broken, chatter, halts, hearing, opener, unfinished } from "./hearing";
 import { withoutCall } from "./call";
 import { watch } from "./lessons";
 import { joined, type Mic, openMic, PIECE, RATE } from "./mic";
@@ -10,7 +10,7 @@ import { rateTracker } from "./rate";
 import { withoutEcho } from "./echo";
 import { namesIn, withNames } from "./names";
 import { notify } from "./notify";
-import { hush, spoken } from "./speak";
+import { hush, spoken, talking, userTalks } from "./speak";
 import { current, hearsNow, sentence } from "./store";
 
 export type VoiceKind = "full" | "q5" | "nano";
@@ -62,8 +62,9 @@ export const speaking = () => voice.stage === "listening" || voice.stage === "wr
 /** Whether a "No" can be an answer or an objection: something is being done, or was asked. */
 const open = () => { const s = current(), last = s?.items.findLast((i) => i.type === "agentMessage"); return !!s?.turn || /\?["'”’)*\s]*$/.test(String(last?.text ?? "")); };
 /** Hands-free sends after this long without a voice, and waits longer when the words stop in the middle of a sentence. A lone "Now", which
- *  is often taken for "No", waits longest: the rest of the sentence is still to come. */
-const wait = (words: string) => ((opener(words) && !open() ? 6 : unfinished(words) ? 3 : 1) * RATE) / PIECE;
+ *  is often taken for "No", waits longest, and so does a word that broke off: the rest of the sentence is still to come. "Stop" goes first
+ *  while something is being done. */
+const wait = (words: string, voices?: number) => ((opener(words) && !open() ? 6 : broken(words, voices) ? (open() ? 3 : 6) : unfinished(words) ? 3 : halts(words) && current()?.turn ? 0.5 : 1) * RATE) / PIECE;
 /** How much was said. A new reading may change a word or a comma without anything new being said. */
 const size = (words: string) => words.replace(/[^\p{L}\p{N}]+/gu, "").length;
 /** Past this length the start of a recording is settled, so that each new reading stays quick. */
@@ -115,12 +116,13 @@ let hurry = false;
 
 async function listen(begin: () => Write, post: () => void, free: boolean, head?: Head) {
   const voiced = head?.voiced ?? hearing();
-  let parts: Float32Array[] = head?.parts ?? [], count = 0, more = () => {};
+  let parts: Float32Array[] = head?.parts ?? [], count = 0, more = () => {}, began = head ? Date.now() : 0;
   const hear = (sound: Float32Array) => {
     parts.push(sound);
     if (voiced.take(sound))
       // Rises at once and falls slowly, so the ripples follow the voice without flickering.
       set({ level: Math.max(voiced.level, voice.level * 0.85), wave: [...voice.wave, voiced.level].slice(-WAVE) });
+    if (voiced.spoken) began ||= Date.now();
     // Until somebody speaks, hands-free keeps only the last half second, so the first word is whole.
     if (free && !voiced.spoken) parts = parts.slice(-8);
     if (++count % 5 === 0) more();
@@ -141,16 +143,16 @@ async function listen(begin: () => Write, post: () => void, free: boolean, head?
       sound = sound.slice(cut);
       parts.splice(0, count, sound);
     }
-    const all = withNames(withoutEcho([settled, await text(sound)].filter(Boolean).join(" "), spoken()), names), words = call ? withoutCall(all) : all;
+    const all = withNames(withoutEcho([settled, await text(sound)].filter(Boolean).join(" "), spoken(began || Date.now()), talking()), names), words = call ? withoutCall(all) : all;
     if (words !== shown) { write((shown = words)); set("heard", words); }
-    if (free && on && shown && !chatter(shown)) { hush(); heed(); }
+    if (free && on && shown && !chatter(shown)) { userTalks(true); heed(); }
   };
 
   hurry = false;
   set({ stage: "listening", free, seconds: 0, level: 0, wave: Array(WAVE).fill(0) });
   const clock = setInterval(() => {
     set("seconds", voice.seconds + 1);
-    calm = current()?.turn || spoken() || watch()?.state === "watching" || voiced.silent < RATE / PIECE ? 0 : calm + 1;
+    calm = current()?.turn || talking() || watch()?.state === "watching" || voiced.silent < RATE / PIECE ? 0 : calm + 1;
     if (head && calm >= CALM) finish();
   }, 1000);
   const ended = new Promise<void>((done) => { end = (write) => { on = false; keep = write; done(); }; });
@@ -167,7 +169,10 @@ async function listen(begin: () => Write, post: () => void, free: boolean, head?
     return true;
   };
   const look = head && setInterval(inCall, 2000);
-  const over = () => hurry || voiced.silent >= wait(shown);
+  /** How many pieces held a voice since the last message. Right after a call the name is among them, and the count says nothing. */
+  let before = voiced.voices;
+  const held = () => (call ? undefined : voiced.voices - before);
+  const over = () => hurry || voiced.silent >= wait(shown, held());
   // Reads again and again while you speak. A reading that fails here is made up for by the last one.
   const live = (async () => {
     while (on) {
@@ -183,18 +188,19 @@ async function listen(begin: () => Write, post: () => void, free: boolean, head?
         // A reading holds every word if it began after the last one was spoken. It then goes out as soon as the pause is long enough.
         whole = !failed && hushed && voices === voiced.voices;
         // Noise in the room may sound like a voice for ever, but it adds no words.
-        const stuck = !!shown && from - grew >= wait(shown) + RATE / PIECE;
+        const stuck = !!shown && from - grew >= wait(shown, held()) + RATE / PIECE;
         // It is looked at once more before anything goes out, as a call may have begun a moment ago.
         if (on && (stuck || (over() && (whole || asked || failed))) && !(await inCall()) && on) {
           learnNames();
           if (failed) set("problem", failed); else if (shown && !asked && chatter(shown)) (write as Write | null)?.(""); else if (shown) post();
-          parts = parts.slice(-8); settled = shown = ""; set("heard", ""); most = 0; grew = count; write = null; whole = voiced.spoken = hurry = call = false;
+          parts = parts.slice(-8); settled = shown = ""; set("heard", ""); most = 0; grew = count; write = null; whole = voiced.spoken = hurry = call = false; before = voiced.voices; began = 0; userTalks(false);
         }
       } else if (hurry) { hurry = false; post(); }
       if (on) await Promise.race([new Promise<void>((r) => { more = r; }), ended]);
     }
   })();
   await ended;
+  userTalks(false);
   hush();
   end = null;
   clearInterval(clock);

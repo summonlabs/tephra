@@ -32,7 +32,7 @@ function Form(p: { task?: Task; close: () => void }) {
       <Row name="Name"><TextInput aria-label="Name of the task" value={name()} onInput={(e) => setName(e.currentTarget.value)} /></Row>
       <label class="task-what">What to do<textarea rows={3} value={what()} onInput={(e) => setWhat(e.currentTarget.value)} /></label>
       <Row name="Time" hint="Several with commas between them."><TextInput aria-label="Times" value={times()} onInput={(e) => setTimes(e.currentTarget.value)} /></Row>
-      <Row name="On"><Pick label="Days" value={kind()} choices={[{ value: "week", label: "Days of the week" }, { value: "month", label: "A day of each month" }, { value: "date", label: "One day only" }]} onPick={(v) => setKind(v as Kind)} />
+      <Row name="Days"><Pick label="Days" value={kind()} choices={[{ value: "week", label: "Days of the week" }, { value: "month", label: "A day of each month" }, { value: "date", label: "One day only" }]} onPick={(v) => setKind(v as Kind)} />
         <Show when={kind() === "month"}><TextInput aria-label="Day of the month" inputMode="numeric" value={month()} onInput={(e) => setMonth(e.currentTarget.value)} /></Show>
         <Show when={kind() === "date"}><input type="date" aria-label="Date" value={date()} onInput={(e) => setDate(e.currentTarget.value)} /></Show>
       </Row>
@@ -66,7 +66,7 @@ function One(p: { id: string }) {
           <Show when={mode() === "delete"} fallback={<>
             <Button size="small" onClick={() => runNow(p.id)}>Run now</Button>
             <Button size="small" onClick={() => setMode("change")}>Change</Button>
-            <Show when={t().runs.length}><Button size="small" onClick={() => setMode(mode() === "runs" ? "" : "runs")}>{mode() === "runs" ? "Hide runs" : "Runs"}</Button></Show>
+            <Show when={t().runs.length}><Button size="small" onClick={() => setMode(mode() === "runs" ? "" : "runs")}>{mode() === "runs" ? "Hide past runs" : "Past runs"}</Button></Show>
             <Button size="small" onClick={() => setMode("delete")}>Delete</Button>
           </>}>
             <Button size="small" variant="danger" onClick={() => drop(p.id)}>Delete</Button><Button size="small" onClick={() => setMode("")}>Keep</Button>
@@ -90,8 +90,8 @@ export function Schedule() {
     <Group name="Scheduled tasks" now={now()}>
       <p class="note">Say or write what you want done and when, such as "every morning at 8, sort my downloads". Tasks run while Tephra is open, one after another, each in a chat of its own. They work in their folder only, and whatever sends, buys, pays or deletes waits for you. A sleeping PC is not woken.</p>
       <Show when={tasks().length && !settings.tray}><div class="card"><Row name="Closing the window ends Tephra" hint="Tasks that are due then wait until you open it again."><Button onClick={() => change("tray", true)}>Close to tray</Button></Row></div></Show>
-      <For each={tasks().map((t) => t.id)}>{(id) => <One id={id} />}</For>
       <Show when={adding()} fallback={<div class="buttons"><Button onClick={() => setAdding(true)}>Add a task</Button></div>}><Form close={() => setAdding(false)} /></Show>
+      <For each={tasks().map((t) => t.id)}>{(id) => <One id={id} />}</For>
     </Group>
   );
 }
@@ -106,12 +106,12 @@ export function Held() {
   return (
     <Show when={held()?.length}>
       <div class="ask">
-        <div>This waited for you</div>
+        <div>{held()!.length === 1 ? "The task left this step for you. Do it now?" : "The task left these steps for you. Do them now?"}</div>
         <pre>{held()!.join("\n")}</pre>
         <Show when={wrong()}><div class="error">{wrong()}</div></Show>
         <div class="buttons">
-          <Button variant="contrast" onClick={() => { setWrong(""); doHeld(state.active!).catch((e) => setWrong(sentence(e))); }}>Do it</Button>
-          <Button onClick={() => letGo(state.active!)}>Leave it</Button>
+          <Button variant="contrast" onClick={() => { setWrong(""); doHeld(state.active!).catch((e) => setWrong(sentence(e))); }}>{held()!.length === 1 ? "Do it" : "Do them"}</Button>
+          <Button onClick={() => letGo(state.active!)}>Skip</Button>
         </div>
       </div>
     </Show>

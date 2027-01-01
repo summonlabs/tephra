@@ -1,11 +1,14 @@
 // Whether somebody called Tephra: which words count as its name, and which moments of sound are worth reading.
 
-const GREETING = /^(?:hey|hi|hello|okay|ok|oh)$/;
+/** The small model writes "He, Teffera" for "Hey Tephra". */
+const GREETING = /^(?:hey|he|hi|hello|okay|ok|oh)$/;
 /** What the small model may make of the name: Teffer, Temfera, Tempora, Terrphura, tougher, and "Heat effer" for "Hey Tephra". It is wide,
  *  as the large model has the last word. */
-const LIKE = /^(?:hea?|hey)?(?:s?t|th|d|ch|k|p)[aeiouy]+r*[mn]?h?(?:ch|c|k)?(?:ph|f|v|p|th|t|b|gh)+[aeiou]*r[aeiou]*h?$/;
-/** What the large model writes for it: Tephra, Tefra, Teffra, Taphra, Tevra. */
-const NAME = /^t(?:e|a|i|ae|eh)(?:(?:ph|f)+[eo]?|v)r(?:ah?|uh|o)$/;
+const LIKE = /^(?:hea?|hey)?(?:s?t|th|d|ch|k|p)[aeiouy]+r*[mn]?h?(?:ch|c|k)?(?:ph|f|v|p|th|t|b|gh)+[aeiou]*r+[aeiou]*(?:h|r|t|th)?$/;
+/** What the large model writes for it: Tephra, Tefra, Teffra, Taphra, Tevra, Tepra. */
+const NAME = /^t(?:e|a|i|ae|eh)(?:(?:ph|f)+[eo]?|v|p)r(?:ah?|uh|o)$/;
+/** Over noise it writes "Hey, tempera". These are words of their own, so they count only after a greeting. */
+const HAILED = /^temp[eou]ra$/;
 
 const bare = (w: string) => w.toLowerCase().normalize("NFD").replace(/\p{M}/gu, "");
 /** Where the name ends if the words begin with it, on its own or after "hey", and -1 if they do not. In the middle of a sentence somebody
@@ -18,7 +21,7 @@ export function called(words: string, surely = true): number {
   for (let i = from; i < Math.min(all.length, from + 3); i++) {
     if (i > from && /[^\s-]/.test(words.slice(end(i - 1), all[i].index))) break;
     name += bare(all[i][0]);
-    if ((surely ? NAME : LIKE).test(name)) return end(i);
+    if ((surely ? NAME : LIKE).test(name) || (from > 0 && HAILED.test(name))) return end(i);
   }
   return -1;
 }
@@ -30,6 +33,8 @@ export function withoutCall(words: string): string {
 
 /** In pieces of 64 milliseconds: how much is kept from before a voice, when its start is read, and read once more if the name was cut off, how
  *  long a pause ends what was said, and how long one has to be before the next words can be a call. */
+/** A call often comes over a fan or music. A wrong guess costs only a reading, so a voice counts sooner than while hands-free. */
+export const CALLS = 1.6;
 const BEFORE = 8, FIRST = 24, AGAIN = 40, ENDS = 5, REST = 8;
 type Hearing = { spoken: boolean; silent: number; take(sound: Float32Array): boolean };
 

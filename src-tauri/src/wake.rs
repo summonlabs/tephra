@@ -97,15 +97,18 @@ fn within(id: u32, top: u32, parent: impl Fn(u32) -> Option<u32>) -> bool {
     false
 }
 
-/// Draws a round red mark with a white rim into the lower right part of a picture, `size` pixels wide.
+/// Draws a round red mark with a thin dark rim into the lower right corner of a picture, `size` pixels wide. It is a sign, no button.
 fn mark(pixels: &mut [u8], width: u32, height: u32, size: u32) {
-    let r = size as f32 / 2.0;
+    let (r, rim) = (size as f32 / 2.0, size as f32 * 0.12);
     for y in 0..size.min(height) {
         for x in 0..size.min(width) {
             let far = (x as f32 + 0.5 - r).hypot(y as f32 + 0.5 - r);
-            if far > r { continue }
+            let (solid, red) = ((r - far + 0.5).clamp(0.0, 1.0), (r - rim - far + 0.5).clamp(0.0, 1.0));
+            if solid == 0.0 { continue }
             let at = (((height - 1 - y) * width + (width - 1 - x)) * 4) as usize;
-            pixels[at..at + 4].copy_from_slice(if far > r * 0.8 { &[255, 255, 255, 255] } else { &[226, 40, 40, 255] });
+            let under = pixels[at + 3] as f32 / 255.0 * (1.0 - solid);
+            for (n, full) in [255.0, 48.0, 48.0].into_iter().enumerate() { pixels[at + n] = ((full * red * solid + pixels[at + n] as f32 * under) / (solid + under)) as u8; }
+            pixels[at + 3] = ((solid + under) * 255.0) as u8;
         }
     }
 }
@@ -113,12 +116,12 @@ fn mark(pixels: &mut [u8], width: u32, height: u32, size: u32) {
 /// Shows on the button in the taskbar, and on the icon beside the clock if there is one, that Tephra has the microphone open.
 fn sign(app: &AppHandle, on: bool) {
     if let Some(window) = app.get_webview_window("main") {
-        let badge = on.then(|| { let mut p = vec![0; 32 * 32 * 4]; mark(&mut p, 32, 32, 32); Image::new_owned(p, 32, 32) });
+        let badge = on.then(|| { let mut p = vec![0; 32 * 32 * 4]; mark(&mut p, 32, 32, 16); Image::new_owned(p, 32, 32) });
         let _ = window.set_overlay_icon(badge);
     }
     if let (Some(icon), Some(own)) = (app.tray_by_id("main"), app.default_window_icon()) {
         let (mut p, w, h) = (own.rgba().to_vec(), own.width(), own.height());
-        if on { mark(&mut p, w, h, w * 5 / 8); }
+        if on { mark(&mut p, w, h, w * 3 / 8); }
         let _ = icon.set_icon(Some(Image::new_owned(p, w, h)));
         let _ = icon.set_tooltip(Some(if on { "Tephra: microphone on" } else { "Tephra" }));
     }

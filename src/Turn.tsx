@@ -13,7 +13,9 @@ import { Job } from "./Job";
 import { Fold, Tool } from "./parts";
 import { settings } from "./settings";
 import { ago, Copy, enlarge } from "./chat";
-import { current, edit, fork, isFix, type Item, removeFrom, sending, textOf } from "./store";
+import { FileName } from "./parts";
+import { invoke, WEB } from "./bridge";
+import { current, edit, fork, isFix, type Item, removeFrom, saidIn, sending } from "./store";
 
 const LOOKS = /^(Get-Content|gc|cat|type|head|tail|Get-ChildItem|gci|ls|dir|rg|grep|findstr|Select-String|git (status|diff|log|show))\b/i;
 const HARMLESS = /^(Write-Host|Write-Output|echo|Select-Object|Format-Table|Format-List|Out-String|Measure-Object|Sort-Object|Where-Object|ForEach-Object \{ \$_\.\w+ \}|Get-Location|pwd|cd|wc|sort)\b/i;
@@ -69,11 +71,14 @@ function Command(p: { item: Item; open?: boolean }) {
   );
 }
 
+/** A message in one piece, with its files by their names. */
+const added = (i: Item) => { const { words, files } = saidIn(i); return [words, ...files.map((f) => f.name)].filter(Boolean).join(words ? " · " : ", "); };
+
 function Step(p: { item: Item; open?: boolean }) {
   return (
     <Switch>
       <Match when={isFix(p.item)}><div class="note">Sent back by the checker</div></Match>
-      <Match when={p.item.type === "userMessage"}><div class="note">You added: {p.item.content.map((c: any) => c.text ?? "").join(" ")}</div></Match>
+      <Match when={p.item.type === "userMessage"}><div class="note">You added: {added(p.item)}</div></Match>
       <Match when={p.item.type === "agentMessage" || p.item.type === "plan"}><Markdown text={p.item.text} /></Match>
       <Match when={p.item.type === "reasoning" && p.item.text && !p.item.text.trim().includes("\n") && p.item.text.trim().length <= 200}><div class="note">{p.item.text.trim()}</div></Match>
       <Match when={p.item.type === "reasoning" && p.item.text}>
@@ -98,7 +103,7 @@ export function feedLines(items: Item[], live: boolean, view: string): [string, 
   const short = (s: string) => { const one = s.trim().split("\n")[0].replace(/^#+\s*|\*\*|`/g, "").split(/(?<=[.!?])\s/)[0]; return one.length > 120 ? `${one.slice(0, 119)}…` : one; };
   return items.flatMap((i): [string, string][] => {
     const say = (who: string, words: string): [string, string][] => (words.trim() ? [[who, words.trim().slice(-1500)]] : []);
-    if (i.type === "userMessage") return say("user", textOf(i));
+    if (i.type === "userMessage") return say("user", added(i));
     if (i.type === "agentMessage") return say("said", i.text ?? "");
     const now = live && i === last;
     if (view === "messages" || view === "quiet" || (view === "folded" && !now)) return [];
@@ -272,6 +277,7 @@ export function Turn(p: { id: string; last: boolean }) {
   /** Folders that got another name come from Tephra and are no part of the work. */
   const moves = createMemo(() => { const span = turns().get(p.id); return span ? current()!.items.slice(...span).filter((i) => i.type === "moved") : []; }, [], { equals: same });
   const prompt = () => (items()[0]?.type === "userMessage" ? items()[0] : undefined);
+  const said = createMemo(() => (prompt() ? saidIn(prompt()!) : { words: "", files: [] }));
   const turnId = () => items().findLast((i) => i.turnId)?.turnId as string | undefined;
   const stopped = () => !!items().at(-1)?.stopped;
   /** Codex can go back only to the start of a turn, and a message added while it worked is in the middle of one. */
@@ -335,12 +341,24 @@ export function Turn(p: { id: string; last: boolean }) {
       <Show when={prompt()}>
         <div class="user">
           <For each={prompt()!.content.filter((c: any) => c.type === "image" && c.url?.startsWith("data:"))}>{(c: any) => <button class="shown" onClick={() => enlarge(c.url)} aria-label="Enlarge image"><img src={c.url} alt="Attached image" /></button>}</For>
-          <Asked text={prompt()!.content.map((c: any) => c.text ?? "").filter(Boolean).join("\n")} />
+          <Show when={said().files.length}>
+            <div class="attached">
+              <For each={said().files}>{(f) => {
+                const folder = f.path?.match(/^(.+)[\\/]/)?.[1];
+                return (
+                  <button disabled={WEB || !folder} title={`${f.name}${folder ? `\n${f.path}${WEB ? "" : "\nClick to open the folder it is in"}` : ""}`} onClick={() => invoke("explore", { folder }).catch((e) => console.warn(e))}>
+                    <FileName name={f.name} about={f.about} />
+                  </button>
+                );
+              }}</For>
+            </div>
+          </Show>
+          <Show when={said().words}><Asked text={said().words} /></Show>
         </div>
         <div class="acts mine">
           <Show when={prompt()!.local || prompt()!.failed}><span class="sending" classList={{ minus: !!prompt()!.failed }}>{prompt()!.failed ? "Not sent" : "Sending…"}</span></Show>
           <Show when={sent()}><time title={new Date(sent()).toLocaleString()}>{ago(sent(), now())}</time></Show>
-          <Copy text={() => textOf(prompt()!)} label="Copy message" />
+          <Copy text={() => said().words || said().files.map((f) => f.name).join("\n")} label="Copy message" />
           <Show when={first() && !current()?.turn && !sending()}>
             <Tool icon="edit" label="Edit message" title="Edit: goes back to before this message. Files stay as they are" onClick={() => edit(current()!.id, prompt()!)} />
             <Show when={sure()} fallback={<Tool icon="outline-trash" label="Delete message" title="Delete this message and everything after it. Files stay as they are" onClick={() => setSure(true)} />}>
@@ -362,7 +380,7 @@ export function Turn(p: { id: string; last: boolean }) {
       <Show when={!live() && (answer() || stopped())}>
         <div class="acts">
           <Show when={answer()}><Copy text={() => answer()!.text} label="Copy response" /></Show>
-          <Show when={turnId()}><Tool icon="fork" label="Fork from here" title="Fork: a new session with everything up to here" onClick={() => fork(current()!.id, turnId())} /></Show>
+          <Show when={turnId()}><Tool icon="fork" label="Fork from here" title="Fork: a new chat with everything up to here" onClick={() => fork(current()!.id, turnId())} /></Show>
           <Show when={stopped()}><span>Interrupted</span></Show>
         </div>
       </Show>
