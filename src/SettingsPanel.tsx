@@ -295,7 +295,7 @@ function Voice() {
   return (
     <Group name="Voice" now={label()}>
       <div class="card">
-        <Row name="Speech model" hint="Runs on the processor so your GPU stays free for Basalt.">
+        <Row name="Speech model" hint="Cohere Transcribe 2. Runs on the processor, so your GPU stays free for Basalt.">
           <Pick label="Speech model" value={active()} choices={VOICE_MODELS} disabled={voice.stage === "download"} onPick={onPick} />
         </Row>
         <Show when={voice.stage === "download"}>
@@ -320,11 +320,11 @@ function Voice() {
           </Row>
         )}</For>
         <Show when={wake.here} fallback={
-          <Row name="Start by voice" hint="Say “Tephra” instead of pressing Ctrl+H. Needs a small speech model, once.">
+          <Row name="Start by voice" hint="Say “Tephra” or “Hey Tephra” instead of pressing Ctrl+H. Needs a small speech model, once.">
             <Button disabled={wake.getting} onClick={getWake}>{wake.getting ? `Getting it: ${Math.round(wake.done / 1e6)} of ${Math.round(WAKE_SIZE / 1e6)} MB` : `Download (${fmtVoiceSize(WAKE_SIZE)})`}</Button>
           </Row>
         }>
-          <Toggle name="Start by voice" hint="Say “Tephra” and go on talking. The microphone stays on for that. Sound is read on the processor of this PC, and none of it is kept or sent." on={settings.wake.on} set={(v) => change("wake", "on", v)} />
+          <Toggle name="Start by voice" hint="Say “Tephra” or “Hey Tephra” and go on talking. The microphone stays on for that. Sound is read on the processor of this PC, and none of it is kept or sent." on={settings.wake.on} set={(v) => change("wake", "on", v)} />
           <Show when={settings.wake.on && !info()?.ready}><p class="error">It starts once the speech model above is downloaded.</p></Show>
           <For each={wake.by}>{(name) => (
             <Row name={`Paused: ${name} is using the microphone`} hint="If that is no call, such as a program that filters noise, Tephra can listen beside it."><Button onClick={() => change("wake", "beside", (all: string[]) => [...all, name])}>Listen anyway</Button></Row>
@@ -359,7 +359,7 @@ export function SettingsPanel() {
           <Row name="View" hint={VIEWS.find((v) => v.value === settings.view)?.hint}><Pick label="Chat view" value={settings.view} choices={VIEWS} onPick={(v) => change("view", v)} /></Row>
           <Toggle name="Open the last chat" hint="At launch, instead of the start screen." on={settings.reopen} set={(v) => change("reopen", v)} />
           <Toggle name="Checker" hint="A second session checks finished work." on={settings.checker} set={(v) => change("checker", v)} />
-          <Toggle name="Go on after a break" hint="When Basalt or Codex breaks off a job with a list, it goes on by itself half a minute later. After a restart of Tephra it waits for you." on={settings.carryOn} set={(v) => change("carryOn", v)} />
+          <Toggle name="Continue interrupted jobs" hint="If Basalt or Codex stops in the middle of a job with a task list, Tephra goes on with the job by itself after 30 seconds. After a restart of Tephra it waits until you press Go on." on={settings.carryOn} set={(v) => change("carryOn", v)} />
           </div>
         </Group>
         <Show when={!WEB}><Schedule /></Show>
@@ -369,7 +369,7 @@ export function SettingsPanel() {
           <OwnMouse />
         </Group></Show>
         <Show when={!WEB}><ShownTasks /></Show>
-        <Show when={!WEB}><Group name="Undo for its work" now={copiesNow()}><div class="card"><Copies /></div></Group></Show>
+        <Show when={!WEB}><Group name="Undo file changes" now={copiesNow()}><div class="card"><Copies /></div></Group></Show>
         <Show when={!WEB}><Group name="Window" now={settings.tray ? "Closes to tray" : undefined}>
           <div class="card"><Toggle name="Close to tray" hint="Closing the window leaves Tephra running beside the clock, so work goes on and your phone stays connected. Right-click its icon there to quit." on={settings.tray} set={(v) => change("tray", v)} /></div>
         </Group></Show>

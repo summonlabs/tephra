@@ -41,7 +41,7 @@ function Form(p: { task?: Task; close: () => void }) {
       </Show>
       <Row name="Folder" hint="The task can change files only here. Empty: a new folder for each run."><TextInput aria-label="Folder" placeholder="D:\Downloads" value={folder()} onInput={(e) => setFolder(e.currentTarget.value)} /></Row>
       <Toggle name="Use the screen" hint="For work in other programs. The task then waits until your mouse and keyboard rest, and Use this PC has to be on." on={screen()} set={setScreen} />
-      <Toggle name="Skip when missed" hint="Off, a missed run is made up for once, up to a day late." on={skip()} set={setSkip} />
+      <Toggle name="Skip missed runs" hint="If Tephra was closed or the PC was asleep at that time, the task waits for its next turn. Turned off, it runs once as soon as it can, up to a day late." on={skip()} set={setSkip} />
       <Show when={wrong()}><p class="error">{wrong()}</p></Show>
       <div class="buttons"><Button variant="contrast" onClick={save}>Save</Button><Button onClick={p.close}>Cancel</Button></div>
     </div>

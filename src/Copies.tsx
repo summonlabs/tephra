@@ -7,7 +7,7 @@ import { jobOf, leaveThem, question, undoWork } from "./own";
 import { current, state } from "./store";
 import { kept, refreshKept } from "./kept";
 import { Fold } from "./parts";
-import { inShort, jobRequests, type Kept, requests, turnsOf, why } from "./undo";
+import { filesOf, jobRequests, requests, turnsOf, type Kept, why } from "./undo";
 
 /** What can be undone in the open chat. While the model works nothing is, so it is looked at only then. */
 const groups = createRoot(() => {
@@ -67,19 +67,19 @@ export function Copies() {
   const forget = (turn: string | null) => invoke("undo_forget", { turn }).then(refreshKept, refreshKept);
   return (
     <>
-      <div class="setting"><div><div>Keep a copy before a file is changed</div><small>So that you can undo the model's work. Copies stay on this PC for 14 days, and take 500 MB at most. A file over 100 MB is not copied.</small></div>
+      <div class="setting"><div><div>Keep a copy before a file is changed</div><small>So you can take back what the model did to your files, such as a Word document or a spreadsheet. Copies stay on this PC for 14 days and take up to 500 MB. Files over 100 MB are not copied.</small></div>
         <div class="control"><Switch checked={kept().on} onChange={(on) => invoke("undo_switch", { on }).then(refreshKept, refreshKept)} hideLabel>Keep a copy before a file is changed</Switch></div></div>
-      <Show when={question()}><Asked turns={question()!.turns} /></Show>
-      <For each={shown()}>{(k) => (
-        <div class="setting"><div><div>{state.sessions[k.session]?.title ?? "A chat that is gone"}</div><small title={k.files.map((f) => f.path).join("\n")}>{inShort([k])}{k.undone ? ", undone" : ""}</small></div>
-          <div class="control">
-            <Show when={!k.undone && k.files.some((f) => f.kept)}><Button size="small" onClick={() => undoWork([k.turn])}>{k.undoes.length ? "Do again" : "Undo"}</Button></Show>
-            <Button size="small" onClick={() => forget(k.turn)}>Delete copies</Button>
-          </div></div>
-      )}</For>
       <Show when={kept().size || shown().length} fallback={<div class="note">There are no copies.</div>}>
         <div class="setting"><div>All copies, {mb(kept().size)}</div><div class="control"><Button size="small" onClick={() => forget(null)}>Delete all copies</Button></div></div>
       </Show>
+      <Show when={question()}><Asked turns={question()!.turns} /></Show>
+      <For each={shown()}>{(k) => (
+        <div class="setting"><div><div title={k.files.map((f) => f.path).join("\n")}>{filesOf(k)}</div><small>{[new Date(k.began).toLocaleString(), state.sessions[k.session]?.title ?? "from a deleted chat", k.undone ? "undone" : ""].filter(Boolean).join(" · ")}</small></div>
+          <div class="control">
+            <Show when={!k.undone && k.files.some((f) => f.kept)}><Button size="small" onClick={() => undoWork([k.turn])}>{k.undoes.length ? "Do again" : "Undo"}</Button></Show>
+            <Button size="small" onClick={() => forget(k.turn)}>Delete copy</Button>
+          </div></div>
+      )}</For>
     </>
   );
 }

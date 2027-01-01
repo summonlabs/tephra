@@ -81,6 +81,8 @@ export function told(r: Report): { line: string; full: string; ask: boolean } {
 /** Why a file is asked about, for the list. */
 export const why = (d: Doubt) => WHY[d];
 /** One request of the list, in a line. */
+/** What a request changed, such as "Budget.xlsx and Note.txt (new)". */
+export const filesOf = (k: Kept) => list(k.files.map((f) => `${name(f.path)}${f.kind === "changed" ? "" : ` (${f.kind})`}${f.kept ? "" : " (no copy)"}`));
 export const inShort = (group: Kept[]) => {
   const files = [...new Set(group.flatMap((k) => k.files.map((f) => `${name(f.path)} (${f.kind}${f.kept ? "" : ", no copy"})`)))], rest = group.flatMap((k) => [...k.gone, ...k.open]);
   return [new Date(group[0].began).toLocaleString(), files.length ? list(files) : "no file on the disk", rest.length ? `also ${list(rest)}` : ""].filter(Boolean).join(": ");

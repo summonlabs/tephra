@@ -15,9 +15,9 @@ import { current, hearsNow, sentence } from "./store";
 
 export type VoiceKind = "full" | "q5" | "nano";
 export const VOICE_MODELS = [
-  { value: "q5", label: "Cohere Transcribe 2 — Q5 (1.66 GB, recommended)" },
-  { value: "nano", label: "Cohere Transcribe 2 Nano — Q8 (528 MB)" },
-  { value: "full", label: "Cohere Transcribe 2 — Q8 (2.35 GB)" },
+  { value: "q5", label: "Q5, 1.66 GB (recommended)" },
+  { value: "nano", label: "Nano, 528 MB" },
+  { value: "full", label: "Q8, 2.35 GB" },
   { value: "custom", label: "Custom file (.gguf / .bin)…" },
 ];
 export const VOICE_SIZES: Record<string, number> = {
