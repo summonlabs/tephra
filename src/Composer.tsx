@@ -323,7 +323,7 @@ export function Composer() {
       </Show>
       <textarea
         ref={box} rows={1} aria-label="Message" readOnly={speaking()}
-        placeholder={over() ? "Drop files or folders here" : busy() ? TOUCH ? "Add to the work" : "Enter: tell it now. Tab: send when it is done" : "What should Tephra do?"}
+        placeholder={over() ? "Drop files or folders here" : listening() && voice.free ? "Just talk, or start typing" : busy() ? TOUCH ? "Add to the work" : "Enter: tell it now. Tab: send when it is done" : "What should Tephra do?"}
         onInput={(e) => { setShut(false); setText(e.currentTarget.value); back = 0; setNote(""); quiet(); fit(); look(); }}
         onPaste={(e) => { if (e.clipboardData?.files.length) { e.preventDefault(); given(e.clipboardData).then(add); } }}
         onBlur={() => { search++; setFiles(null); setShut(true); }}
@@ -331,7 +331,7 @@ export function Composer() {
         onKeyDown={keys}
       />
       <Show when={note() || voice.problem || computer.problem}><div class="note">{note() || voice.problem || computer.problem}</div></Show>
-      <div class="go">
+      <div class="go" classList={{ talks: listening() && voice.free }}>
         <WakeSign />
         <Show when={voice.stage === "offer"}>
           <Pick up label="Speech model" value={voice.pick} choices={VOICE_MODELS}
@@ -341,13 +341,13 @@ export function Composer() {
         <Show when={voice.stage === "download"}><span class="hint">Getting {VOICE_SHORT[voice.downloading || voice.pick] ?? "voice"}: {Math.round(voice.done / 1e6)} of {Math.round((voice.total || VOICE_SIZES[voice.downloading || voice.pick] || VOICE_SIZES.full) / 1e6)} MB{fmtRate(voice.rate) ? ` · ${fmtRate(voice.rate)}` : ""}</span></Show>
         <Show when={computer.stage === "offer"}><span class="hint">Using the PC needs a 79 MB download from NVIDIA, once.</span><Button onClick={getComputer}>Get it</Button></Show>
         <Show when={computer.stage === "download"}><span class="hint">Getting it: {Math.round(computer.done / 1048576)} of {Math.round((computer.total || 82_556_425) / 1048576)} MB{fmtRate(computer.rate) ? ` · ${fmtRate(computer.rate)}` : ""}</span></Show>
-        <Show when={listening()}><span class="wave" aria-hidden="true"><Index each={voice.wave}>{(x) => <i style={{ transform: `scaleY(${0.08 + x() * 0.92})` }} />}</Index></span><span class="hint">{voice.free ? "Hands-free: pause to send" : `Listening ${Math.floor(voice.seconds / 60)}:${String(voice.seconds % 60).padStart(2, "0")}`}</span></Show>
+        <Show when={listening()}><span class="wave" aria-hidden="true"><Index each={voice.wave}>{(x) => <i style={{ transform: `scaleY(${0.08 + x() * 0.92})` }} />}</Index></span><span class="hint">{voice.free ? <><b>Listening</b><small>Pause to send</small></> : `Listening ${Math.floor(voice.seconds / 60)}:${String(voice.seconds % 60).padStart(2, "0")}`}</span></Show>
         <Show when={voice.stage === "writing"}><span class="hint">Writing it down</span></Show>
         <label class="attach" title={WEB ? "Attach files" : "Attach files. You can also drop or paste them"}><input type="file" multiple onChange={(e) => { add([...(e.currentTarget.files ?? [])].map(single)); e.currentTarget.value = ""; }} aria-label="Attach files" /><Icon name="paperclip" /></label>
         <Show when={HEARS}><span class="ear" style={{ "--level": `${voice.level}` }}>
-          <Show when={dictating()}><i /><i /><i /></Show>
-          <IconButton size="large" variant="ghost-muted" class="mic" classList={{ on: dictating() }} icon={MIC} disabled={!!voice.stage && !dictating() && voice.stage !== "offer"}
-            onClick={() => talk(begin, post)} aria-label={dictating() ? "Stop and write it down" : "Talk"} aria-pressed={dictating()} title={dictating() ? "Stop and write it down (Enter), or throw it away (Esc)" : "Talk (Ctrl+M or Ctrl+D)"} />
+          <Show when={listening()}><i /><i /><i /></Show>
+          <IconButton size="large" variant="ghost-muted" class="mic" classList={{ on: listening() }} icon={MIC} disabled={!!voice.stage && !listening() && voice.stage !== "offer"}
+            onClick={() => (listening() && voice.free ? finish() : talk(begin, post))} aria-label={dictating() ? "Stop and write it down" : listening() ? "Turn the mic off" : "Talk"} aria-pressed={listening()} title={listening() && voice.free ? "Turn the mic off (Ctrl+H)" : dictating() ? "Stop and write it down (Enter), or throw it away (Esc)" : "Talk (Ctrl+M or Ctrl+D)"} />
         </span>
         </Show>
         <Show when={HEARS}><Show when={listening() && voice.free} fallback={

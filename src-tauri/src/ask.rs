@@ -145,6 +145,32 @@ pub fn at(window: usize, x: i32, y: i32) -> Option<String> {
     })
 }
 
+/// Adds an item of a list to what is selected, or takes it out again, as a click with Ctrl does. It needs no key and no mouse. Says what is
+/// selected then, or nothing if there is no such item.
+pub fn join(window: usize, x: i32, y: i32) -> Option<String> {
+    aside(move || unsafe {
+        let (uia, _, mut e) = find(window, x, y).ok()??;
+        let walk = uia.RawViewWalker().ok()?;
+        for _ in 0..6 {
+            if e.GetCurrentPatternAs::<IUIAutomationSelectionItemPattern>(UIA_SelectionItemPatternId).is_ok() { return added(&e).ok(); }
+            e = walk.GetParentElement(&e).ok()?;
+        }
+        None
+    })
+}
+unsafe fn added(e: &IUIAutomationElement) -> windows::core::Result<String> {
+    let p = e.GetCurrentPatternAs::<IUIAutomationSelectionItemPattern>(UIA_SelectionItemPatternId)?;
+    let was = p.CurrentIsSelected()?.as_bool();
+    if was { p.RemoveFromSelection()?; } else { p.AddToSelection()?; }
+    std::thread::sleep(Duration::from_millis(60));
+    let mut all = vec![];
+    if let Ok(list) = p.CurrentSelectionContainer().and_then(|c| c.GetCurrentPatternAs::<IUIAutomationSelectionPattern>(UIA_SelectionPatternId)).and_then(|s| s.GetCurrentSelection()) {
+        for n in 0..list.Length()? { all.push(format!("\"{}\"", list.GetElement(n)?.CurrentName()?)); }
+    }
+    let (many, rest) = (all.len(), if all.len() > 12 { " and more" } else { "" });
+    Ok(format!("\"{}\" was {}. Selected now: {many}{}{}{rest}. ", e.CurrentName()?, if was { "taken out of the selection" } else { "added to the selection" }, if many > 0 { ", " } else { "" }, all.into_iter().take(12).collect::<Vec<_>>().join(", ")))
+}
+
 /// The smallest thing at a point.
 unsafe fn find(window: usize, x: i32, y: i32) -> windows::core::Result<Option<(IUIAutomation, IUIAutomationCacheRequest, IUIAutomationElement)>> {
     let began = Instant::now();
@@ -242,7 +268,9 @@ unsafe fn gather(windows: &[usize]) -> windows::core::Result<Vec<(Control, IUIAu
             let e = found.GetElement(n)?;
             let (r, mut how): (RECT, Ways) = (e.CachedBoundingRectangle()?, ways(&e));
             if !how.any() && dormant(&e) { how.write = true; }
-            if !how.any() || r.right - r.left < 3 || r.bottom - r.top < 3 || e.CachedIsOffscreen()?.as_bool() { continue; }
+            // Pages often draw a switch themselves and keep the real one beside it, a pixel large. It is the one that can be used by name.
+            let drawn = how.toggle && r.right > r.left && r.bottom > r.top;
+            if !how.any() || !drawn && (r.right - r.left < 3 || r.bottom - r.top < 3) || e.CachedIsOffscreen()?.as_bool() { continue; }
             let text = |p| e.GetCachedPropertyValue(p).ok().and_then(|v| words(&v)).map(|s| s.split_whitespace().collect::<Vec<_>>().join(" ")).filter(|s| !s.is_empty());
             let name = text(UIA_NamePropertyId).or_else(|| text(UIA_HelpTextPropertyId)).unwrap_or_default();
             // One without a name is only of use as a field.
@@ -257,6 +285,17 @@ unsafe fn gather(windows: &[usize]) -> windows::core::Result<Vec<(Control, IUIAu
         }
     }
     Ok(all)
+}
+/// The switch or check box nearest to a point, and whether it is on now, so that a click on it can be told apart from one beside it.
+pub fn switched(windows: &[usize], at: (i32, i32)) -> Option<(String, bool)> {
+    let list = windows.to_vec();
+    let all = aside(move || Some(unsafe { gather(&list) }.ok()?.into_iter().filter(|(c, _, how)| how.toggle && !c.name.is_empty()).map(|(c, ..)| c).collect::<Vec<_>>()))?;
+    nearest(&all, at).map(|c| (c.name.clone(), c.on))
+}
+/// In the same row, and no further than a switch is from what is drawn for it.
+fn nearest(all: &[Control], at: (i32, i32)) -> Option<&Control> {
+    let far = |c: &Control| (((c.at.0 - at.0).abs() - c.size.0 / 2).max(0), ((c.at.1 - at.1).abs() - c.size.1 / 2).max(0));
+    all.iter().filter(|c| { let (x, y) = far(c); x <= 90 && y <= 24 }).min_by_key(|c| { let (x, y) = far(c); x + y * 4 })
 }
 /// What a click at a point of a page would really reach: its name and those of what it is in, the inner one first. The page itself answers,
 /// so a message that lies over a button is known, also in a window behind others. None if it does not tell.
@@ -587,6 +626,8 @@ fn use_it(windows: &[usize], c: &Control, value: Option<&str>, click: bool) -> U
             let (now, e, how) = all.into_iter().filter(|(n, ..)| n.name == c.name && n.kind == c.kind).min_by_key(|(n, ..)| (n.at.0 - c.at.0).abs() + (n.at.1 - c.at.1).abs())?;
             if mine.compare_exchange(0, 1, order, order).is_err() { return None; }
             if now.off { return Some(Used::No("It is switched off.".into())); }
+            // Meant as the key. Put in as text, it would become the name of the file.
+            if how.select && value.as_ref().is_some_and(|v| ["ctrl", "control"].contains(&v.trim().to_lowercase().as_str())) { return added(&e).ok().map(Used::Holds); }
             Some(match &value { Some(v) if dormant(&e) || woken(&e) => rouse(&e, v), Some(v) => put(&e, how, v), None => match choices(&e).filter(|_| !click) { Some(all) => Ok(Used::No(format!("It is a list. Call this again with one of these as the value: {}.", all.join("; ")))), None => push(&e, how) } }.unwrap_or_else(|e| Used::No(format!("The program refused: {}.", e.message()))))
         })();
         let _ = tell.send(done.unwrap_or(Used::No("It is not there any more.".into())));
@@ -610,6 +651,15 @@ mod tests {
     use super::*;
     use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
+    #[test]
+    fn the_switch_of_a_row_is_found_from_what_is_drawn_for_it() {
+        let c = |name: &str, x: i32, y: i32, size: (i32, i32)| Control { kind: "switch".into(), name: name.into(), at: (x, y), size, value: None, off: false, on: true };
+        // The real one is a pixel large, as in Tephra's own settings.
+        let all = [c("Start by voice", 740, 370, (1, 1)), c("Talk back", 740, 420, (1, 1)), c("Large", 200, 700, (40, 20))];
+        assert_eq!(nearest(&all, (755, 375)).map(|c| c.name.as_str()), Some("Start by voice"));
+        assert_eq!(nearest(&all, (752, 418)).map(|c| c.name.as_str()), Some("Talk back"));
+        assert!(nearest(&all, (400, 375)).is_none() && nearest(&all, (740, 560)).is_none());
+    }
     #[test]
     fn a_chart_hides_a_cell_it_lies_on() {
         let cell = [170, 380, 390, 400];

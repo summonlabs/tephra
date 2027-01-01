@@ -58,8 +58,25 @@ pub fn open_app(app_id: &str) -> bool {
 pub fn start_menu() -> Vec<PathBuf> {
     ["APPDATA", "ProgramData"].iter().filter_map(std::env::var_os).map(|f| PathBuf::from(f).join("Microsoft/Windows/Start Menu/Programs")).collect()
 }
+/// A place of Windows that is no program, by the title of its window and by the name it is opened with.
+pub fn spot(words: &str) -> Option<(&'static str, &'static str)> {
+    let w = words.trim().to_lowercase();
+    let w = w.strip_prefix("the ").unwrap_or(&w);
+    let w = w.strip_prefix("my ").unwrap_or(w);
+    Some(match w.strip_suffix(" folder").unwrap_or(w) {
+        "recycle bin" | "recyclebin" | "recycling bin" | "trash" | "trash bin" => ("recycle bin", "shell:RecycleBinFolder"),
+        "downloads" | "download" => ("downloads", "shell:Downloads"),
+        "documents" => ("documents", "shell:Personal"),
+        "pictures" => ("pictures", "shell:My Pictures"),
+        "this pc" | "my computer" => ("this pc", "shell:MyComputerFolder"),
+        _ => return None,
+    })
+}
+pub fn open_spot(id: &str) -> bool { std::process::Command::new("explorer.exe").arg(id).spawn().is_ok() }
 /// Starts what a shortcut stands for.
 pub fn open(shortcut: &Path) -> bool {
+    // Its shortcut names no program, and nothing came of it: three times, and 25 seconds each, in the user's try of 2027-01-01.
+    if shortcut.file_stem().is_some_and(|s| s.eq_ignore_ascii_case("file explorer")) { return std::process::Command::new("explorer.exe").spawn().is_ok(); }
     let wide = |s: &str| s.encode_utf16().chain([0]).collect::<Vec<u16>>();
     let (what, verb) = (wide(&shortcut.to_string_lossy()), wide("open"));
     unsafe { ShellExecuteW(std::ptr::null_mut(), verb.as_ptr(), what.as_ptr(), std::ptr::null(), std::ptr::null(), SW_SHOWNOACTIVATE) as isize > 32 }
@@ -127,6 +144,12 @@ mod tests {
     const RIGHT: [i32; 4] = [3840, -300, 1440, 2560];
 
     /// The tests run on a desktop of their own, where OSDCM_RUN is set.
+    #[test]
+    fn places_of_windows_have_names() {
+        for w in ["Recycle Bin", "the recycle bin", "my trash"] { assert_eq!(spot(w).map(|s| s.0), Some("recycle bin"), "{w}"); }
+        assert_eq!(spot("my downloads folder").map(|s| s.0), Some("downloads"));
+        for w in ["recycle bin cleaner", "excel", "documents.docx", "", "folder", "the"] { assert!(spot(w).is_none(), "{w}"); }
+    }
     #[test]
     fn a_hidden_desktop_is_not_the_users() {
         assert_eq!(users_desktop(), std::env::var_os("OSDCM_RUN").is_none());

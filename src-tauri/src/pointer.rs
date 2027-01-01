@@ -25,9 +25,11 @@ pub struct Choice {
     pub careful: bool,
     /// Whether the monitor it works on has a glowing edge meanwhile.
     pub border: bool,
+    /// Whether Tephra reads its answers aloud now. "Turn it up" then means that voice.
+    pub talks: bool,
 }
 impl Default for Choice {
-    fn default() -> Self { Choice { own: false, show: true, color: "#ff6a2b".into(), outline: "#ffffff".into(), name: "Tephra".into(), size: 100, games: false, recorded: false, unseen: true, share: false, careful: true, border: true } }
+    fn default() -> Self { Choice { own: false, show: true, color: "#ff6a2b".into(), outline: "#ffffff".into(), name: "Tephra".into(), size: 100, games: false, recorded: false, unseen: true, share: false, careful: true, border: true, talks: false } }
 }
 pub fn file(folder: &Path) -> PathBuf { folder.with_file_name("pointer.json") }
 pub fn choice(folder: &Path) -> Choice { std::fs::read(file(folder)).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default() }

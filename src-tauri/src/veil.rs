@@ -5,7 +5,7 @@
 //! How the window was is written into a file before anything is changed. Whoever finds that file without the helper that wrote
 //! it puts the window back, so none stays invisible after a crash.
 //!
-//! What opens over that window, such as "Save as", is a window of its own. It is made see-through the moment it is made, before its
+//! What opens over that window, such as "Save as" or a right-click menu, is a window of its own. It is made see-through the moment it is made, before its
 //! program shows it. How it was is kept with the window itself, as a file would take too long.
 use crate::readout::show;
 use serde_json::{json, Value};
@@ -15,7 +15,7 @@ use std::thread::sleep;
 use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::{CloseHandle, HWND, LPARAM};
 use windows_sys::Win32::Graphics::Dwm::{DwmFlush, DwmSetWindowAttribute, DWMWA_TRANSITIONS_FORCEDISABLED};
-use windows_sys::Win32::System::Threading::{GetCurrentThreadId, OpenProcess, WaitForSingleObject, PROCESS_SYNCHRONIZE};
+use windows_sys::Win32::System::Threading::{GetCurrentThread, GetCurrentThreadId, OpenProcess, SetThreadPriority, WaitForSingleObject, PROCESS_SYNCHRONIZE, THREAD_PRIORITY_TIME_CRITICAL};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{SendInput, INPUT, INPUT_MOUSE};
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
@@ -60,14 +60,22 @@ fn every(mut each: impl FnMut(usize)) {
 fn above(window: usize) -> usize { unsafe { GetWindow(window as _, GW_OWNER) as usize } }
 fn thread(window: usize) -> u32 { unsafe { GetWindowThreadProcessId(window as _, std::ptr::null_mut()) } }
 fn visible(window: usize) -> bool { unsafe { IsWindowVisible(window as _) != 0 } }
+const MENU: &str = "#32768";
+/// The part of a program that a menu of Windows was opened for, or 0. Nothing owns such a menu itself.
+fn asker(menu: usize) -> usize {
+    let mut t: GUITHREADINFO = unsafe { std::mem::zeroed() };
+    t.cbSize = size_of::<GUITHREADINFO>() as u32;
+    if unsafe { GetGUIThreadInfo(thread(menu), &mut t) } != 0 { t.hwndMenuOwner as usize } else { 0 }
+}
 /// Whether a window belongs to the hidden one. Office gives some of its dialogs to a window that is never seen. Those count only while the
 /// program has no other window open, as they could be the user's there.
 fn hers(window: usize, host: usize) -> bool {
-    let mut w = above(window);
+    let menu = crate::quiet::class(window) == MENU;
+    let mut w = if menu { unsafe { GetAncestor(asker(window) as _, GA_ROOT) as usize } } else { above(window) };
     if w == 0 || ["IME", "MSCTFIME UI"].contains(&crate::quiet::class(window).as_str()) { return false; }
     let mut unseen = true;
     for _ in 0..6 { if w == host { return true; } if w == 0 { break; } unseen &= !visible(w); w = above(w); }
-    if !unseen || thread(window) != thread(host) { return false; }
+    if menu || !unseen || thread(window) != thread(host) { return false; }
     let mut alone = true;
     every(|w| alone &= w == host || thread(w) != thread(host) || above(w) != 0 || !visible(w) || minimized(w) || unsafe { GetWindowTextLengthW(w as _) } == 0);
     alone
@@ -95,6 +103,12 @@ fn cover(window: usize) {
     over.retain(|o| o.0 != window && there(o.0));
     over.push((window, Instant::now()));
 }
+/// Hides one once more. Windows lets a menu appear by and by, and when that was under way already, it takes the see-through style off at its end.
+fn again(window: usize) {
+    let now = style(window);
+    if now & WS_EX_LAYERED as isize == 0 { dress(window, now | WS_EX_LAYERED as isize); }
+    solid(window, 0);
+}
 fn uncover(window: usize) {
     let Some((_, was)) = marked(window) else { return };
     unsafe { RemovePropW(window as _, mark().as_ptr()); }
@@ -102,8 +116,14 @@ fn uncover(window: usize) {
     // One that was see-through in parts draws itself anew, such as a shadow.
     if layers { dress(window, was & !(WS_EX_LAYERED as isize)); dress(window, was); }
     let framed = unsafe { GetWindowLongPtrW(window as _, GWL_STYLE) } as u32 & WS_CAPTION == WS_CAPTION;
-    if !layers || framed { solid(window, 255); }
+    if !layers || framed || crate::quiet::class(window) == MENU { solid(window, 255); }
     if !layers { dress(window, was); }
+}
+/// Closes the menus that are open over the hidden window, as they would stand on the screen without it.
+fn fold() {
+    let open = || { let mut all = vec![]; every(|w| if marked(w).is_some_and(|(helper, _)| !works(helper)) && visible(w) && crate::quiet::class(w) == MENU { all.push(w); }); all };
+    for menu in open() { let by = asker(menu); if by != 0 { unsafe { PostMessageW(by as _, WM_CANCELMODE, 0, 0); } } }
+    for _ in 0..30 { if open().is_empty() { break; } sleep(Duration::from_millis(10)); }
 }
 /// Brings back all that was hidden over a window by this helper, or by one that is gone.
 fn uncover_all() { every(|w| if marked(w).is_some_and(|(helper, _)| !works(helper)) { uncover(w); }); over_it().clear(); }
@@ -131,6 +151,8 @@ unsafe extern "system" fn came(_: isize, event: u32, window: HWND, object: i32, 
 /// Hears of new windows until it is told to end. It does nothing else, as waiting with a time limit hears of them too late.
 fn listen(tell: std::sync::mpsc::Sender<u32>) {
     unsafe {
+        // Each moment that this waits for a busy processor, a menu can be seen. It has little to do, so it holds up nobody.
+        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
         let mut m = std::mem::zeroed();
         // Makes the queue, so that the word to end cannot come too early.
         PeekMessageW(&mut m, std::ptr::null_mut(), 0, 0, PM_NOREMOVE);
@@ -198,6 +220,7 @@ pub fn hide(window: usize, folder: &Path) -> Result<(), String> {
 }
 
 fn finish(w: &Worn) {
+    fold();
     HOST.store(0, Ordering::Relaxed);
     uncover_all();
     dress(w.window, w.style);
@@ -265,7 +288,7 @@ pub fn serve(folder: PathBuf, watched: Watched, over: Arc<AtomicBool>, may: impl
             else {
                 user = now;
                 // What was not heard of, or has made itself visible again.
-                every(|o| if visible(o) && hers(o, window) && !clear(o) { if marked(o).is_some() { solid(o, 0); } else { cover(o); } });
+                every(|o| if visible(o) && hers(o, window) && !clear(o) { if marked(o).is_some() { again(o); } else { cover(o); } });
             }
             down = None;
         } else if window != 0 && !idle && there(window) && minimized(window) && may() {
@@ -276,7 +299,8 @@ pub fn serve(folder: PathBuf, watched: Watched, over: Arc<AtomicBool>, may: impl
             // One that was hidden just as its window came back.
             if !over_it().is_empty() { uncover_all(); }
         }
-        show::rest(Duration::from_millis(if down.is_some() { 10 } else { 25 }));
+        let fresh = over_it().iter().any(|o| o.1.elapsed() < EARLY);
+        show::rest(Duration::from_millis(if fresh { 3 } else if down.is_some() { 10 } else { 25 }));
     }
     if let Some(w) = worn().take() { put_away(w); }
     unsafe { PostThreadMessageW(ear, WM_QUIT, 0, 0); }
@@ -287,6 +311,7 @@ pub fn serve(folder: PathBuf, watched: Watched, over: Arc<AtomicBool>, may: impl
 #[cfg(test)]
 mod tests {
     use super::*;
+    use windows_sys::Win32::UI::HiDpi::{SetThreadDpiAwarenessContext, DPI_AWARENESS_CONTEXT, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, DPI_AWARENESS_CONTEXT_UNAWARE};
     use std::sync::mpsc;
 
     fn window() -> usize {
@@ -329,6 +354,104 @@ mod tests {
         mend(&folder);
         assert!(minimized(w) && style(w) == was && !note(&folder).exists());
         std::fs::remove_dir_all(folder.parent().unwrap()).unwrap();
+    }
+
+    /// A window with a field that opens a menu of Windows, and what was chosen in it.
+    fn offers(scale: Option<DPI_AWARENESS_CONTEXT>) -> (usize, mpsc::Receiver<i32>) {
+        let (tell, told) = mpsc::channel();
+        let (chose, chosen) = mpsc::channel();
+        let scale = scale.map(|s| s as usize);
+        std::thread::spawn(move || unsafe {
+            if let Some(s) = scale { SetThreadDpiAwarenessContext(s as _); }
+            let wide = |s: &str| s.encode_utf16().chain([0]).collect::<Vec<u16>>();
+            let new = |class: &str, kind: u32, x: i32, over: HWND| CreateWindowExW(if over.is_null() { WS_EX_TOOLWINDOW } else { 0 }, wide(class).as_ptr(), wide("offers").as_ptr(), kind, x, if over.is_null() { 100 } else { 0 }, 300, 200, over, std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null());
+            let w = new("Static", WS_OVERLAPPEDWINDOW, -3000, std::ptr::null_mut());
+            let field = new("Edit", WS_CHILD | WS_VISIBLE, 0, w);
+            let menu = CreatePopupMenu();
+            for n in 1..4 { AppendMenuW(menu, MF_STRING, n, wide(&format!("Choice {n}")).as_ptr()); }
+            ShowWindow(w, SW_SHOWNOACTIVATE);
+            tell.send(w as usize).unwrap();
+            let mut m = std::mem::zeroed();
+            while GetMessageW(&mut m, std::ptr::null_mut(), 0, 0) > 0 {
+                if m.message == WM_APP { chose.send(TrackPopupMenu(menu, TPM_RETURNCMD, 40, 40, 0, field, std::ptr::null())).unwrap(); }
+                DispatchMessageW(&m);
+            }
+        });
+        (told.recv().unwrap(), chosen)
+    }
+    #[test]
+    #[ignore = "its menu is seen on the screen of whoever works at this PC, even from a desktop of its own"]
+    fn a_menu_of_a_hidden_window_is_hidden_and_still_works() {
+        const SEEN: Duration = Duration::from_millis(16);
+        let _turn = crate::windows_of_a_test();
+        let folder = std::env::temp_dir().join(format!("tephra-veil-menu-{}", std::process::id())).join("v");
+        std::fs::create_dir_all(&folder).unwrap();
+        let (w, chosen) = offers(None);
+        let until = |what: &dyn Fn() -> bool| { for _ in 0..300 { if what() { return true; } sleep(Duration::from_millis(10)); } false };
+        let menu = || { let mut found = 0; every(|m| if thread(m) == thread(w) && crate::quiet::class(m) == MENU && visible(m) { found = m; }); found };
+        let (watched, over) = (Watched::new(Mutex::new((w, Some(Instant::now())))), Arc::new(AtomicBool::new(false)));
+        let serving = { let (folder, watched, over) = (folder.clone(), watched.clone(), over.clone()); std::thread::spawn(move || serve(folder, watched, over, || true)) };
+        // Also when this fails: one that goes on would disturb the next test.
+        struct Ends(Arc<AtomicBool>, Option<std::thread::JoinHandle<()>>);
+        impl Drop for Ends { fn drop(&mut self) { self.0.store(true, Ordering::Relaxed); if let Some(t) = self.1.take() { let _ = t.join(); } } }
+        let serving = Ends(over, Some(serving));
+        unsafe { ShowWindow(w as _, SW_SHOWMINNOACTIVE); }
+        assert!(until(&|| !minimized(w) && clear(w)));
+        // Windows makes and shows a menu in one go, so it is there for a moment before it is hidden: shorter than one picture of the screen.
+        unsafe { PostMessageW(w as _, WM_APP, 0, 0); }
+        let asked = Instant::now();
+        let mut m = 0;
+        while m == 0 && asked.elapsed() < Duration::from_secs(3) { m = menu(); }
+        let shown = Instant::now();
+        while !clear(m) && shown.elapsed() < Duration::from_secs(1) {}
+        let seen = shown.elapsed();
+        println!("a menu was seen for {:.1} ms", seen.as_secs_f64() * 1000.0);
+        assert!(m != 0 && seen < SEEN, "the menu was seen for {seen:?}");
+        // Windows lets a menu appear by and by, and where that was under way already it takes the style off once more. All of it counts.
+        let (mut all, mut last) = (seen, Instant::now());
+        while shown.elapsed() < Duration::from_millis(400) { let now = Instant::now(); if !clear(m) { all += now - last; } last = now; }
+        println!("in all it was seen for {:.1} ms", all.as_secs_f64() * 1000.0);
+        assert!(all < SEEN && clear(m), "the menu was seen for {all:?}");
+        assert!(crate::quiet::picture(m).is_ok(), "the model sees it");
+        let [x, y, wide, high] = crate::quiet::frame(m);
+        crate::quiet::click(m, crate::quiet::Way::Plain, (x + wide / 2, y + high / 2), "left", 1, Duration::from_millis(50), false, &|| false).unwrap();
+        assert_eq!(chosen.recv_timeout(Duration::from_secs(3)), Ok(2));
+        // One that is open when the work ends is closed, and does not stay on the screen without its window.
+        unsafe { PostMessageW(w as _, WM_APP, 0, 0); }
+        assert!(until(&|| menu() != 0));
+        drop(serving);
+        assert!(menu() == 0 && minimized(w));
+        assert_eq!(chosen.recv_timeout(Duration::from_secs(3)), Ok(0));
+        std::fs::remove_dir_all(folder.parent().unwrap()).unwrap();
+    }
+
+    /// The program and Tephra may each count in real pixels or in those of a program that Windows enlarges. A wrong item could delete something.
+    #[test]
+    #[ignore = "its menu is seen on the screen of whoever works at this PC, even from a desktop of its own"]
+    fn the_item_that_is_meant_is_chosen_at_any_scale() {
+        let _turn = crate::windows_of_a_test();
+        let scales = [DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, DPI_AWARENESS_CONTEXT_UNAWARE];
+        let before = unsafe { SetThreadDpiAwarenessContext(scales[0]) };
+        let mut wrong = vec![];
+        for (n, program) in scales.into_iter().enumerate() {
+            let (w, chosen) = offers(Some(program));
+            for (t, tephra) in scales.into_iter().enumerate() { for item in 1..=3 {
+                unsafe { SetThreadDpiAwarenessContext(tephra); PostMessageW(w as _, WM_APP, 0, 0); }
+                let (asked, mut m) = (Instant::now(), 0);
+                while m == 0 && asked.elapsed() < Duration::from_secs(3) { every(|o| if thread(o) == thread(w) && crate::quiet::class(o) == MENU && visible(o) { m = o; }); }
+                sleep(Duration::from_millis(50));
+                let [x, y, wide, high] = crate::quiet::frame(m);
+                let at = (x + wide / 2, y + high * (2 * item - 1) / 6);
+                let other = crate::quiet::pick(m, at, &format!("Choice {}", item % 3 + 1));
+                if other.is_ok() { wrong.push(format!("program {n}, Tephra {t}: pressed {item} under another name")); let _ = chosen.recv_timeout(Duration::from_secs(3)); continue; }
+                let done = crate::quiet::pick(m, at, &format!("Choice {item}"));
+                let got = if done.is_ok() { chosen.recv_timeout(Duration::from_secs(3)) } else { unsafe { PostMessageW(asker(m) as _, WM_CANCELMODE, 0, 0); } chosen.recv_timeout(Duration::from_secs(3)) };
+                if got != Ok(item) { wrong.push(format!("program {n}, Tephra {t}: {got:?} and not {item}, {done:?}")); }
+            } }
+            unsafe { PostMessageW(w as _, WM_CLOSE, 0, 0); }
+        }
+        unsafe { SetThreadDpiAwarenessContext(before); }
+        assert!(wrong.is_empty(), "{wrong:#?}");
     }
 
     /// A window with a button that makes a dialog over it, as a program does: made first, shown after.

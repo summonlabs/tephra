@@ -11,6 +11,7 @@ import { notify } from "./notify";
 import { onScreen } from "./computer";
 import { isThere, lookAt, remember, where } from "./folders";
 import { isOpen, jobAfter, type Point } from "./plan";
+import { wentOf } from "./did";
 import { heardDone } from "./lessons";
 import { kept, refreshKept } from "./kept";
 import { change, compactLimit, settings } from "./settings";
@@ -118,7 +119,7 @@ function append(p: any, field: string) {
 function normal(item: Item): Item {
   if (item.type === "reasoning") return { ...item, text: [...(item.summary ?? []), ...(item.content ?? [])].join("\n") };
   // Every look at the screen comes with its picture, which only the model needs.
-  if (item.type === "mcpToolCall" && item.server === "computer") return { ...item, result: null };
+  if (item.type === "mcpToolCall" && item.server === "computer") return { ...item, result: null, went: wentOf(item) };
   return { ...item };
 }
 

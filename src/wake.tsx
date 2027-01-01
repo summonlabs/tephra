@@ -3,7 +3,7 @@
 import { createEffect, createSignal, onCleanup, Show, untrack } from "solid-js";
 import { createStore } from "solid-js/store";
 import { Channel, invoke, WEB } from "./bridge";
-import { CALLS, called, starts } from "./call";
+import { CALLS, called, starts, worth, greets } from "./call";
 import { hearing } from "./hearing";
 import { joined, type Mic, openMic, RATE } from "./mic";
 import { Tool } from "./parts";
@@ -38,11 +38,15 @@ const open = () => wake.state === "waiting" || voice.stage === "listening";
  *  the window comes back from beside the clock. */
 const others = async () => (await invoke<string[]>("mic_users", { sign: untrack(open) }).catch(() => [])).filter((name) => !settings.wake.beside.includes(name));
 
-/** Both models have to hear the name: the small one is quick and mistakes words for it, the large one is sure. */
-async function isCall(sound: Float32Array[], sofar: () => Float32Array[]): Promise<boolean> {
+/** What the small model wrote last. */
+let said = "";
+/** Both models have to hear the name: the small one is quick and mistakes words for it, the large one is sure. In a loud room only the large
+ *  one is asked. */
+async function isCall(sound: Float32Array[], sofar: () => Float32Array[], loud: boolean): Promise<boolean> {
   const first = joined(sound);
   if (first.length < RATE / 3) return false;
-  if (called(await invoke<string>("wake_text", first.buffer), false) < 0) return false;
+  said = loud ? "" : await invoke<string>("wake_text", first.buffer);
+  if (!loud && !worth(said)) return false;
   return called(await invoke<string>("voice_text", joined(sofar()).buffer, { headers: { language: navigator.language.split("-")[0] } })) >= 0;
 }
 
@@ -51,15 +55,15 @@ function wait(start: (head: Head) => void): () => void {
   let on = true, mic: Mic | null = null;
   const shut = () => { mic?.close(); mic = null; };
   const listen = async () => {
-    const voiced = hearing(CALLS), ear = starts(voiced);
+    const voiced = hearing(CALLS, true), ear = starts(voiced);
     const own: Mic = await openMic((piece) => {
       const sound = ear.take(piece);
       if (sound) read(sound);
     }, () => { if (mic === own) shut(); });
     const read = async (sound: Float32Array[]) => {
-      const yes = await isCall(sound, () => ear.parts).catch((e) => { set("problem", sentence(e)); return false; });
+      const yes = await isCall(sound, () => ear.parts, voiced.loud).catch((e) => { set("problem", sentence(e)); return false; });
       // A call that began in another program since the last look goes first.
-      if (!yes || (await others()).length || !on || mic !== own || voice.stage) return ear.no();
+      if (!yes || (await others()).length || !on || mic !== own || voice.stage) return ear.no(!yes && greets(said));
       const head: Head = { mic: own, parts: [...ear.parts], voiced, others };
       own.hear = (piece) => { voiced.take(piece); head.parts.push(piece); };
       mic = null;

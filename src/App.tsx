@@ -7,6 +7,7 @@ import { copyCode } from "./code";
 import { plainCommand } from "./command";
 import { computer, lookHidden, onScreen } from "./computer";
 import { ContextPanel } from "./ContextPanel";
+import { Did, didShown, watchRoom } from "./DidPanel";
 import { lookAgain } from "./folders";
 import { onNotificationClick } from "./notify";
 import { menu, panel, setMenu, setPanel } from "./panel";
@@ -29,6 +30,7 @@ import { IconButton } from "@opencode/ui/icon-button";
 import { Composer } from "./Composer";
 import { Sidebar, Start, Stats } from "./Sidebar";
 import { TitleBar } from "./TitleBar";
+import { refreshTalkers, warm } from "./speak";
 import { voice } from "./voice";
 import { admit, openRemote, remote } from "./remote";
 import { type Approval, connect, current, decide, followModel, newSession, open, pollReading, pollSpeed, sentCount, state, textOf } from "./store";
@@ -112,7 +114,11 @@ export function App() {
   const ids = createMemo(() => [...turns().keys()]);
   const approvals = () => state.approvals.filter((a) => a.threadId === state.active);
 
+  onMount(refreshTalkers);
+  // The voice is made ready while the user still speaks, so that the first answer does not wait for it.
+  createEffect(() => { if (voice.free && voice.stage === "listening") warm(); });
   onMount(() => {
+    watchRoom();
     // In a browser all of this comes from the window.
     if (!WEB) {
       connect();
@@ -164,7 +170,7 @@ export function App() {
   });
   if (!WEB) {
     createEffect(() => { const choice = { ...settings.readout, precision: settings.precision }; invoke("readout", { choice }).catch((e) => console.error(e)); });
-    createEffect(() => { const choice = { ...settings.pointer, recorded: settings.readout.recorded }; settings.computer; invoke("computer_pointer", { choice }).catch((e) => console.error(e)); });
+    createEffect(() => { const choice = { ...settings.pointer, recorded: settings.readout.recorded, talks: settings.speak.on && voice.free && !!voice.stage }; settings.computer; invoke("computer_pointer", { choice }).catch((e) => console.error(e)); });
     // Basalt knows when it reads and writes. What the writing is, and that a tool is at work, only the chat knows.
     const working = () => (current()?.turn ? current() : Object.values(state.sessions).find((x) => x.turn));
     const word = createMemo(() => {
@@ -216,7 +222,7 @@ export function App() {
   createEffect(on(() => [state.active, state.fresh, panel()], () => setMenu(false), { defer: true }));
 
   return (
-    <div class="app" classList={{ split: !!panel(), web: WEB, menu: menu(), bare: settings.bare }} style={{ "--light": `${settings.brightness / 100}`, "--side": settings.sidebar ? `${settings.sidebar}px` : "initial", "--panel": settings.panel ? `${settings.panel}px` : "initial" }}>
+    <div class="app" classList={{ split: !!panel(), did: didShown(), web: WEB, menu: menu(), bare: settings.bare }} style={{ "--light": `${settings.brightness / 100}`, "--side": settings.sidebar ? `${settings.sidebar}px` : "initial", "--panel": settings.panel ? `${settings.panel}px` : "initial" }}>
       <TitleBar />
       <Sidebar />
       <Show when={menu()}><div class="shade" onClick={() => setMenu(false)} /></Show>
@@ -246,6 +252,7 @@ export function App() {
         <Composer />
         <Show when={WEB}><Stats class="below" /></Show>
       </main>
+      <Show when={didShown()}><Did /></Show>
       <Show when={state.active && panel() === "changes"}><Changes /></Show>
       <Show when={panel() === "preview"}><Preview /></Show>
       <Show when={panel() === "context"}><ContextPanel /></Show>

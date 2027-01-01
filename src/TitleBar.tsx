@@ -4,6 +4,7 @@ import { createSignal, onCleanup, onMount, Show } from "solid-js";
 import logo from "../src-tauri/icons/tephra.svg";
 import { Icon } from "@opencode/ui/icon";
 import { WEB } from "./bridge";
+import { DidButton } from "./DidPanel";
 import { menu, setMenu } from "./panel";
 import { change, settings } from "./settings";
 import { current, exportSession, newSession } from "./store";
@@ -49,6 +50,7 @@ function Own() {
       <img src={logo} alt="" data-tauri-drag-region />
       <span class="name" title={current()?.title} data-tauri-drag-region>{current() ? `${NAME} · ${current()!.title}` : NAME}</span>
       <Show when={current()}><button class="export" onClick={() => exportSession(current()!.id)} title="Save this chat as readable text or as the full log"><Icon name="arrow-down-to-line" />Export chat</button></Show>
+      <DidButton />
       <button onClick={() => win.minimize()} aria-label="Minimize"><Caption d="M1.5 6.5h9" /></button>
       <button onClick={() => win.toggleMaximize()} aria-label={max() ? "Restore" : "Maximize"}><Caption d={max() ? "M1.5 4.5h6v6h-6zM4.5 4.5v-3h6v6h-3" : "M1.5 1.5h9v9h-9z"} /></button>
       <button class="quit" onClick={() => win.close()} aria-label="Close"><Caption d="M1.5 1.5l9 9M10.5 1.5l-9 9" /></button>

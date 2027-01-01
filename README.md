@@ -121,6 +121,12 @@ reused, and totals over all sessions.
 
 <img src="docs/context.png" width="510" alt="The Context panel">
 
+## See what it did
+
+Beside the chat, **What Tephra did** tells in plain words what was done for your last request, what it is doing now, and how long it took. A step that failed or was not allowed is shown as not done. **Undo everything** puts the files back as they were, for the whole job if it took several requests. The button at the top right shows and hides it.
+
+<img src="docs/did.png" width="820" alt="A chat with the panel What Tephra did beside it">
+
 ## See every change
 
 Each request lists the files it changed. Pages that you are building open in a preview beside the chat.
@@ -141,7 +147,7 @@ recordings**; the model then sees them too.
 ## Go back, copy, fork
 
 Every message, answer and command output has a copy button. Edit an earlier message to go on from there; the files on disk
-stay as they are. Delete a message, and it goes with everything after it. Fork any answer into a session of its own. Ctrl+F finds text in the session, and Up in an empty message box
+stay as they are. Delete a message, and it goes with everything after it. Fork any answer into a chat of its own. Ctrl+F finds text in the chat, and Up in an empty message box
 brings back what you asked before.
 
 **Undo what it did to your files.** Before the model changes a file, by a command, an edit or in a window such as Word, Excel or Notepad, Tephra keeps a copy. Say "undo that" or press **Undo changes** under the request, and the files are as they were. If you changed one of them since, Tephra asks first. If a program still has it open, Tephra says so, as that would write its own version over it; Word, Excel and PowerPoint close it and open it again by themselves when all is saved. What was sent, bought or deleted elsewhere cannot be undone, and Tephra says that too. The copies stay on your PC for 14 days and take 500 MB at most. You can see, delete and switch them off under **Settings > Undo for its work**.
@@ -155,7 +161,7 @@ it. Esc throws them away.
 
 Press Ctrl+H, or the button beside the mic, to talk hands-free: the mic stays on and each message is sent when you pause, a little later if you stop in the middle of a sentence. While you talk, the model clicks and presses nothing. Press Ctrl+H again, or End, to stop. Esc twice stops the model at its work, whatever program you are in.
 
-To start without a key, turn on **Settings → Voice → Start by voice** and say "Tephra", or "Hey Tephra", at the start of a sentence: "Tephra, open my mail." Hands-free starts and takes the rest of the sentence as your message. After a minute in which nobody speaks and nothing is being done, it goes back to waiting for its name. This is off at first and needs a speech model of 35 MB, once. While it is on, the microphone is on, and a line beside the message box says so. The start of what is said is read on the processor, and nothing of it is kept or sent. While another program uses the microphone, such as in a call, Tephra closes it and waits.
+To start without a key, turn on **Settings → Voice → Start by voice** and say "Tephra" or "Okay Tephra" at the start of a sentence: "Tephra, open my mail." Hands-free starts and takes the rest of the sentence as your message. After a minute in which nobody speaks and nothing is being done, it goes back to waiting for its name. This is off at first and needs a speech model of 35 MB, once. While it is on, the microphone is on, and a line beside the message box says so. The start of what is said is read on the processor, and nothing of it is kept or sent. While another program uses the microphone, such as in a call, Tephra closes it and waits.
 
 Talk while the model works, too. Your words reach it together with a fresh picture of its window, and an action it had planned before it heard you is not carried out. A series of clicks or a key it holds stops at your first words, and the model learns how far it came.
 
@@ -167,7 +173,9 @@ By default Tephra downloads [Cohere Transcribe 2](https://huggingface.co/CohereL
 
 Names the speech model does not know, such as those of your windows and of what the chat is about, are put right by their sound.
 
-With **Settings → Voice → Talk back**, Tephra reads its answers aloud while you talk hands-free, with a voice Windows already has. It stops as soon as you say something. It is off at first, and works best with headphones.
+With **Settings → Voice → Talk back**, Tephra reads its answers aloud while you talk hands-free, and stops as soon as you say something; over its voice, speak a little louder than it does. It is off at first. **Get them** fetches four natural English voices once (66 MB): Imogen, Easton, Zoey and Toby. They are made by [Phonon](https://huggingface.co/gradium/phonon-31m-en) on the processor of your PC, and nothing is sent anywhere. They have a volume of their own, and while Tephra talks, "turn it up a bit" means that voice, and **Add a file** takes any other [voice made for Phonon](https://huggingface.co/gradium/phonon-voices). Without them, Tephra uses a voice Windows already has.
+
+Say "turn up the PC", "set the volume to 30 percent", "mute" or "pause the music", and it is done in one step.
 
 Tephra listens to the microphone that is the default input in Windows. Nano is the fastest speech model; Q5 makes fewer mistakes with names and technical words.
 
@@ -240,7 +248,7 @@ It is off until you turn it on. The switch works at once, also while the model i
 the model can then use any app. Choose Ask first, and it asks before each one. For apps that run as administrator, turn on Run as administrator in Settings; the commands
 the model runs then get those rights too.
 
-The pictures show a real session with
+The pictures show the real window with made-up chats. Tephra is tested with
 [Muse Glimmer 1.5 30B](https://huggingface.co/SummonGovernance/Muse-Glimmer-1.5-30B-abliterated-short-thinking-Basalt)
 on an RTX 5090.
 
@@ -347,11 +355,12 @@ tens of gigabytes. Git ignores them, and you can delete them at any time. The vo
 ## Built on
 
 - The open-source [Codex](https://github.com/openai/codex) engine, which runs as a separate program
-- [OpenCode](https://github.com/anomalyco/opencode)'s ways to stay fast, its interface kit and the look of its window
+- [OpenCode](https://github.com/anomalyco/opencode)'s ways to stay fast, and its interface kit
 - [ZCode](https://github.com/zai-org/ZCode)'s separate check of finished work
 - The design of [dsh-context](https://github.com/bowenliang123/dsh-context) for the Context panel; the code is Tephra's own
 - The Windows controller of [NVIDIA NOCA](https://github.com/NVIDIA/NOCA) for using the PC, which runs as a separate program
 - [transcribe.cpp](https://github.com/handy-computer/transcribe.cpp) for speech
+- [Phonon](https://github.com/gradium-ai/xn-ptts) by Gradium for the voices of Talk back
 - The [noble](https://github.com/paulmillr/noble-ciphers), [dalek](https://github.com/dalek-cryptography/curve25519-dalek) and [RustCrypto](https://github.com/RustCrypto/AEADs) libraries for the encryption: X25519 and ChaCha20-Poly1305
 - Anthrosevka Mono by Nan Xiao, for code
 
@@ -361,4 +370,4 @@ The volcano is the Fissure 8 cone at Kīlauea on 28 June 2018, photographed by t
 
 [MIT](LICENSE). The work of others is listed in [THIRD-PARTY-NOTICES.txt](THIRD-PARTY-NOTICES.txt).
 
-Tephra is a separate project, not made or endorsed by Basalt, OpenAI, OpenCode, Z.ai, Cohere or NVIDIA.
+Tephra is a separate project, not made or endorsed by Basalt, OpenAI, OpenCode, Z.ai, Cohere, Gradium or NVIDIA.

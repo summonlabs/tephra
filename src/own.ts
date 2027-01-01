@@ -7,7 +7,7 @@ import { change, clampTokens, compactLimit, CORNERS, most, settings, VIEWS } fro
 import { archive, choose, current, currentModel, goOnAfter, newSession, open, pin, rename, restartSoon, type Session, sentence, state, submit } from "./store";
 import { deeds, onSchedule } from "./schedule";
 import { isAlone } from "./alone";
-import { SPEAKS } from "./speak";
+import { OWN, ownVoice, setVolume, SPEAKS, talkers } from "./speak";
 import { lessonDeeds, listenToWatch, onLesson } from "./lessons";
 import { kept, refreshKept, undoTurns } from "./kept";
 import { type Doubt, inShort, jobRequests, type Report, requests, told, turnsOf } from "./undo";
@@ -99,6 +99,9 @@ async function offered(): Promise<Record<string, Choice>> {
   const tokens = (all: number[]) => all.map((n) => ({ value: String(n), label: `${n.toLocaleString("en-US")} tokens` }));
   const always: Record<string, Choice> = { ...SETTINGS };
   if (SPEAKS) always["talk back"] = { now: () => (settings.speak.on ? "on" : "off"), can: () => YES, set: (v) => change("speak", "on", v === "on") };
+  if (await invoke<boolean>("wake_here").catch(() => false)) always["start by voice"] = { now: () => (settings.wake.on ? "on" : "off"), can: () => YES, set: (v) => change("wake", "on", v === "on") };
+  if (SPEAKS && settings.speak.on) always["talk back volume"] = { now: () => `${settings.speak.volume}%`, can: () => [25, 50, 100, 150, 200].map((n) => ({ value: String(n), label: `${n}%` })), number: (n) => Math.round(Math.min(200, Math.max(10, n))), set: (v) => { change("speak", "volume", Number(v)); setVolume(Number(v)); } };
+  if (SPEAKS && talkers().ready) always["talk back voice"] = { now: () => ownVoice() ?? "a voice of Windows", can: () => plain(talkers().voices.map((v) => v.name)), set: (v) => change("speak", "voice", OWN + v) };
   if (context) {
     always["compaction"] = { now: () => String(compactLimit(context) ?? most(context)), can: () => tokens([0.5, 0.6, 0.7, 0.8, 0.9].map((p) => clampTokens(context * p, context))), number: (n) => clampTokens(n, context),
       set: (v) => { change({ compactBy: "tokens", compactAt: Number(v) }); restartSoon(); }, later: "It counts as soon as your work here is done, as Tephra then starts its engine again. End your work now" };

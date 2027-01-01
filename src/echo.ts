@@ -15,6 +15,9 @@ function split(text: string) {
 /** What the user may call in between. One such word is enough to be heard while Tephra speaks. */
 const HALT = /^(?:stop|wait|quiet|silence|enough|cancel|halt|pause|hush|shush)$/;
 
+/** Whether a word is the user's halt, and not the first half of a word that Tephra is saying, as in "stopper". */
+const halts = (k: string, mine: string[]) => HALT.test(k) && !mine.some((m) => m !== k && m.startsWith(k));
+
 /** How many letters have to change to turn one word into the other. */
 function apart(a: string, b: string): number {
   let row = Array.from({ length: b.length + 1 }, (_, i) => i);
@@ -52,32 +55,43 @@ function stretch(heard: string[], mine: string[]) {
 /** What was heard without what Tephra itself has said. Each of its words counts once, so an answer in the words of the question stays.
  *  While it is still `talking`, one or two words that fit nowhere may be the half of its next one, and wait for the next reading. */
 export function withoutEcho(heard: string, said: string, talking = false): string {
-  const { words, keys: left } = split(heard), mine = split(said).keys;
+  const { words, keys: left } = split(heard), mine = split(said).keys, all = [...mine];
   if (!mine.length || !words.length) return heard;
   let found = false;
   for (;;) {
-    const pairs = stretch(left, mine), all = new Set(pairs.map(([i]) => i)).size === left.filter(Boolean).length;
-    if (!pairs.length || (pairs.length < (talking ? 2 : 3) && !all)) break;
+    const pairs = stretch(left, mine), whole = new Set(pairs.map(([i]) => i)).size === left.filter(Boolean).length;
+    if (!pairs.length || (pairs.length < (talking ? 2 : 3) && !whole)) break;
     found = true;
     pairs.forEach(([i, j], n) => {
       const [before, past] = pairs[n - 1] ?? [i, j];
       // Words in between were misheard, unless there are more than Tephra said there, or the user calls.
-      if (i - before <= j - past) for (let k = before + 1; k < i; k++) if (!HALT.test(left[k])) left[k] = "";
+      if (i - before <= j - past) for (let k = before + 1; k < i; k++) if (!halts(left[k], all)) left[k] = "";
     });
     for (const [i] of pairs) left[i] = "";
     mine.fill("", pairs[0][1], pairs.at(-1)![1] + 1);
   }
   const keep = words.filter((_, i) => left[i]);
   if (!found && !talking) return heard;
-  if (keep.some((w) => HALT.test(bare(w)))) return keep.join(" ");
+  if (keep.some((w) => halts(bare(w), all))) return keep.join(" ");
   return talking && keep.length <= 2 ? "" : keep.join(" ");
+}
+
+/** From the word on with which the user calls a halt, or nothing. A word that Tephra says itself, or one like it ("weight", "shop"), is none. What
+ *  it still said after the halt is left out. */
+export function halted(heard: string, said: string): string {
+  // What the model makes of it when Tephra's voice is under it.
+  if (/^stuff[.!?]*$/i.test(heard.trim())) heard = "Stop.";
+  const { words, keys } = split(heard), mine = split(said).keys;
+  const at = keys.findIndex((k) => halts(k, mine) && !mine.some((m) => apart(k, m) <= 1 || (k === "wait" && /^weigh/.test(m))));
+  return at < 0 ? "" : [words[at], withoutEcho(words.slice(at + 1).join(" "), said)].filter(Boolean).join(" ");
 }
 
 /** An address as it is said: the name of the site. */
 const site = (url: string) => url.replace(/^(?:https?:\/\/)?(?:www\.)?([^/\s?#:]+).*$/i, "$1");
 
-/** An answer as it is read aloud: without marks, code and tables, links and files by their names, and no longer than a few sentences. */
-export function aloud(text: string, most = 320): string {
+/** An answer as it is read aloud: without marks, code and tables, links and files by their names. All of it is read, as the user can stop it
+ *  with a word: cut after 320 letters, a talk about a sheet ended with its title. Only something endless is cut. */
+export function aloud(text: string, most = 6000): string {
   const plain = text.replace(/```[\s\S]*?(?:```|$)/g, "\n").replace(/^[ \t]*\|.*$/gm, "").replace(/^.*\|.*\n[ \t]*:?-{2,}:?[ \t]*\|.*(?:\n.*\|.*)*/gm, "").replace(/^[ \t]*(?:[-*_][ \t]*){3,}$/gm, "")
     .replace(/!\[[^\]]*\]\([^)]*\)/g, " ").replace(/\[([^\]]*)\]\([^)]*\)/g, "$1").replace(/<?\b(https?:\/\/[^\s<>)\]]*[^\s<>)\].,;:!?])>?/g, (_, url) => site(url))
     .replace(/`([^`\n]*)`/g, "$1").replace(/(?:\b[A-Za-z]:|\\)\\(?:[^\\/:*?"<>|\r\n]+\\)*([^\\/:*?"<>|\s]+)/g, "$1")

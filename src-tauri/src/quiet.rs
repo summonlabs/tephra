@@ -16,7 +16,7 @@ use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM}
 use windows_sys::Win32::Graphics::Gdi::*;
 use windows_sys::Win32::Storage::Xps::{PrintWindow, PRINT_WINDOW_FLAGS};
 use windows_sys::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
-use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
+use windows_sys::Win32::UI::HiDpi::{GetDpiForWindow, GetWindowDpiAwarenessContext, SetThreadDpiAwarenessContext};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
@@ -100,15 +100,28 @@ fn enlarge(from: &[u8], wide: usize, high: usize, part: f64) -> Vec<u8> {
     to
 }
 
+/// The same as ChildWindowFromPointEx. That one finds nothing in a window that Tephra hides, which is see-through and lets clicks through, so
+/// every click in a minimized program went to its frame and was lost.
+fn inner(window: usize, x: i32, y: i32) -> usize {
+    let mut at = unsafe { GetWindow(window as _, GW_CHILD) } as usize;
+    while at != 0 {
+        let r = frame(at);
+        if x >= r[0] && y >= r[1] && x < r[0] + r[2] && y < r[1] + r[3]
+            && unsafe { IsWindowVisible(at as _) != 0 && IsWindowEnabled(at as _) != 0 && GetWindowLongPtrW(at as _, GWL_EXSTYLE) as u32 & WS_EX_TRANSPARENT == 0 } { return at; }
+        at = unsafe { GetWindow(at as _, GW_HWNDNEXT) } as usize;
+    }
+    0
+}
 /// The part of a window that takes the mouse at a point of the desktop. Parts of another process only draw.
 fn part(window: usize, x: i32, y: i32) -> usize {
     let mut at = window;
     for _ in 0..20 {
         let mut p = POINT { x, y };
-        let inner = unsafe {
+        let mut inner = unsafe {
             ScreenToClient(at as _, &mut p);
             ChildWindowFromPointEx(at as _, p, CWP_SKIPINVISIBLE | CWP_SKIPDISABLED | CWP_SKIPTRANSPARENT) as usize
         };
+        if inner == 0 && at == window { inner = self::inner(window, x, y); }
         if inner == 0 || inner == at || process(inner) != process(window) { break; }
         at = inner;
     }
@@ -210,19 +223,52 @@ fn stroke(window: usize, way: Way, from: (i32, i32), to: (i32, i32), button: &st
     done
 }
 
+/// The item of an open menu at a point. Each side may count in real pixels or in the smaller ones of a program that Windows enlarges, so
+/// the point is found by where it lies in the menu, which is the same in both.
+fn item_at(menu: usize, items: usize, at: (i32, i32)) -> i32 {
+    let mine = frame(menu);
+    unsafe {
+        let before = SetThreadDpiAwarenessContext(GetWindowDpiAwarenessContext(menu as _));
+        let its = frame(menu);
+        let along = |n: usize, p: i32| its[n] + ((p - mine[n]) as i64 * its[n + 2] as i64 / mine[n + 2].max(1) as i64) as i32;
+        let found = MenuItemFromPoint(std::ptr::null_mut(), items as _, POINT { x: along(0, at.0), y: along(1, at.1) });
+        SetThreadDpiAwarenessContext(before);
+        found
+    }
+}
+/// Whether an item, as the menu writes it, has this name. The letter for the keyboard is marked in it, and a shortcut may stand behind it.
+/// One that is drawn by its program has no words.
+fn is_called(item: &str, name: &str) -> bool {
+    let bare = |s: &str| s.chars().filter(|c| c.is_alphanumeric()).flat_map(char::to_lowercase).collect::<String>();
+    let first = |s: &str| bare(s.split('\t').next().unwrap_or_default());
+    bare(item).is_empty() || first(item) == first(name) || bare(item) == bare(name)
+}
+/// Chooses the item at a point of a menu, and only if it is the one of this name.
+pub fn pick(menu: usize, at: (i32, i32), name: &str) -> Result<(), String> { choose(menu, at, true, Some(name)) }
 /// A menu of Windows itself listens only to the real mouse, but it can be told which item is meant, and takes Enter for it.
-fn choose(menu: usize, at: (i32, i32), take: bool) -> Result<(), String> {
+/// Enter goes to whatever is selected, so the menu is asked first: a wrong item could delete something.
+fn choose(menu: usize, at: (i32, i32), take: bool, name: Option<&str>) -> Result<(), String> {
     const HANDLE: u32 = 0x1E1; // MN_GETHMENU
     const SELECT: u32 = 0x1E5; // MN_SELECTITEM
     let mut items = 0;
-    let item = unsafe {
-        SendMessageTimeoutW(menu as _, HANDLE, 0, 0, SMTO_ABORTIFHUNG, 1000, &mut items);
-        if items == 0 { -1 } else { MenuItemFromPoint(std::ptr::null_mut(), items as _, POINT { x: at.0, y: at.1 }) }
-    };
-    if item < 0 { return Err("there is no item of the menu at that point.".into()); }
+    unsafe { SendMessageTimeoutW(menu as _, HANDLE, 0, 0, SMTO_ABORTIFHUNG, 1000, &mut items); }
+    let item = if items == 0 { -1 } else { item_at(menu, items, at) };
+    if item < 0 { return Err("Nothing was pressed: there is no item of the menu at that point.".into()); }
+    if let Some(name) = name {
+        let mut words = [0u16; 300];
+        let n = unsafe { GetMenuStringW(items as _, item as u32, words.as_mut_ptr(), words.len() as i32, MF_BYPOSITION) };
+        let there = String::from_utf16_lossy(&words[..n.max(0) as usize]);
+        if !is_called(&there, name) { return Err(format!("Nothing was pressed: at that place of the menu is \"{}\" and not \"{name}\". Look at the menu again.", there.replace('&', "").replace('\t', " "))); }
+    }
+    let chosen = || unsafe { GetMenuState(items as _, item as u32, MF_BYPOSITION) } & MF_HILITE != 0;
     post(menu, SELECT, item as usize, 0)?;
     if !take { return Ok(()); }
     sleep(NOTICE);
+    let began = Instant::now();
+    while !chosen() {
+        if began.elapsed() > Duration::from_secs(1) { return Err("Nothing was pressed: the menu did not take that item. Look at it again.".into()); }
+        sleep(Duration::from_millis(2));
+    }
     post(menu, WM_KEYDOWN, VK_RETURN as usize, 1)?;
     // The menu may be gone by now, which is what it was chosen for.
     let _ = post(menu, WM_KEYUP, VK_RETURN as usize, 0xC000_0001);
@@ -234,7 +280,7 @@ const APART: Duration = Duration::from_millis(100);
 /// that were sent as two double ones, a game counted two.
 /// Returns how many of the clicks were carried out. `enough` ends them early, and lets go of a button that is held.
 pub fn click(window: usize, way: Way, at: (i32, i32), button: &str, count: usize, hold: Duration, double: bool, enough: &dyn Fn() -> bool) -> Result<usize, String> {
-    if class(window) == "#32768" { return choose(window, at, true).map(|_| count); }
+    if class(window) == "#32768" { return choose(window, at, true, None).map(|_| count); }
     for n in 0..count.max(1) {
         if n > 0 && enough() { return Ok(n); }
         if n > 0 && !double { sleep(APART); }
@@ -244,7 +290,7 @@ pub fn click(window: usize, way: Way, at: (i32, i32), button: &str, count: usize
 }
 pub fn drag(window: usize, way: Way, from: (i32, i32), to: (i32, i32), time: Duration) -> Result<(), String> { stroke(window, way, from, to, "left", time, false, &|| false) }
 pub fn hover(window: usize, way: Way, at: (i32, i32)) -> Result<(), String> {
-    if class(window) == "#32768" { return choose(window, at, false); }
+    if class(window) == "#32768" { return choose(window, at, false, None); }
     let target = part(window, at.0, at.1);
     post(target, WM_MOUSEMOVE, 0, within(target, at.0, at.1))?;
     if way == Way::Held { keep(target, at.0, at.1, 0, Duration::from_millis(300))?; }
@@ -871,6 +917,32 @@ mod tests {
         while next != 0 && next != lower { if unsafe { IsWindowVisible(next as _) } != 0 { list.push(next); } next = unsafe { GetWindow(next as _, GW_HWNDNEXT) } as usize; }
         if next == 0 { list.push(0); }
         list
+    }
+    #[test]
+    fn a_menu_item_is_known_by_its_name() {
+        for (item, name) in [("&Copy\tCtrl+C", "Copy"), ("&Copy\tCtrl+C", "Copy\tCtrl+C"), ("Save &As...", "Save As..."), ("", "Drawn by the program")] { assert!(is_called(item, name), "{item} {name}"); }
+        for (item, name) in [("&Delete", "Copy"), ("Save &As...", "Save"), ("Save", "Save As...")] { assert!(!is_called(item, name), "{item} {name}"); }
+    }
+    /// Tephra makes a minimized window see-through and lets clicks through it. Windows then names none of its parts any more.
+    #[test]
+    fn a_click_in_a_hidden_window_reaches_the_field() {
+        let _turn = crate::windows_of_a_test();
+        let wide = |s: &str| s.encode_utf16().chain([0]).collect::<Vec<u16>>();
+        let none = std::ptr::null_mut();
+        unsafe {
+            let w = CreateWindowExW(WS_EX_TOOLWINDOW, wide("Static").as_ptr(), wide("parts").as_ptr(), WS_OVERLAPPEDWINDOW, -3000, 100, 400, 300, none, none, none, std::ptr::null());
+            let field = |y: i32, kind: u32| CreateWindowExW(0, wide("Edit").as_ptr(), wide("").as_ptr(), WS_CHILD | kind, 0, y, 200, 50, w, none, none, std::ptr::null()) as usize;
+            let (upper, _unseen) = (field(0, WS_VISIBLE), field(60, 0));
+            ShowWindow(w, SW_SHOWNOACTIVATE);
+            let mut p = POINT { x: 20, y: 20 };
+            ClientToScreen(w, &mut p);
+            let w = w as usize;
+            assert_eq!(part(w, p.x, p.y), upper);
+            SetWindowLongPtrW(w as _, GWL_EXSTYLE, GetWindowLongPtrW(w as _, GWL_EXSTYLE) | (WS_EX_LAYERED | WS_EX_TRANSPARENT) as isize);
+            SetLayeredWindowAttributes(w as _, 0, 0, LWA_ALPHA);
+            assert_eq!((part(w, p.x, p.y), part(w, p.x, p.y + 60), part(w, p.x + 250, p.y)), (upper, w, w));
+            DestroyWindow(w as _);
+        }
     }
     /// The shield belongs right above the game. Above the user's other windows it would take the clicks meant for them.
     #[test]

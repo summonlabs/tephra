@@ -7,7 +7,7 @@ use serde_json::{json, Value};
 use crate::{closeup::{self, Tries}, quiet::{self, Way}, rounds::{Act, Circles, Rounds}, settle::{self, Settle}, spots};
 use std::{collections::{BTreeMap, BTreeSet, HashSet}, fs, hash::{DefaultHasher, Hash, Hasher}, io::{BufRead, Write}, net::TcpListener, path::{Path, PathBuf}, process::{Child, Command, Stdio}, sync::{atomic::{AtomicBool, AtomicU64, Ordering}, mpsc, Arc, Mutex}, thread::{sleep, JoinHandle}, time::{Duration, Instant, SystemTime}};
 use crate::patch::{change, shrink, Patch};
-use crate::{ask, clip, draw, edge, held, keep, lessons, pointer, veil, windows as places};
+use crate::{ask, clip, draw, edge, held, keep, lessons, pointer, sound, veil, windows as places};
 use tauri::{ipc::Channel, AppHandle, Manager};
 use ureq::tls::{Certificate, RootCerts, TlsConfig, TlsProvider};
 use windows_sys::Win32::{
@@ -345,6 +345,8 @@ struct Computer {
     marks: draw::Shared,
     /// Whether it goes in circles, and when that was last asked.
     circles: (Circles, SystemTime),
+    /// When the model was last told that Tephra's voice has a volume of its own.
+    louder: Option<Instant>,
     /// What a call was to type that was turned down because the user spoke. A model took such a call for done and ticked it off.
     missed: Option<Vec<String>>,
     /// The point of a click that was held because something else is there.
@@ -768,6 +770,12 @@ fn finds(keys: &[String], class: &str) -> bool {
     let [ctrl, last] = keys else { return false };
     ["ctrl", "control"].contains(&ctrl.as_str()) && match class { "OpusApp" => ["h", "g"].contains(&last.as_str()), "XLMAIN" => ["h", "g", "f"].contains(&last.as_str()), "PPTFrameClass" => ["h", "f"].contains(&last.as_str()), _ => false }
 }
+/// Office stays open without a file, as a grey window that the user still sees after "close it".
+fn emptied(title: &str) -> &'static str {
+    if ["Excel", "Word", "PowerPoint"].contains(&title) { "No file is open in this window any more: it stays as an empty, grey one. If the user wanted it closed, press alt+f4 too. " } else { "" }
+}
+/// Whether a click is meant for something that is on or off.
+fn for_a_switch(what: &str) -> bool { let w = what.to_lowercase(); ["switch", "toggle", "checkbox", "check box", "tick box"].iter().any(|k| w.contains(k)) }
 /// Whether keys may open a window, such as the one for saving.
 fn opens(keys: &[String]) -> bool {
     const WRITING: [&str; 18] = ["a", "b", "c", "i", "u", "v", "x", "y", "z", "left", "right", "up", "down", "home", "end", "backspace", "delete", "space"];
@@ -777,6 +785,16 @@ fn opens(keys: &[String]) -> bool {
 }
 fn keys(a: &Value) -> Vec<String> {
     a["keys"].as_str().unwrap_or_default().split('+').map(|k| k.trim().to_lowercase()).filter(|k| !k.is_empty()).collect()
+}
+/// What a step wants of the sound of this PC. That goes to Windows, so the window it names, if any, does not matter.
+fn sound_of(step: &Value) -> Option<sound::Wish> { (step["do"] == "press").then(|| sound::wish(step["keys"].as_str().unwrap_or_default()))? }
+/// The same for a whole call, if it wants nothing else.
+fn sounds(name: &str, a: &Value) -> Option<Vec<sound::Wish>> {
+    match name {
+        "press" => Some(vec![sound::wish(a["keys"].as_str()?)?]),
+        "steps" => a["steps"].as_array().filter(|l| !l.is_empty() && l.len() <= STEPS)?.iter().map(sound_of).collect(),
+        _ => None,
+    }
 }
 /// Brings a window to the front, out of the taskbar if it is minimized.
 fn bring(window: usize) -> bool {
@@ -1238,8 +1256,10 @@ impl Computer {
         edge::glowed();
         let window = 'found: {
             if let Some(w) = app_window(&words) { break 'found w; }
-            let (link, mut app) = in_start_menu(&words);
-            if link.is_none() && app.is_none() {
+            let spot = places::spot(&words);
+            if let Some((name, _)) = spot { if let Some(w) = app_window(name) { break 'found w; } }
+            let (link, mut app) = if spot.is_some() { (None, None) } else { in_start_menu(&words) };
+            if spot.is_none() && link.is_none() && app.is_none() {
                 // An app of just that name comes before a window that only has the words somewhere in its title, and that before an app
                 // that only has them in its name.
                 let apps = places::start_apps();
@@ -1250,6 +1270,7 @@ impl Computer {
                 }
             }
             let name = match (&link, &app) {
+                _ if spot.is_some() => spot.unwrap_or_default().0.to_string(),
                 (Some(l), _) => l.file_stem().unwrap_or_default().to_string_lossy().into_owned(),
                 (_, Some((name, _))) => name.clone(),
                 _ => return Err(format!("No open window and nothing in the Start menu has \"{words}\" in its name.")),
@@ -1258,7 +1279,7 @@ impl Computer {
             // Windows starts programs on the desktop of the user. Whoever works on another one, as the play tests do, must not open anything there.
             if !places::users_desktop() { return Err(format!("{name} cannot be opened from here. Use what is open already.")); }
             let before = windows();
-            if !link.as_ref().map_or_else(|| app.as_ref().is_some_and(|(_, id)| places::open_app(id)), |l| places::open(l)) { return Err(format!("Windows could not open {name}.")); }
+            if !if let Some((_, id)) = spot { places::open_spot(id) } else { link.as_ref().map_or_else(|| app.as_ref().is_some_and(|(_, id)| places::open_app(id)), |l| places::open(l)) } { return Err(format!("Windows could not open {name}.")); }
             opened = "It was opened. ";
             /// After this, a new window is taken for the program's even if it is called otherwise.
             const OTHERWISE: Duration = Duration::from_secs(20);
@@ -1829,7 +1850,8 @@ impl Computer {
             return Ok(now);
         }
         let note = self.carry(action, times)?;
-        self.show(&note)
+        let empty = emptied(&title(self.mine()));
+        self.show(&(note + empty))
     }
     /// A picture with a remark in front of its text.
     fn show(&mut self, note: &str) -> Result<Value, String> {
@@ -1996,7 +2018,11 @@ impl Computer {
         // In one go with other steps nothing was looked at in between, and an order was placed through a message that had come over the page.
         if let Some(w) = self.work.as_ref().filter(|w| value.is_none() && !c.name.is_empty() && w.way != Way::Real) {
             let part = under(w.window, c.at);
-            if let Some(over) = Some(part).filter(|p| quiet::class(*p).to_lowercase().contains("chrome")).and_then(|p| ask::reached(p, c.at.0, c.at.1)).filter(|names| covers(names, &c.name)) {
+            // An open menu of the browser is a window of its own, and its items do not tell their names at a point.
+            let item = part != w.window && c.kind.eq_ignore_ascii_case("menu item");
+            if let Some(over) = Some(part).filter(|p| !item && quiet::class(*p).to_lowercase().contains("chrome")).and_then(|p| ask::reached(p, c.at.0, c.at.1))
+                // A switch that is a pixel large lies under its own picture. Only the bare page may be there, no message.
+                .filter(|names| covers(names, &c.name) && !(c.size.0 < 3 && names.iter().all(|n| n.trim().is_empty() || title(w.window).contains(n.trim())))) {
                 return Ok(Err(format!("{} \"{}\" was not used: something lies over it ({}). Look at it and answer it first. ", c.kind, c.name, over.iter().find(|n| !n.trim().is_empty()).map_or("without a name".into(), |n| format!("\"{}\"", n.chars().take(80).collect::<String>())))));
             }
         }
@@ -2006,10 +2032,23 @@ impl Computer {
             (w.last, w.by_name, w.cursor) = (Some(c.at), value.is_none(), value.is_some());
             *self.pointer.lock().unwrap_or_else(|e| e.into_inner()) = pointer::Place { window: w.window, at: c.at, game: w.game, moved: Some(Instant::now()), pressed: Some(Instant::now() + Duration::from_millis(60)) };
         }
+        // A menu of Windows answers that an item was used and does nothing, unless its program is in front.
+        let menu = self.work.as_ref().filter(|w| value.is_none() && w.way != Way::Real).map(|w| under(w.window, c.at)).filter(|m| quiet::class(*m) == "#32768");
+        if let (Some(menu), false) = (menu, c.off) {
+            let said = self.beside(|_| quiet::pick(menu, c.at, &c.name).map(|_| format!("{} \"{}\" was used. ", c.kind, c.name)))?;
+            return Ok(Ok(said));
+        }
         let said = self.beside(|_| Ok(match ask::work(&windows, &c, value) {
-            ask::Used::Done => format!("{} \"{}\" was used. ", c.kind, c.name),
+            ask::Used::Done => match ask::switched(&windows, c.at).filter(|(n, _)| *n == c.name) {
+                Some((_, on)) => format!("{} \"{}\" is {} now. ", c.kind, c.name, if on { "ON" } else { "OFF" }),
+                None => format!("{} \"{}\" was used. ", c.kind, c.name),
+            },
             ask::Used::Holds(v) => format!("{} \"{}\" now holds \"{}\". ", c.kind, c.name, v.chars().take(200).collect::<String>()),
-            ask::Used::Busy => format!("{} \"{}\" was used, and the program has not answered yet. ", c.kind, c.name),
+            // A page answers late at times although it has done it. What the switch says then counts.
+            ask::Used::Busy => match ask::switched(&windows, c.at).filter(|(n, _)| *n == c.name) {
+                Some((_, on)) => format!("{} \"{}\" is {} now. ", c.kind, c.name, if on { "ON" } else { "OFF" }),
+                None => format!("{} \"{}\" was used, and the program has not answered yet. ", c.kind, c.name),
+            },
             ask::Used::No(why) => return Err(format!("{} \"{}\" was not used. {why}", c.kind, c.name)),
         }))?;
         // A page gets the text without the cursor, so an Enter after it went nowhere and the message was not sent.
@@ -2286,7 +2325,7 @@ impl Computer {
         if list.is_empty() || list.len() > STEPS { return Err(format!("Give 1 to {STEPS} steps.")); }
         let before = self.seen.as_ref().map(|s| (s.screen, s.width as usize, s.look.clone()));
         let mut last: Option<(f64, f64)> = None;
-        let mut why = String::new();
+        let (mut why, mut told) = (String::new(), String::new());
         // Whether a step that went wrong was carried out is not known, so only the ones after it are named as not done.
         let (mut done, mut unsure, mut settled) = (0, 0, true);
         let asked = SystemTime::now();
@@ -2303,6 +2342,9 @@ impl Computer {
                 if self.yield_to_user(window, (done == 0).then_some(self.last_glance.as_ref()).flatten())? { why = "the user was using this window. ".into(); break; }
             }
             if done > 0 { match self.over_it(over, &list[done - 1], &list[done], asked) { Ok(now) => over = now, Err(held) => { why = held; break; } } }
+            if let Some(wish) = sound_of(&list[done]) {
+                match self.sound(&[wish]) { Ok(said) => { told = said; done += 1; last = None; continue; } Err(e) => { why = format!("{e} "); break; } }
+            }
             if let Some(held) = list[done]["do"].as_str().filter(|d| ["click", "press"].contains(d)).and_then(|_| self.careful(&list[done])) { why = held; break; }
             if let Some(text) = self.missing(&list[..=done]) {
                 why = format!("the text \"{text}\" is in no field of this window, so the click before it has probably missed its field. Look where the fields are now and type it again. ");
@@ -2330,7 +2372,7 @@ impl Computer {
                 // The same once more, such as ten clicks on a plus, has nothing new to wait for, whatever the model says.
                 let again = done + size > 0 && repeats(&list[done + size - 1], a);
                 if size > 0 && ["click", "press"].iter().any(|d| a["do"] == *d) && (crate::alone::on(&self.folder, self.who.as_ref()) || !again && self.waits_for(a)) { break; }
-                if a["do"] == "use" { break; }
+                if a["do"] == "use" || sound_of(a).is_some() { break; }
                 // What is typed after such keys is meant for the window they open, which takes a moment to come.
                 if size > 0 && ["type", "press"].iter().any(|d| a["do"] == *d) && list[done + size - 1]["do"] == "press" && opens(&keys(&list[done + size - 1])) { break; }
                 // Keys after the one that answers a dialog are meant for the window below, once it is gone.
@@ -2372,6 +2414,7 @@ impl Computer {
         }
         if list[..done].last().is_some_and(|a| a["do"] == "click" && crate::alone::commits(a["what"].as_str().unwrap_or_default())) { self.sent = Some((String::new(), (0, 0))); }
         let note = if done == list.len() { format!("All {done} steps done. ") } else { format!("Did {done} of {} steps, then stopped at step {}: {why}{}", list.len(), done + 1, not_done(&list[done + unsure..])) };
+        let note = note + &told;
         let note = match list[..done].last() { Some(a) if a["do"] == "type" => note + &self.arrived(a, None), _ => note };
         let mut now = self.show(&note)?;
         // What each click did, for a model that cannot tell it from the picture. What only showed up later was not in the last one.
@@ -2442,7 +2485,9 @@ impl Computer {
         let seen_at = heard(&self.folder).map_or(self.told, |h| h.max(self.told));
         let turned = name != "see" && unread(spoke(&self.folder), seen_at);
         if name == "click" && !turned && quiet && crate::alone::commits(a["what"].as_str().unwrap_or_default()) { self.sent = Some((String::new(), (0, 0))); }
-        let done = if turned { self.show(UNREAD) } else if !quiet { self.show(TALKING) } else { self.kept(name, a) };
+        let done = if turned { self.show(UNREAD) } else if !quiet { self.show(TALKING) }
+            // Sound shows in no window, so there is no picture to take.
+            else if let Some(wishes) = sounds(name, a) { self.sound(&wishes).map(|said| json!([{ "type": "text", "text": said }])) } else { self.kept(name, a) };
         let done = self.remind(name, a, turned || !quiet, done);
         self.told = SystemTime::now();
         self.resting = None;
@@ -2452,6 +2497,14 @@ impl Computer {
         self.keep_watch();
         *self.used_at.lock().unwrap_or_else(|e| e.into_inner()) = (Some(SystemTime::now()), self.mine());
         done
+    }
+    /// Changes the volume or presses a key for music, whatever window is in front.
+    fn sound(&mut self, wishes: &[sound::Wish]) -> Result<String, String> {
+        if let Some(why) = sound::of_the_voice(wishes, pointer::choice(&self.folder).talks, self.louder.map(|at| at.elapsed())) { self.louder = Some(Instant::now()); return Ok(why.into()); }
+        let said = sound::carry(&mut sound::Real, wishes);
+        // Such a key is no sign of the user.
+        if wishes.iter().any(|w| matches!(w, sound::Wish::Key(..))) { self.own_input = quiet::last_input_time(); }
+        said
     }
     /// Waits while the user is talking. False if they still are after a while.
     fn hush(&self) -> bool {
@@ -2529,7 +2582,7 @@ impl Computer {
     /// Whether a click is one that the user gets a moment to stop. In a game every other button would be one.
     fn waits_for(&self, a: &Value) -> bool {
         let what = a["what"].as_str().unwrap_or_default();
-        let risky = match a["keys"].as_str() { Some(keys) => draw::risky_keys(keys, what), None => draw::risky(what) };
+        let risky = match a["keys"].as_str().filter(|_| a["x"].is_null()) { Some(keys) => draw::risky_keys(keys, what), None => draw::risky(what) };
         risky && self.work.as_ref().is_none_or(|w| !w.game) && pointer::choice(&self.folder).careful
     }
     /// Shows the user what is about to be clicked and gives them a moment to stop it, by a word or with Esc. Says why if they did.
@@ -2560,15 +2613,17 @@ impl Computer {
     }
     fn careful(&mut self, a: &Value) -> Option<String> {
         const MOMENT: Duration = Duration::from_millis(2500);
-        if a["keys"].is_null() { if let Some(why) = self.mistaken(a) { return Some(why); } }
+        // A click with Ctrl has keys as well, and is still a click.
+        let pressed = a["keys"].as_str().filter(|_| a["x"].is_null());
+        if pressed.is_none() { if let Some(why) = self.mistaken(a) { return Some(why); } }
         if crate::alone::on(&self.folder, self.who.as_ref()) {
             // The name the program itself gives, where there is one: the model may call a Send button something else.
-            let at = self.point(a, "x", "y").ok().and_then(|p| Some((p["point"]["x"].as_f64()? as i32, p["point"]["y"].as_f64()? as i32))).filter(|_| a["keys"].is_null());
+            let at = self.point(a, "x", "y").ok().and_then(|p| Some((p["point"]["x"].as_f64()? as i32, p["point"]["y"].as_f64()? as i32))).filter(|_| pressed.is_none());
             let there = at.and_then(|(x, y)| ask::at(self.work.as_ref().map_or_else(|| root(x, y), |w| under(w.window, (x, y))), x, y));
             if let Some(why) = crate::alone::refuses(a, there.as_deref()) { return Some(why); }
         }
         if !self.waits_for(a) { return None; }
-        let keys = a["keys"].as_str();
+        let keys = pressed;
         let what: String = a["what"].as_str().filter(|w| !w.is_empty()).or(keys).unwrap_or_default().chars().take(34).collect();
         // A key has no place of its own: the words then stand in the lower part of the window that gets it.
         let at = if keys.is_some() {
@@ -2780,7 +2835,7 @@ impl Computer {
                 let list = a["steps"].as_array().map_or(&[][..], |l| l);
                 let mut done = self.steps(list)?;
                 if let Some(before) = pre.filter(|_| list.iter().all(|a| a["do"] == "press")) {
-                    let keys: Vec<_> = list.iter().map(pressed).collect();
+                    let keys: Vec<_> = list.iter().filter(|a| sound_of(a).is_none()).map(pressed).collect();
                     done = self.keyed(done, before, &keys)?;
                 }
                 // Clicks of a batch lie beside each other because they are meant to.
@@ -2794,6 +2849,11 @@ impl Computer {
                 let (action, times, mut note) = self.plan(name, a)?;
                 let click_px = (name == "click").then(|| action["from"]["point"]["x"].as_f64().zip(action["from"]["point"]["y"].as_f64()).map(|(x, y)| (x as i32, y as i32))).flatten();
                 let mut done = self.act(action, times)?;
+                // A switch is small, and whether it is on is easily misread: "it is on now" was said twice while it was off.
+                if name == "click" && times == 1 && for_a_switch(a["what"].as_str().unwrap_or_default()) {
+                    let at = self.point(a, "x", "y").ok().and_then(|p| Some((p["point"]["x"].as_f64()? as i32, p["point"]["y"].as_f64()? as i32)));
+                    if let Some((called, on)) = at.and_then(|at| ask::switched(&self.mine_and_popups(), at)) { done[1]["text"] = json!(format!("\"{called}\" is {} now. {}", if on { "ON" } else { "OFF" }, done[1]["text"].as_str().unwrap_or_default())); }
+                }
                 let after = before.as_ref().map(|_| self.after.take().unwrap_or_else(|| self.glance()));
                 let answered = before.as_ref().zip(after.as_ref()).is_none_or(|(b, n)| self.answered(a, b, n));
                 let greyed = before_look.as_ref().zip(self.seen.as_ref()).zip(a["x"].as_f64().zip(a["y"].as_f64()))
@@ -2825,6 +2885,15 @@ impl Computer {
             // A drag that ends where it starts is a click that is held. The controller's own click is over too soon for games.
             "click" => {
                 let target = self.point(a, "x", "y")?;
+                // Ctrl was taken and left out without a word, and two files took the model a minute and a half.
+                if let Some(key) = keys(a).into_iter().find(|k| ["ctrl", "control", "shift"].contains(&k.as_str())) {
+                    let at = (target["point"]["x"].as_f64().unwrap_or(0.0) as i32, target["point"]["y"].as_f64().unwrap_or(0.0) as i32);
+                    let window = self.work.as_ref().map_or_else(|| root(at.0, at.1), |w| under(w.window, at));
+                    return match ask::join(window, at.0, at.1).filter(|_| key != "shift") {
+                        Some(said) => Ok((json!({ "action": "move_pointer", "target": target }), 1, said)),
+                        None => Err(format!("It was not clicked: {key} cannot be held with a click {}. ", if key == "shift" { "here. Click each one with ctrl, or click the first and press shift+down" } else { "on this. It works on the items of a list, such as files. A link opens in a new tab with the middle button" })),
+                    };
+                }
                 let hold = a["hold"].as_u64().unwrap_or(PRESS).clamp(PRESS, 10_000);
                 let note = match a["remember"].as_str().map(str::trim).filter(|n| !n.is_empty()) { Some(name) => self.remember(name, &target)?, None => String::new() };
                 let count = a["count"].as_u64().unwrap_or(1).clamp(1, 3) as usize;
@@ -2851,6 +2920,8 @@ impl Computer {
             "scroll" => once(json!({ "action": "scroll", "target": self.point(a, "x", "y")?, "direction": words("direction")?, "amount": a["amount"].as_u64().unwrap_or(5).clamp(1, 100) })),
             "type" => {
                 let text = words("text")?;
+                // The name that comes to mind for it is not the one Windows knows.
+                let text = if text.trim().eq_ignore_ascii_case("shell:recyclebin") && quiet::class(self.mine()) == "CabinetWClass" { "shell:RecycleBinFolder" } else { text };
                 if text.chars().count() > TYPED { return Err(format!("Type at most {TYPED} characters at a time.")); }
                 self.meant(a, &[])?;
                 let mut replace = a["replace"] == true;
@@ -3037,7 +3108,7 @@ pub fn serve(folder: PathBuf) {
         std::thread::spawn(move || { let of = folder.clone(); veil::serve(folder, watched, over, move || pointer::choice(&of).unseen) })
     };
     let (buttons, ways) = (load_buttons(&folder), load_ways(&folder));
-    let mut computer = Computer { folder, controller: None, work: None, ways, pointer: place.clone(), watched: watched.clone(), starting: None, seen: None, used: None, state: None, pending: None, running: running.clone(), stopped: Arc::default(), dull: (0.0, 0.0, 0), stirs: Default::default(), marks: marks.clone(), used_at: used_at.clone(), circles: (Circles::default(), SystemTime::now()), missed: None, mixed: None, sent: None, hard: Default::default(), bare: Default::default(), pressed: false, carried: None, tries: Tries::default(), rounds: Rounds::default(), resting: None, lingering: None, told: SystemTime::now(), own_input: None, restore_cursor: None, used_front: false, last_glance: None, pre_glance: None, after: None, who: None, keeper: None, settle: Settle::new(960), restless: 0, moving: false, buttons };
+    let mut computer = Computer { folder, louder: None, controller: None, work: None, ways, pointer: place.clone(), watched: watched.clone(), starting: None, seen: None, used: None, state: None, pending: None, running: running.clone(), stopped: Arc::default(), dull: (0.0, 0.0, 0), stirs: Default::default(), marks: marks.clone(), used_at: used_at.clone(), circles: (Circles::default(), SystemTime::now()), missed: None, mixed: None, sent: None, hard: Default::default(), bare: Default::default(), pressed: false, carried: None, tries: Tries::default(), rounds: Rounds::default(), resting: None, lingering: None, told: SystemTime::now(), own_input: None, restore_cursor: None, used_front: false, last_glance: None, pre_glance: None, after: None, who: None, keeper: None, settle: Settle::new(960), restless: 0, moving: false, buttons };
     let stop = computer.stopped.clone();
     let answer_file = computer.folder.join(format!("{ANSWER}{}.json", std::process::id()));
     // Requests are read here while one is carried out, so that Stop reaches it at once.
@@ -3103,6 +3174,12 @@ mod tests {
         let k = |s: &str| s.split('+').map(String::from).collect::<Vec<_>>();
         assert!(finds(&k("ctrl+h"), "OpusApp") && finds(&k("ctrl+f"), "XLMAIN"));
         assert!(!finds(&k("ctrl+h"), "Chrome_WidgetWin_1") && !finds(&k("ctrl+f"), "OpusApp") && !finds(&k("h"), "OpusApp") && !finds(&k("ctrl+shift+h"), "OpusApp"));
+    }
+    #[test]
+    fn an_empty_office_window_is_told() {
+        assert!(emptied("Excel").contains("alt+f4") && emptied("Word").contains("grey"));
+        assert!(emptied("Budget.xlsx - Excel").is_empty() && emptied("Tephra").is_empty());
+        assert!(for_a_switch("Start by voice toggle") && for_a_switch("the Checkbox") && !for_a_switch("Save button"));
     }
     #[test]
     fn a_click_beside_what_it_names_is_known() {
@@ -3451,6 +3528,18 @@ mod tests {
         assert!(settle_after_chunk(&[click.clone(), ty], 1));
         assert!(settle_after_chunk(&[click.clone(), pr], 1));
         assert!(settle_after_chunk(&[click], 1));
+    }
+    /// On 3.2.0 these were refused without a window, and a model lost 45 seconds.
+    #[test]
+    fn sound_needs_no_window() {
+        use super::{sound::Wish, sounds};
+        for a in [json!({ "keys": "volume_up" }), json!({ "keys": "volumeup", "window": "" }), json!({ "keys": "volume_up", "window": "no such window" })] { assert_eq!(sounds("press", &a), Some(vec![Wish::By(10)])); }
+        assert_eq!(sounds("press", &json!({ "keys": "volume 30" })), Some(vec![Wish::To(30)]));
+        let up = json!({ "do": "press", "keys": "volume_up" });
+        assert_eq!(sounds("steps", &json!({ "steps": [up, up, up] })).map(|l| l.len()), Some(3));
+        // With other steps among them each is carried out in its turn.
+        assert_eq!(sounds("steps", &json!({ "steps": [up, { "do": "press", "keys": "enter" }] })), None);
+        for (name, a) in [("press", json!({ "keys": "ctrl+s" })), ("press", json!({})), ("type", json!({ "text": "volume_up", "window": "a" })), ("steps", json!({ "steps": [] })), ("steps", json!({ "steps": [{ "do": "type", "text": "mute", "keys": "mute" }] }))] { assert_eq!(sounds(name, &a), None, "{a}"); }
     }
     /// With sharing off, neither the window in front nor a program that wants the real mouse gets it.
     #[test]

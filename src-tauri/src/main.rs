@@ -33,6 +33,8 @@ mod relay;
 mod remote;
 mod rounds;
 mod sealed;
+mod sound;
+mod talk;
 mod spots;
 mod settle;
 #[cfg(feature = "trace")]
@@ -43,9 +45,11 @@ mod own;
 mod patch;
 mod veil;
 mod windows;
-/// Tests that open windows take turns, as one looks at which window lies right behind another.
+/// Tests that open windows take turns, as one looks at which window lies right behind another. On the desktop that somebody works on they
+/// do not run at all: their menus once came up there. Start them on a desktop of their own.
 #[cfg(test)]
 fn windows_of_a_test() -> std::sync::MutexGuard<'static, ()> {
+    assert!(!windows::users_desktop(), "this test opens windows, so it runs only on a desktop of its own");
     static TURN: std::sync::Mutex<()> = std::sync::Mutex::new(());
     TURN.lock().unwrap_or_else(|e| e.into_inner())
 }
@@ -104,6 +108,7 @@ fn main() {
             admin::set_admin,
             alone::alone, alone::alone_holds, alone::user_now,
             attach::attach_new, attach::attach_open, attach::attach_part, attach::attach_drop, attach::attach_place,
+            talk::talk_info, talk::talk_get, talk::talk_remove, talk::talk_add, talk::talk_drop, talk::talk_say, talk::talk_hush, talk::talk_warm,
             computer::computer_ready,
             computer::computer_switch,
             computer::computer_spoke,

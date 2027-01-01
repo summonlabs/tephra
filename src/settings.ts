@@ -55,7 +55,7 @@ export const DEFAULTS = {
     /** Whether recordings show both, for a demo. The model then sees them as well. */
     recorded: false },
   /** Reads answers aloud while the user talks hands-free, with one of Windows' voices. The speed is in percent. */
-  speak: { on: false, voice: "", rate: 110 },
+  speak: { on: false, voice: "", rate: 110, volume: 100 },
   /** Starts hands-free when somebody says "Tephra". `beside` are programs that may use the microphone meanwhile without being a call. */
   wake: { on: false, beside: [] as string[] },
   checker: false,
@@ -83,6 +83,8 @@ export const DEFAULTS = {
   sidebar: 0,
   /** The list of chats is out of the way. */
   bare: false,
+  /** Whether the panel beside the chat shows what was done for the last request (DidPanel.tsx). */
+  did: true,
   panel: 0,
   address: "",
   /** Whether closing the window leaves Tephra running beside the clock. */
@@ -126,7 +128,7 @@ const saved = JSON.parse(localStorage.settings ?? "{}");
 export const [settings, put] = createStore({ ...DEFAULTS, ...saved, bar: { ...DEFAULTS.bar, ...saved.bar }, readout: migrateReadout(saved.readout), pointer: { ...DEFAULTS.pointer, ...saved.pointer }, speak: { ...DEFAULTS.speak, ...saved.speak }, wake: { ...DEFAULTS.wake, ...saved.wake } });
 
 /** What each device keeps for itself: how the chat looks there. */
-export const OWN = ["view", "zoom", "brightness", "sidebar", "bare", "panel"] as const;
+export const OWN = ["view", "zoom", "brightness", "sidebar", "bare", "did", "panel"] as const;
 /** What another device may not change. */
 const LOCKED = ["lessons", "speak", "wake", "moved", "ids", "readout", "pointer", "tray", "remote", "phone", "devices", "tasks"];
 const keep = (...args: any[]) => {

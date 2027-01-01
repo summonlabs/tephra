@@ -31,15 +31,38 @@ const SOUNDS = new Set("a i the and so but ah aah aha eh er erm ha hah haha heh 
 /** Whether nothing was said but sounds like "oh" or "hmm", or a single small word such as "I" that noise is often taken for. */
 export const chatter = (words: string) => (words.toLowerCase().match(/[\p{L}\p{N}]+/gu) ?? []).every((w) => SOUNDS.has(w));
 
-/** `over` is how many times louder than the room a voice has to be.
+const loudness = (sound: Float32Array) => Math.sqrt(sound.reduce((n, x) => n + x * x, 0) / sound.length);
+
+/** Notices a short word said over Tephra's own voice: a moment louder than that voice has been so far. Returns how many of the last
+ *  pieces hold it once it is over, and 0 otherwise. A longer one is a sentence, which is heard without this. */
+export function above(by = 1.05) {
+  let top = 0, heard = 0, burst = 0, calm = 0, peak = 0;
+  return (sound: Float32Array, talking: boolean): number => {
+    if (!talking) { top = heard = burst = 0; return 0; }
+    const loud = loudness(sound);
+    if (++heard > 8 && loud > top * by) { burst += calm + 1; calm = 0; peak = Math.max(peak, loud); return 0; }
+    if (!burst) { top = Math.max(top, loud); return 0; }
+    if (++calm < 2) return 0;
+    const long = burst;
+    // It may have been Tephra itself, so the next one has to be louder.
+    top = Math.max(top, Math.min(peak, top * by));
+    burst = calm = peak = 0;
+    return long > 12 ? 0 : long + 6;
+  };
+}
+
+/** `over` is how many times louder than the room a voice has to be, and `dips` whether its start may sink below that for a moment in a loud
+ *  room, as the "ph" of "Tephra" does over a fan.
  *  How loud each piece is between this room's silence and this voice at its loudest, how many pieces ago somebody last spoke, and how many pieces held a voice. */
-export function hearing(over = 3) {
+export function hearing(over = 3, dips = false) {
   let hush = 0.01, peak = 0.02, usual = 0, heard = 0, run = 0;
   const self = {
     level: 0, silent: 0, spoken: false, voices: 0,
+    /** Whether the room is nearly as loud as the voice. */
+    get loud() { return usual < hush * 12; },
     /** Returns false for the first half second, which holds the click of the key that started this. */
     take(sound: Float32Array): boolean {
-      const loud = Math.sqrt(sound.reduce((n, x) => n + x * x, 0) / sound.length);
+      const loud = loudness(sound);
       hush = Math.min(loud, hush * 1.01 + 1e-5);
       if (++heard <= 8) return false;
       // A single knock moves the measure only a little, and speech at its usual loudness stays below the top.
@@ -48,7 +71,7 @@ export function hearing(over = 3) {
       // A voice lasts for a few pieces in a row; a key or a knock does not.
       // The bar is low, because a voice trails off at the end of a sentence, but breathing and the room stay under it.
       usual = Math.max(peak, usual * 0.999);
-      run = loud > Math.max(hush * over, usual * 0.06) ? run + 1 : 0;
+      run = loud > Math.max(hush * over, usual * 0.06) ? run + 1 : dips && self.loud && !self.spoken ? Math.max(0, run - 1) : 0;
       if (run >= 3) { self.silent = 0; self.spoken = true; self.voices++; } else self.silent++;
       return true;
     },

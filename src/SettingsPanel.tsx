@@ -15,7 +15,8 @@ import { goBack, runUpdate, update } from "./update";
 import { VOICE_MODELS, VOICE_NAMES, VOICE_SHORT, VOICE_SIZES, fmtVoiceSize, chooseVoice, getVoice, pickCustomVoice, refreshVoice, removeVoice, voice } from "./voice";
 import { fmtRate } from "./rate";
 import { getWake, removeWake, WAKE_SIZE, wake } from "./wake";
-import { hush, say, SPEAKS, voiceNames } from "./speak";
+import { hush, say, SPEAKS } from "./speak";
+import { Voices } from "./Voices";
 import { Schedule } from "./Tasks";
 import { Copy } from "./chat";
 import { ShownTasks } from "./ShownTasks";
@@ -181,7 +182,7 @@ function Restore() {
   );
 }
 
-function Slide(p: { name: string; hint?: string; value: number; unit: string; min: number; max: number; step?: number; set: (n: number) => void }) {
+export function Slide(p: { name: string; hint?: string; value: number; unit: string; min: number; max: number; step?: number; set: (n: number) => void }) {
   const take = (n: number) => p.set(Math.round(Math.min(p.max, Math.max(p.min, n))));
   return (
     <Row name={p.name} hint={p.hint}>
@@ -320,11 +321,11 @@ function Voice() {
           </Row>
         )}</For>
         <Show when={wake.here} fallback={
-          <Row name="Start by voice" hint="Say “Tephra” or “Hey Tephra” instead of pressing Ctrl+H. Needs a small speech model, once.">
+          <Row name="Start by voice" hint="Say “Tephra” or “Okay Tephra” instead of pressing Ctrl+H. Needs a small speech model, once.">
             <Button disabled={wake.getting} onClick={getWake}>{wake.getting ? `Getting it: ${Math.round(wake.done / 1e6)} of ${Math.round(WAKE_SIZE / 1e6)} MB` : `Download (${fmtVoiceSize(WAKE_SIZE)})`}</Button>
           </Row>
         }>
-          <Toggle name="Start by voice" hint="Say “Tephra” or “Hey Tephra” and go on talking. The microphone stays on for that. Sound is read on the processor of this PC, and none of it is kept or sent." on={settings.wake.on} set={(v) => change("wake", "on", v)} />
+          <Toggle name="Start by voice" hint="Say “Tephra” or “Okay Tephra” and go on talking. The microphone stays on for that. Sound is read on the processor of this PC, and none of it is kept or sent." on={settings.wake.on} set={(v) => change("wake", "on", v)} />
           <Show when={settings.wake.on && !info()?.ready}><p class="error">It starts once the speech model above is downloaded.</p></Show>
           <For each={wake.by}>{(name) => (
             <Row name={`Paused: ${name} is using the microphone`} hint="If that is no call, such as a program that filters noise, Tephra can listen beside it."><Button onClick={() => change("wake", "beside", (all: string[]) => [...all, name])}>Listen anyway</Button></Row>
@@ -335,9 +336,7 @@ function Voice() {
         <Show when={wake.problem}><p class="error">{wake.problem}</p></Show>
         <Show when={SPEAKS}>
           <Toggle name="Talk back" hint="Hands-free, reads answers aloud. Say something and it stops." on={settings.speak.on} set={(v) => { change("speak", "on", v); if (v) say("I will read my answers to you like this."); else hush(); }} />
-          <Show when={settings.speak.on && voiceNames().length > 1}>
-            <Row name="Voice"><Pick label="Voice" value={settings.speak.voice} choices={[{ value: "", label: "Windows' own choice" }, ...voiceNames().map((value) => ({ value, label: value.replace(/^Microsoft /, "").replace(/ - .*/, "") }))]} onPick={(v) => { change("speak", "voice", v); hush(); say("This is how I sound."); }} /></Row>
-          </Show>
+          <Show when={settings.speak.on}><Voices /></Show>
         </Show>
         <Show when={error()}><p class="error">{error()}</p></Show>
       </div>

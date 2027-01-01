@@ -2,12 +2,12 @@
 import { open as pickFile } from "@tauri-apps/plugin-dialog";
 import { Channel, invoke, WEB } from "./bridge";
 import { createStore } from "solid-js/store";
-import { broken, chatter, halts, hearing, opener, unfinished } from "./hearing";
+import { above, broken, chatter, halts, hearing, opener, unfinished } from "./hearing";
 import { withoutCall } from "./call";
 import { watch } from "./lessons";
 import { joined, type Mic, openMic, PIECE, RATE } from "./mic";
 import { rateTracker } from "./rate";
-import { withoutEcho } from "./echo";
+import { halted, withoutEcho } from "./echo";
 import { namesIn, withNames } from "./names";
 import { notify } from "./notify";
 import { hush, spoken, talking, userTalks } from "./speak";
@@ -115,7 +115,7 @@ let end: ((write: boolean) => void) | null = null;
 let hurry = false;
 
 async function listen(begin: () => Write, post: () => void, free: boolean, head?: Head) {
-  const voiced = head?.voiced ?? hearing();
+  const voiced = head?.voiced ?? hearing(), louder = above();
   let parts: Float32Array[] = head?.parts ?? [], count = 0, more = () => {}, began = head ? Date.now() : 0;
   const hear = (sound: Float32Array) => {
     parts.push(sound);
@@ -125,16 +125,26 @@ async function listen(begin: () => Write, post: () => void, free: boolean, head?
     if (voiced.spoken) began ||= Date.now();
     // Until somebody speaks, hands-free keeps only the last half second, so the first word is whole.
     if (free && !voiced.spoken) parts = parts.slice(-8);
-    if (++count % 5 === 0) more();
+    const long = louder(sound, free && talking());
+    if (long) loud = parts.slice(-long);
+    if (++count % 5 === 0 || long) more();
   };
   const mic = head?.mic ?? await openMic(hear);
   mic.hear = hear;
 
   learnNames();
-  let write: Write | null = null, settled = "", shown = "", on = true, keep = false, whole = false, most = 0, grew = 0, calm = 0, call = !!head;
+  let write: Write | null = null, settled = "", shown = "", on = true, keep = false, whole = false, most = 0, grew = 0, calm = 0, call = !!head, halt = "", after = 0, loud: Float32Array[] | null = null;
   const text = (sound: Float32Array) => (sound.length < RATE / 3 ? Promise.resolve("") : invoke<string>("voice_text", sound.slice().buffer, { headers: { language: navigator.language.split("-")[0] } }));
+  const mine = () => spoken(began || Date.now());
   const read = async () => {
     write ??= begin();
+    // Over Tephra's own voice the model leaves out a single "Stop.", as it writes only one of two voices. Alone, that moment gives it away.
+    const moment = loud;
+    loud = null;
+    if (moment && !halt && !shown) {
+      halt = halted(await text(joined(moment)), mine());
+      if (halt) { after = voiced.voices; settled = ""; parts.splice(0, parts.indexOf(moment.at(-1)!) + 1); write((shown = halt)); set("heard", halt); userTalks(true); heed(); return; }
+    }
     const count = parts.length;
     let sound = joined(parts);
     if (sound.length > LONG) {
@@ -143,7 +153,9 @@ async function listen(begin: () => Write, post: () => void, free: boolean, head?
       sound = sound.slice(cut);
       parts.splice(0, count, sound);
     }
-    const all = withNames(withoutEcho([settled, await text(sound)].filter(Boolean).join(" "), spoken(began || Date.now()), talking()), names), words = call ? withoutCall(all) : all;
+    // Tephra needs a moment to fall silent, and the model finds words even in silence, so the rest is read only once there is a voice in it.
+    if (halt && voiced.voices - after < 8) return;
+    const all = withNames([halt, withoutEcho([settled, await text(sound)].filter(Boolean).join(" "), mine(), talking())].filter(Boolean).join(" "), names), words = call ? withoutCall(all) : all;
     if (words !== shown) { write((shown = words)); set("heard", words); }
     if (free && on && shown && !chatter(shown)) { userTalks(true); heed(); }
   };
@@ -193,7 +205,7 @@ async function listen(begin: () => Write, post: () => void, free: boolean, head?
         if (on && (stuck || (over() && (whole || asked || failed))) && !(await inCall()) && on) {
           learnNames();
           if (failed) set("problem", failed); else if (shown && !asked && chatter(shown)) (write as Write | null)?.(""); else if (shown) post();
-          parts = parts.slice(-8); settled = shown = ""; set("heard", ""); most = 0; grew = count; write = null; whole = voiced.spoken = hurry = call = false; before = voiced.voices; began = 0; userTalks(false);
+          parts = parts.slice(-8); settled = shown = ""; set("heard", ""); most = 0; grew = count; write = null; whole = voiced.spoken = hurry = call = false; halt = ""; before = voiced.voices; began = 0; userTalks(false);
         }
       } else if (hurry) { hurry = false; post(); }
       if (on) await Promise.race([new Promise<void>((r) => { more = r; }), ended]);

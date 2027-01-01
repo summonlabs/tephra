@@ -9,6 +9,17 @@ const LIKE = /^(?:hea?|hey)?(?:s?t|th|d|ch|k|p)[aeiouy]+r*[mn]?h?(?:ch|c|k)?(?:p
 const NAME = /^t(?:e|a|i|ae|eh)(?:(?:ph|f)+[eo]?|v|p)r(?:ah?|uh|o)$/;
 /** Over noise it writes "Hey, tempera". These are words of their own, so they count only after a greeting. */
 const HAILED = /^temp[eou]ra$/;
+/** "Hey Tephra" in one breath, as the large model writes it: "Hey Devra", "Hey Dephra", "Hey, Nefra", "Hey Ephra", "Hey Defer". "Hey Deborah" is what it
+ *  writes for Debra and Deborah, so that is no call. */
+const HEYED = /^(?:[tdnj][ae]y?(?:(?:ph|f)+[eo]?|v|p)r(?:ah?|uh|o)?|e(?:ph|f)+rah?)$/;
+/** After "okay", as the large model writes it: "Okay Defra", "Okay, Defera", "Okay, Dephra". Not "defer", which people do say after an okay. */
+const OKAYED = /^(?:[tdnj][ae]y?(?:(?:ph|f)+e?|v)r(?:ah?|uh)|e(?:ph|f)+rah?)$/;
+/** "Okay Tephra" with a swallowed o: "Kate Ephra", "Katefra", "Kate Afra". */
+const KATE = /^k(?:ay|a|ey)?(?:te?|d)?[ae](?:ph|f)+rah?$/;
+/** The same as one word, or as a word before a name: "Hetephra", "Atefra", "Hidephra", "Hit Ephra", "8 Ephraim". None of them is a word. */
+const BREATH = /^(?:h?[aei]y?[td][aei](?:(?:ph|f)+o?|v)rah?|(?:8|eight|h?[aei]{1,2}[td]e?)e(?:(?:ph|f)+|v)ra(?:h|im)?)$/;
+/** And by the small one: "Adafra", "Hate afrah", "Tateffer", "Peterphrah", "8th of her", "I differ". Judged by its first letters, over all gaps. */
+const BREATHED = /^(?:(?:h|k|p|t|f|c)?(?:[aeiouy]{1,3}|eigh)(?:t|d|th|ch|k)+|[hkpt]?t)(?:h|y)?[aeiouy]{1,4}[rn]?[dkt]?(?:h|u|e)?(?:ph|f|v|m?p)/;
 
 const bare = (w: string) => w.toLowerCase().normalize("NFD").replace(/\p{M}/gu, "");
 /** Where the name ends if the words begin with it, on its own or after "hey", and -1 if they do not. In the middle of a sentence somebody
@@ -17,14 +28,19 @@ export function called(words: string, surely = true): number {
   const all = [...words.matchAll(/[\p{L}\p{N}]+(?:['’]\p{L}+)?/gu)], end = (i: number) => all[i].index + all[i][0].length;
   let from = 0;
   while (from < 2 && from < all.length && GREETING.test(bare(all[from][0]))) from++;
+  if (!surely && ((from && from < all.length && /^(?:hey|okay|ok)$/.test(bare(all[from - 1][0]))) || BREATHED.test(bare(all.slice(0, 4).map((w) => w[0]).join("")).replace(/^80/, "eighty").replace(/^8/, "eight")))) return end(Math.min(from, all.length - 1));
   let name = "";
   for (let i = from; i < Math.min(all.length, from + 3); i++) {
     if (i > from && /[^\s-]/.test(words.slice(end(i - 1), all[i].index))) break;
     name += bare(all[i][0]);
-    if ((surely ? NAME : LIKE).test(name) || (from > 0 && HAILED.test(name))) return end(i);
+    if ((surely ? NAME : LIKE).test(name) || (from > 0 && HAILED.test(name)) || (surely && (from ? /^hey?$/.test(bare(all[from - 1][0])) && HEYED.test(name) || /^ok(?:ay)?$/.test(bare(all[from - 1][0])) && OKAYED.test(name) : BREATH.test(name) || KATE.test(name)))) return end(i);
   }
   return -1;
 }
+/** Whether the large model is to read it as well, by what the small one wrote. In a loud room the small one understands little. */
+export const worth = (words: string, loud = false) => loud || !/[\p{L}\p{N}]/u.test(words) || called(words, false) >= 0;
+/** Whether so far there is only a greeting, or one and a scrap of a word: "Okay, 10." The name may follow after a breath: "Okay, Tephra, stop". */
+export const greets = (words: string) => { const all = words.match(/[\p{L}\p{N}]+/gu)?.map(bare) ?? []; return !!all.length && all.length <= 2 && /^(?:hey|ok|okay)$/.test(all[0]) && (all[1]?.length ?? 0) <= 4; };
 /** What was said after the name. */
 export function withoutCall(words: string): string {
   const end = Math.max(called(words), called(words, false));
@@ -40,7 +56,7 @@ type Hearing = { spoken: boolean; silent: number; take(sound: Float32Array): boo
 
 /** Finds the starts of what is said. Only these are ever read, so talk and videos cost little, and the rest is forgotten at once. */
 export function starts(voiced: Hearing) {
-  let parts: Float32Array[] = [], long = 0, reads = 0, busy = false, resting = false;
+  let parts: Float32Array[] = [], long = 0, reads = 0, busy = false, resting = false, breath = false;
   return {
     /** All that was heard since shortly before the voice began. */
     get parts() { return parts; },
@@ -51,13 +67,16 @@ export function starts(voiced: Hearing) {
       if (resting && voiced.silent >= REST) { resting = voiced.spoken = false; long = reads = 0; }
       if (resting || !voiced.spoken) { parts = parts.slice(-BEFORE); return null; }
       long++;
+      // After "Okay," the next word is waited for, a second and a half at most.
+      if (breath) { if (voiced.silent && voiced.silent < 24) return null; breath = false; if (voiced.silent) { resting = true; return null; } reads = 1; long = AGAIN - FIRST; }
       const over = voiced.silent >= ENDS;
       if (busy || !(over || long >= (reads ? AGAIN : FIRST))) return null;
       busy = true;
       reads = over ? 2 : reads + 1;
       return parts.slice();
     },
-    /** What was read was not a call. After the second reading, or a pause, nothing is read until the voice has rested. */
-    no() { busy = false; if (reads >= 2) resting = true; },
+    /** What was read was not a call. After the second reading, or a pause, nothing is read until the voice has rested, unless only a greeting was
+     *  said so far. */
+    no(greeting = false) { busy = false; if (greeting && voiced.silent && reads <= 2) breath = true; else if (reads >= 2) resting = true; },
   };
 }

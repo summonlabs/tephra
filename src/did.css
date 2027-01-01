@@ -1,0 +1,12 @@
+/* The panel "What Tephra did" (DidPanel.tsx). */
+.app.did { grid-template-columns: var(--left) minmax(0, 1fr) 348px; }
+section.did { display: flex; flex-direction: column; width: 336px; min-height: 0; margin: 4px 12px 12px 0; padding: 20px 24px 24px; background: var(--card); border-radius: 22px; }
+section.did > header { display: flex; align-items: center; justify-content: space-between; gap: 8px; } section.did h2 { font-size: 16px; font-weight: 600; }
+section.did .sum { color: var(--dim); font-size: 13px; font-variant-numeric: tabular-nums; }
+section.did ol { flex: 1; min-height: 0; margin: 20px -12px 0 0; padding: 0 12px 0 0; overflow-y: auto; list-style: none; }
+section.did li { display: flex; gap: 12px; } section.did li + li { margin-top: 18px; } section.did li > div { flex: 1; min-width: 0; }
+section.did .mark { display: grid; place-items: center; flex: none; width: 24px; height: 24px; border-radius: 50%; background: #4a2414; color: var(--ember); } section.did .not .mark { background: var(--hover); color: var(--dim); }
+section.did .now .mark { background: none; } section.did .now i { width: 9px; height: 9px; border-radius: 50%; background: var(--hot); }
+section.did .title, section.did .about { overflow-wrap: anywhere; } section.did .title { padding-top: 1px; font-size: 14px; line-height: 1.5; } section.did .about { color: var(--dim); font-size: 13px; line-height: 1.45; }
+section.did .not .title { color: var(--dim); }
+section.did .back { flex: none; gap: 8px; min-height: 44px; margin-top: 16px; justify-content: center; background: var(--hover) !important; } section.did .back:hover:enabled { background: var(--edge) !important; }
