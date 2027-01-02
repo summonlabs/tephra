@@ -114,6 +114,9 @@ async function learnNames() {
 let end: ((write: boolean) => void) | null = null;
 let hurry = false;
 
+/** Orders after which Tephra does not go on talking. Whatever else the user says, it does. */
+const QUIET = /^\W*(?:(?:no|please|ok|okay|tephra)[\s,.]+)*(?:stop|quiet|silence|enough|hush|shush|shut up|be quiet|stop talking)(?:[\s,.]+(?:it|that|now|please|stop|talking))*[\s.,!]*$/i;
+
 async function listen(begin: () => Write, post: () => void, free: boolean, head?: Head) {
   const voiced = head?.voiced ?? hearing(), louder = above();
   let parts: Float32Array[] = head?.parts ?? [], count = 0, more = () => {}, began = head ? Date.now() : 0;
@@ -143,7 +146,7 @@ async function listen(begin: () => Write, post: () => void, free: boolean, head?
     loud = null;
     if (moment && !halt && !shown) {
       halt = halted(await text(joined(moment)), mine());
-      if (halt) { after = voiced.voices; settled = ""; parts.splice(0, parts.indexOf(moment.at(-1)!) + 1); write((shown = halt)); set("heard", halt); userTalks(true); heed(); return; }
+      if (halt) { after = voiced.voices; settled = ""; parts.splice(0, parts.indexOf(moment.at(-1)!) + 1); write((shown = halt)); set("heard", halt); if (QUIET.test(halt)) hush(); userTalks(true); heed(); return; }
     }
     const count = parts.length;
     let sound = joined(parts);
@@ -157,7 +160,7 @@ async function listen(begin: () => Write, post: () => void, free: boolean, head?
     if (halt && voiced.voices - after < 8) return;
     const all = withNames([halt, withoutEcho([settled, await text(sound)].filter(Boolean).join(" "), mine(), talking())].filter(Boolean).join(" "), names), words = call ? withoutCall(all) : all;
     if (words !== shown) { write((shown = words)); set("heard", words); }
-    if (free && on && shown && !chatter(shown)) { userTalks(true); heed(); }
+    if (free && on && shown && !chatter(shown)) { userTalks(true); heed(); } else if (free && !halt) userTalks(false);
   };
 
   hurry = false;
@@ -204,7 +207,7 @@ async function listen(begin: () => Write, post: () => void, free: boolean, head?
         // It is looked at once more before anything goes out, as a call may have begun a moment ago.
         if (on && (stuck || (over() && (whole || asked || failed))) && !(await inCall()) && on) {
           learnNames();
-          if (failed) set("problem", failed); else if (shown && !asked && chatter(shown)) (write as Write | null)?.(""); else if (shown) post();
+          if (failed) set("problem", failed); else if (shown && !asked && chatter(shown)) (write as Write | null)?.(""); else if (shown) { if (QUIET.test(shown)) hush(); post(); }
           parts = parts.slice(-8); settled = shown = ""; set("heard", ""); most = 0; grew = count; write = null; whole = voiced.spoken = hurry = call = false; halt = ""; before = voiced.voices; began = 0; userTalks(false);
         }
       } else if (hurry) { hurry = false; post(); }

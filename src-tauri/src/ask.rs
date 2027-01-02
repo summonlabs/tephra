@@ -158,6 +158,20 @@ pub fn join(window: usize, x: i32, y: i32) -> Option<String> {
         None
     })
 }
+/// How many files are selected in a window of File Explorer or on the desktop. None if it does not say.
+pub fn chosen(window: usize) -> Option<usize> {
+    aside(move || unsafe {
+        let uia: IUIAutomation = CoCreateInstance(&CUIAutomation8, None, CLSCTX_INPROC_SERVER).ok()?;
+        let count = |e: &IUIAutomationElement| e.GetCurrentPatternAs::<IUIAutomationSelectionPattern>(UIA_SelectionPatternId).and_then(|s| s.GetCurrentSelection()?.Length()).ok();
+        // The list with the files has the cursor, or one of its files has.
+        if let Ok(e) = uia.GetFocusedElement() {
+            if let Some(n) = e.GetCurrentPatternAs::<IUIAutomationSelectionItemPattern>(UIA_SelectionItemPatternId).ok().and_then(|p| p.CurrentSelectionContainer().ok()).and_then(|c| count(&c)) { return Some(n as usize); }
+        }
+        let list = uia.CreatePropertyCondition(UIA_ClassNamePropertyId, &VARIANT::from("UIItemsView")).ok()?;
+        let root = uia.ElementFromHandle(HWND(window as _)).ok()?;
+        count(&root.FindFirst(TreeScope_Descendants, &list).ok()?).map(|n| n as usize)
+    })
+}
 unsafe fn added(e: &IUIAutomationElement) -> windows::core::Result<String> {
     let p = e.GetCurrentPatternAs::<IUIAutomationSelectionItemPattern>(UIA_SelectionItemPatternId)?;
     let was = p.CurrentIsSelected()?.as_bool();

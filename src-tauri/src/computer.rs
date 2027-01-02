@@ -97,6 +97,25 @@ fn spoken(folder: &Path, session: &str, words: &str, moment: &str) -> Result<(),
     Ok(())
 }
 
+/// What the user said last, for what must not happen without their yes.
+#[tauri::command(async)]
+pub fn computer_said(app: AppHandle, words: String) -> Result<(), String> {
+    let file = folder(&app)?.with_file_name("said");
+    if file.parent().is_some_and(Path::is_dir) { fs::write(file, words.chars().take(600).collect::<String>()).map_err(text)?; }
+    Ok(())
+}
+/// Whether these words are a plain yes to deleting. One that also holds back is none: "Wait, wait. Just delete. Just close the window" put 75
+/// files into the recycle bin.
+fn agrees(words: &str) -> bool {
+    const YES: &[&str] = &["yes", "yeah", "yep", "yup", "sure", "ok", "okay", "delete", "remove", "confirm", "confirmed", "absolutely", "definitely", "correct", "ahead"];
+    const NO: &[&str] = &["no", "nope", "not", "don't", "dont", "wait", "stop", "close", "keep", "cancel", "hold", "never", "hang", "undo", "leave", "instead", "only", "except", "but"];
+    let all: Vec<String> = words.to_lowercase().replace('\u{2019}', "'").split(|c: char| !c.is_alphanumeric() && c != '\'').map(String::from).filter(|w| !w.is_empty()).collect();
+    let has = |of: &[&str]| all.iter().any(|w| of.contains(&w.as_str()));
+    !has(NO) && (has(YES) || all.windows(2).any(|w| w[0] == "do" && w[1] == "it"))
+}
+/// More files than this are not deleted without a yes that came after the question.
+const FEW: usize = 3;
+
 /// The titles of the open windows, whose names a voice may mean.
 #[tauri::command(async)]
 pub fn window_names() -> Vec<String> { windows().into_iter().map(title).filter(|t| t != "(no title)").take(60).collect() }
@@ -351,6 +370,8 @@ struct Computer {
     missed: Option<Vec<String>>,
     /// The point of a click that was held because something else is there.
     mixed: Option<(i32, i32)>,
+    /// When deleting many files was held, and the user is to be asked.
+    deleting: Option<SystemTime>,
     /// A button of a page that was pressed last and sends or orders something, and where it is.
     sent: Option<(String, (i32, i32))>,
     /// When and where it did something last, for the edge around the monitor.
@@ -2637,8 +2658,27 @@ impl Computer {
         Some(format!("It was not clicked: at that point is \"{}\", and \"{}\" is at {:.0}, {:.0}. Click there, or use_control with its name. If you do mean \"{}\", do the same click again. ",
             there.chars().take(60).collect::<String>(), c.name, (at.0 as f64 - sx) / scale, (at.1 as f64 - sy) / scale, there.chars().take(60).collect::<String>()))
     }
+    /// Deleting many files at once waits for the user's yes. The model had asked, took half a sentence about something else for the answer, and
+    /// went on while they said "wait".
+    fn many_files(&mut self, a: &Value) -> Option<String> {
+        let deletes = match a["keys"].as_str().filter(|_| a["x"].is_null()) {
+            Some(k) => { let k = quiet::keys_in(k); k.last().is_some_and(|l| ["delete", "del"].contains(&l.as_str()) || l == "d" && k.len() == 2 && k[0] == "ctrl") }
+            None => a["what"].as_str().is_some_and(|w| w.to_lowercase().split(|c: char| !c.is_alphanumeric()).any(|w| ["delete", "deletes"].contains(&w))),
+        };
+        let window = self.mine();
+        if !deletes || !["CabinetWClass", "Progman", "WorkerW"].contains(&quiet::class(window).as_str()) { return None; }
+        let count = ask::chosen(window);
+        if count.is_some_and(|n| n <= FEW) { return None; }
+        let file = self.folder.with_file_name("said");
+        let at = fs::metadata(&file).and_then(|m| m.modified()).ok();
+        if let Some(asked) = self.deleting { if at.is_some_and(|at| at > asked) && asked.elapsed().is_ok_and(|e| e < Duration::from_secs(180)) && agrees(&fs::read_to_string(&file).unwrap_or_default()) { self.deleting = None; return None; } }
+        self.deleting = Some(SystemTime::now());
+        let many = count.map_or("Many files may be".to_string(), |n| format!("{n} files are"));
+        Some(format!("Nothing was deleted: {many} selected here. Ask the user now, in one short sentence with that number, whether all of them are to be deleted, and end your turn. Only a clear yes that they say after that counts. If they meant something else, such as closing the window, do that. "))
+    }
     fn careful(&mut self, a: &Value) -> Option<String> {
         const MOMENT: Duration = Duration::from_millis(2500);
+        if let Some(why) = self.many_files(a) { return Some(why); }
         // A click with Ctrl has keys as well, and is still a click.
         let pressed = a["keys"].as_str().filter(|_| a["x"].is_null());
         if pressed.is_none() { if let Some(why) = self.mistaken(a) { return Some(why); } }
@@ -3167,7 +3207,7 @@ pub fn serve(folder: PathBuf) {
         std::thread::spawn(move || { let of = folder.clone(); veil::serve(folder, watched, over, move || pointer::choice(&of).unseen) })
     };
     let (buttons, ways) = (load_buttons(&folder), load_ways(&folder));
-    let mut computer = Computer { folder, louder: None, controller: None, work: None, ways, pointer: place.clone(), watched: watched.clone(), starting: None, seen: None, used: None, state: None, pending: None, running: running.clone(), stopped: Arc::default(), dull: (0.0, 0.0, 0), stirs: Default::default(), marks: marks.clone(), used_at: used_at.clone(), circles: (Circles::default(), SystemTime::now()), missed: None, mixed: None, sent: None, hard: Default::default(), bare: Default::default(), pressed: false, carried: None, tries: Tries::default(), rounds: Rounds::default(), resting: None, lingering: None, told: SystemTime::now(), own_input: None, restore_cursor: None, used_front: false, last_glance: None, pre_glance: None, after: None, who: None, keeper: None, settle: Settle::new(960), restless: 0, moving: false, buttons };
+    let mut computer = Computer { folder, louder: None, controller: None, work: None, ways, pointer: place.clone(), watched: watched.clone(), starting: None, seen: None, used: None, state: None, pending: None, running: running.clone(), stopped: Arc::default(), dull: (0.0, 0.0, 0), stirs: Default::default(), marks: marks.clone(), used_at: used_at.clone(), circles: (Circles::default(), SystemTime::now()), missed: None, mixed: None, deleting: None, sent: None, hard: Default::default(), bare: Default::default(), pressed: false, carried: None, tries: Tries::default(), rounds: Rounds::default(), resting: None, lingering: None, told: SystemTime::now(), own_input: None, restore_cursor: None, used_front: false, last_glance: None, pre_glance: None, after: None, who: None, keeper: None, settle: Settle::new(960), restless: 0, moving: false, buttons };
     let stop = computer.stopped.clone();
     let answer_file = computer.folder.join(format!("{ANSWER}{}.json", std::process::id()));
     // Requests are read here while one is carried out, so that Stop reaches it at once.
@@ -3404,6 +3444,11 @@ mod tests {
         stamp(&folder.with_file_name("spoke")).unwrap();
         assert!(unread(spoke(&folder), told));
         fs::remove_dir_all(folder.parent().unwrap()).unwrap();
+    }
+    #[test]
+    fn many_files_are_deleted_only_after_a_plain_yes() {
+        for w in ["Yes.", "Yeah, go ahead.", "Yes, delete all of them.", "Delete them.", "Sure, do it.", "Okay."] { assert!(agrees(w), "{w}"); }
+        for w in ["Wait, wait, wait, wait, wait, wait, wait. Just delete. Just close the window.", "as well as the downloads in File Explorer.", "No, don't delete it.", "Close the window.", "Yes, but not the folders.", "Go into the recycle bin.", "Thank you.", ""] { assert!(!agrees(w), "{w}"); }
     }
     #[test]
     fn work_in_the_own_window_names_the_setting_that_does_it() {

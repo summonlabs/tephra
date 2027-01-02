@@ -925,6 +925,8 @@ async function send(id: string, text: string, images: string[] = [], shown = fal
   const s = state.sessions[id];
   const input = inputOf(withFiles(text, files), images);
   if (!shown) showSent(id, text, images, files);
+  // Deleting many files needs a yes of the user, and this is where it is looked for. What a scheduled task says is none.
+  if (tools && !isAlone(id)) await invoke("computer_said", { words: text }).catch(() => {});
   try {
     // A message sent while the agent works steers the work in progress.
     if (s.turn) {

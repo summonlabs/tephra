@@ -113,7 +113,7 @@ fn main() {
             computer::computer_ready,
             computer::computer_switch,
             computer::computer_spoke,
-            computer::computer_hears,
+            computer::computer_hears, computer::computer_said,
             computer::window_names,
             hotkey::hotkey_events,
             hotkey::hotkey_works,

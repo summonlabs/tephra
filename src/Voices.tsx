@@ -8,7 +8,7 @@ import { Icon } from "@opencode/ui/icon";
 import { invoke } from "./bridge";
 import { change, settings } from "./settings";
 import { Row, Slide } from "./SettingsPanel";
-import { hush, OWN, ownVoice, refreshTalkers, say, setTalkers, setVolume, talkers, voiceNames } from "./speak";
+import { endSample, OWN, ownVoice, refreshTalkers, say, setTalkers, setVolume, talkers, voiceNames } from "./speak";
 
 const MB = 66, EACH = 0.256, FIRST = 5;
 /** Stands for nothing picked. */
@@ -52,7 +52,7 @@ const late = () => new Promise<never>((_, no) => setTimeout(() => no("too long")
 async function use(id: string, chosen: boolean) {
   const mine = ++press, pick = chosen ? ++choice : 0, line = all().find((l) => l.id === id);
   if (!line) return;
-  hush();
+  endSample();
   setFailed(null);
   let voice = line.voice;
   if (voice === undefined) {
@@ -73,7 +73,7 @@ async function use(id: string, chosen: boolean) {
   setBusy({ id, is: "play" });
   say(SAMPLE, voice, (wrong) => { if (mine !== press) return; setBusy(null); if (wrong) setFailed({ id, why: `It did not speak: ${wrong}` }); });
 }
-const stop = () => { press++; setBusy(null); hush(); };
+const stop = () => { press++; setBusy(null); endSample(); };
 
 function List(p: { close: () => void }) {
   const [at, setAt] = createSignal(now()?.id ?? all()[0]?.id);
