@@ -6,7 +6,7 @@ import { far, invoke } from "./bridge";
 import { notify } from "./notify";
 import { doneIn, goOnWords, isOpen, nextTry, type Tried } from "./plan";
 import { settings } from "./settings";
-import { current, idle, loadedModel, sentence, set, state, submit } from "./store";
+import { current, idle, loadedModel, sentence, set, setWishes, state, submit } from "./store";
 
 const WAIT = 30_000;
 
@@ -26,6 +26,15 @@ export const dropJob = far("dropJob", () => {
   set("sessions", s.id, { plan: [], job: "", broke: false, goesOn: false });
   return invoke("job_keep", { id: s.id, job: "", plan: [] });
 });
+
+/** Sends a wish for later as it is. It stays in the list until the turn about it has come to its end. */
+export const doWish = far("doWish", async (wish: string) => {
+  const s = current();
+  if (!s || s.turn || s.checking || !s.wishes?.includes(wish)) return;
+  notNow();
+  await submit(wish).catch((e) => set("sessions", s.id, "error", sentence(e)));
+});
+export const dropWish = far("dropWish", (wish: string) => { const s = current(); if (s?.wishes) setWishes(s.id, s.wishes.filter((w) => w !== wish)); });
 
 const tried = new Map<string, Tried>();
 let looking = false, due = 0;

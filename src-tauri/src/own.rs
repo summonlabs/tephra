@@ -85,6 +85,29 @@ fn tools() -> Value {
     all
 }
 
+/// What stands in Tephra's own window for a setting that the tool can set: the name on the screen, and the one of the setting. The last group
+/// are lists to pick from, whose names have what is picked behind them.
+const PANEL: &[(&str, &str)] = &[("volume of the voice", "talk back volume"), ("talk back", "talk back"), ("start by voice", "start by voice"), ("show over other programs", "on-screen numbers"), ("chat on the screen", "on-screen chat"), ("compact at tokens", "compaction"), ("compact at percent of context", "compaction")];
+const PICKS: &[(&str, &str)] = &[("place of the chat", "on-screen chat side"), ("chat view", "chat detail"), ("speech model", "speech model"), ("context length of", "context length"), ("reasoning effort", "thinking"),
+    ("position top", "on-screen position"), ("position middle", "on-screen position"), ("position bottom", "on-screen position")];
+/// The setting that a control of this name, or a click said to be for it, changes.
+pub fn setting(name: &str) -> Option<&'static str> {
+    const TAIL: &[&str] = &["value", "toggle", "switch", "slider", "field", "box", "button", "on", "off"];
+    let name = name.to_lowercase();
+    let name = name.trim();
+    let after = |label: &str| name.strip_prefix(label).filter(|r| r.is_empty() || r.starts_with(' ')).map(str::trim);
+    PANEL.iter().find(|(l, _)| after(l).is_some_and(|r| r.split_whitespace().all(|w| TAIL.contains(&w)))).or_else(|| PICKS.iter().find(|(l, _)| after(l).is_some())).map(|p| p.1)
+        // The field says "Voice: Imogen", a line of its list "Imogen British woman". The part of the settings around it is called Voice as well.
+        .or_else(|| (name.starts_with("voice: ") || name.starts_with("listen to ") || ["british", "american"].iter().any(|from| [" man", " woman"].iter().any(|who| name.ends_with(&format!(" {from}{who}"))))).then_some("talk back voice"))
+}
+/// The settings that these names stand for, in one sentence for the model. Empty if there are none.
+pub fn by_tool<'a>(names: impl IntoIterator<Item = &'a str>) -> String {
+    let mut all: Vec<&str> = vec![];
+    for s in names.into_iter().filter_map(setting) { if !all.contains(&s) { all.push(s); } }
+    if all.is_empty() { return String::new(); }
+    format!("Unless the user asked you to click here, set {} with the settings tool of Tephra (mcp__tephra__settings with name and value), which takes one call and tells what it is now. ", all.iter().map(|s| format!("\"{s}\"")).collect::<Vec<_>>().join(", "))
+}
+
 /// Answers Codex until it is gone.
 pub fn serve(folder: PathBuf) {
     // Windows lets nobody rename a folder that a program sits in.
@@ -171,5 +194,26 @@ mod tests {
         assert_eq!((call["result"]["isError"].as_bool(), call["result"]["content"][0]["text"].as_str()), (Some(false), Some("done")));
         assert_eq!(reply(&json!({ "id": 1, "method": "tools/list" }), ok).unwrap()["result"]["tools"].as_array().unwrap().len(), 10 + crate::lessons::tools().len());
         assert!(reply(&json!({ "method": "notifications/initialized" }), ok).is_none());
+    }
+    #[test]
+    fn what_the_settings_tool_can_set_is_known_by_its_name_on_the_screen() {
+        for (name, is) in [("Volume of the voice", "talk back volume"), ("Volume of the voice value", "talk back volume"), ("Start by voice toggle", "start by voice"), ("Talk back", "talk back"), ("Voice: Imogen", "talk back voice"), ("Imogen British woman", "talk back voice"),
+            ("Listen to My own", "talk back voice"), ("Position Middle right", "on-screen position"), ("Chat view Compact", "chat detail"), ("Reasoning effort Thinking: high", "thinking"), ("Compact at tokens", "compaction")] { assert_eq!(setting(name), Some(is), "{name}"); }
+        // What only the user may set, other parts of the window, and chats with such words in their names.
+        for name in ["Settings", "large microphone button", "Close panel", "Voice Transcribe 2 (Q5)", "Voice", "An American woman in Paris", "Share my mouse", "Chat width", "Talk back to the bank about the loan", "Position paper", "Compaction At 117,964 tokens", "Volume", "Start by voice: the small model", ""] { assert_eq!(setting(name), None, "{name}"); }
+        let said = by_tool(["Close", "Volume of the voice", "Volume of the voice value", "Talk back"]);
+        assert!(said.contains("set \"talk back volume\", \"talk back\" with") && by_tool(["Close"]).is_empty());
+    }
+    /// A name that is changed in the window or in the tool has to be changed here too.
+    #[test]
+    fn the_names_are_those_of_the_window_and_of_the_tool() {
+        let window = [include_str!("../../src/SettingsPanel.tsx"), include_str!("../../src/Voices.tsx"), include_str!("../../src/Composer.tsx")].concat().to_lowercase();
+        let tool = include_str!("../../src/own.ts");
+        for (label, setting) in PANEL.iter().chain(PICKS) {
+            let label = label.strip_prefix("position").map_or(*label, |_| "position");
+            assert!([format!("name=\"{label}\""), format!("label=\"{label}\""), format!("label={{`{label} ")].iter().any(|l| window.contains(l)), "{label} is not in the window");
+            assert!(window.contains("aria-label={`voice: ${") && window.contains("\"listen to\"") && tool.contains("\"talk back voice\""));
+            assert!(tool.contains(&format!("\"{setting}\": {{")) || tool.contains(&format!("always[\"{setting}\"]")), "{setting} is not in the tool");
+        }
     }
 }

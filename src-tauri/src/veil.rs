@@ -125,6 +125,37 @@ fn fold() {
     for menu in open() { let by = asker(menu); if by != 0 { unsafe { PostMessageW(by as _, WM_CANCELMODE, 0, 0); } } }
     for _ in 0..30 { if open().is_empty() { break; } sleep(Duration::from_millis(10)); }
 }
+/// Whether nobody is meant to see this menu: it is hidden here, or this runs on a desktop that is not the user's.
+fn unseen(menu: usize) -> bool { marked(menu).is_some() || !crate::windows::users_desktop() }
+/// Where a menu lies that is off every screen, as minimized windows do.
+const AWAY: i32 = -32000;
+fn lay(menu: usize, x: i32, y: i32) { unsafe { SetWindowPos(menu as _, std::ptr::null_mut(), x, y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_NOACTIVATE); } }
+/// Takes a menu that nobody sees off every screen before one of its items is chosen. Windows lets the chosen item fade for a third of a
+/// second, as a picture that belongs to no window: it stood on the user's screen although the menu was see-through, and even when the menu
+/// was on another desktop. It is drawn where the item lies, and so it is not seen there.
+pub fn away(menu: usize) { if unseen(menu) { lay(menu, AWAY, AWAY); } }
+/// The same for a key that may choose an item. A menu that stays open afterwards gets its place back.
+pub struct Away(Vec<(usize, i32, i32)>);
+impl Away {
+    pub fn before(target: usize, keys: &[String]) -> Away {
+        let mut all = vec![];
+        let chooses = matches!(keys, [k] if k.chars().count() == 1 || ["enter", "return", "space"].contains(&k.as_str()));
+        if chooses && asker(target) != 0 {
+            every(|m| if thread(m) == thread(target) && visible(m) && crate::quiet::class(m) == MENU && unseen(m) { let [x, y, ..] = crate::quiet::frame(m); all.push((m, x, y)); });
+            // Enter on an item with a menu of its own opens that one beside it.
+            if keys[0].chars().count() > 1 && all.iter().any(|m| crate::quiet::opens(m.0)) { all.clear(); }
+            for m in &all { lay(m.0, AWAY, AWAY); }
+        }
+        Away(all)
+    }
+}
+impl Drop for Away {
+    fn drop(&mut self) {
+        let open = |m: usize| there(m) && visible(m);
+        for _ in 0..15 { if !self.0.iter().any(|m| open(m.0)) { return; } sleep(Duration::from_millis(10)); }
+        for (m, x, y) in &self.0 { if open(*m) { lay(*m, *x, *y); } }
+    }
+}
 /// Brings back all that was hidden over a window by this helper, or by one that is gone.
 fn uncover_all() { every(|w| if marked(w).is_some_and(|(helper, _)| !works(helper)) { uncover(w); }); over_it().clear(); }
 /// Whether another helper is there.
@@ -356,6 +387,31 @@ mod tests {
         std::fs::remove_dir_all(folder.parent().unwrap()).unwrap();
     }
 
+    /// Where the menu of `offers` was put last, and what Windows does with its messages.
+    static LIES: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+    /// Whether it was taken away before the item was chosen. Where the two sides count in other pixels, the number is not quite AWAY.
+    fn gone() -> bool { LIES.load(Ordering::Relaxed) < -10000 }
+    static MENUS: AtomicUsize = AtomicUsize::new(0);
+    /// Keeps the menus of this thread off every screen from the moment they are made, so that nothing of them can be seen whatever a test does.
+    /// One that cannot be kept there is not made at all.
+    unsafe extern "system" fn off(code: i32, window: usize, about: isize) -> isize {
+        unsafe extern "system" fn place(w: HWND, m: u32, a: usize, l: LPARAM) -> isize { unsafe {
+            if m == WM_WINDOWPOSCHANGING {
+                let p = &mut *(l as *mut WINDOWPOS);
+                if p.flags & SWP_NOMOVE == 0 { if p.x > -8000 { p.x -= 9000; } LIES.store(p.x, Ordering::Relaxed); }
+            }
+            CallWindowProcW(std::mem::transmute::<usize, WNDPROC>(MENUS.load(Ordering::Relaxed)), w, m, a, l)
+        } }
+        unsafe {
+            if code == HCBT_CREATEWND as i32 && crate::quiet::class(window) == MENU {
+                (*(*(about as *mut CBT_CREATEWNDW)).lpcs).x = -9000;
+                let was = SetWindowLongPtrW(window as _, GWLP_WNDPROC, place as *const () as isize) as usize;
+                if was == 0 || was == place as *const () as usize { return 1; }
+                MENUS.store(was, Ordering::Relaxed);
+            }
+            CallNextHookEx(std::ptr::null_mut(), code, window, about)
+        }
+    }
     /// A window with a field that opens a menu of Windows, and what was chosen in it.
     fn offers(scale: Option<DPI_AWARENESS_CONTEXT>) -> (usize, mpsc::Receiver<i32>) {
         let (tell, told) = mpsc::channel();
@@ -367,6 +423,7 @@ mod tests {
             let new = |class: &str, kind: u32, x: i32, over: HWND| CreateWindowExW(if over.is_null() { WS_EX_TOOLWINDOW } else { 0 }, wide(class).as_ptr(), wide("offers").as_ptr(), kind, x, if over.is_null() { 100 } else { 0 }, 300, 200, over, std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null());
             let w = new("Static", WS_OVERLAPPEDWINDOW, -3000, std::ptr::null_mut());
             let field = new("Edit", WS_CHILD | WS_VISIBLE, 0, w);
+            assert!(!SetWindowsHookExW(WH_CBT, Some(off), std::ptr::null_mut(), GetCurrentThreadId()).is_null());
             let menu = CreatePopupMenu();
             for n in 1..4 { AppendMenuW(menu, MF_STRING, n, wide(&format!("Choice {n}")).as_ptr()); }
             ShowWindow(w, SW_SHOWNOACTIVATE);
@@ -380,7 +437,6 @@ mod tests {
         (told.recv().unwrap(), chosen)
     }
     #[test]
-    #[ignore = "its menu is seen on the screen of whoever works at this PC, even from a desktop of its own"]
     fn a_menu_of_a_hidden_window_is_hidden_and_still_works() {
         const SEEN: Duration = Duration::from_millis(16);
         let _turn = crate::windows_of_a_test();
@@ -416,6 +472,15 @@ mod tests {
         let [x, y, wide, high] = crate::quiet::frame(m);
         crate::quiet::click(m, crate::quiet::Way::Plain, (x + wide / 2, y + high / 2), "left", 1, Duration::from_millis(50), false, &|| false).unwrap();
         assert_eq!(chosen.recv_timeout(Duration::from_secs(3)), Ok(2));
+        assert!(gone(), "the chosen item fades where no screen is");
+        // The same with the keyboard, where a menu that stays open keeps its place.
+        unsafe { PostMessageW(w as _, WM_APP, 0, 0); }
+        assert!(until(&|| menu() != 0 && clear(menu())));
+        let place = crate::quiet::frame(menu());
+        for k in ["down", "c"] { crate::quiet::press(w, &[k.to_string()], Duration::from_millis(50), &|| false).unwrap(); }
+        assert_eq!(crate::quiet::frame(menu()), place);
+        crate::quiet::press(w, &["enter".to_string()], Duration::from_millis(50), &|| false).unwrap();
+        assert_eq!((chosen.recv_timeout(Duration::from_secs(3)), gone()), (Ok(2), true));
         // One that is open when the work ends is closed, and does not stay on the screen without its window.
         unsafe { PostMessageW(w as _, WM_APP, 0, 0); }
         assert!(until(&|| menu() != 0));
@@ -427,7 +492,6 @@ mod tests {
 
     /// The program and Tephra may each count in real pixels or in those of a program that Windows enlarges. A wrong item could delete something.
     #[test]
-    #[ignore = "its menu is seen on the screen of whoever works at this PC, even from a desktop of its own"]
     fn the_item_that_is_meant_is_chosen_at_any_scale() {
         let _turn = crate::windows_of_a_test();
         let scales = [DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, DPI_AWARENESS_CONTEXT_UNAWARE];
@@ -446,6 +510,7 @@ mod tests {
                 if other.is_ok() { wrong.push(format!("program {n}, Tephra {t}: pressed {item} under another name")); let _ = chosen.recv_timeout(Duration::from_secs(3)); continue; }
                 let done = crate::quiet::pick(m, at, &format!("Choice {item}"));
                 let got = if done.is_ok() { chosen.recv_timeout(Duration::from_secs(3)) } else { unsafe { PostMessageW(asker(m) as _, WM_CANCELMODE, 0, 0); } chosen.recv_timeout(Duration::from_secs(3)) };
+                if got == Ok(item) && !gone() { wrong.push(format!("program {n}, Tephra {t}: {item} was chosen on a screen")); }
                 if got != Ok(item) { wrong.push(format!("program {n}, Tephra {t}: {got:?} and not {item}, {done:?}")); }
             } }
             unsafe { PostMessageW(w as _, WM_CLOSE, 0, 0); }

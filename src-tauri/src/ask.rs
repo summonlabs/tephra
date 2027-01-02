@@ -333,6 +333,114 @@ pub fn reached(window: usize, x: i32, y: i32) -> Option<Vec<String>> {
         ask()
     })
 }
+/// A cell of a sheet: its address, what it holds, and where it lies: left, top, right, low.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Cell { pub name: String, pub holds: String, pub at: [i32; 4] }
+impl Cell { pub fn has(&self, x: i32, y: i32) -> bool { let [l, t, r, b] = self.at; x >= l && x < r && y >= t && y < b } }
+/// The cell of LibreOffice Calc at a point, and the one with this address (column, row) if it is not that one but can be seen. Its table
+/// offers UI Automation no cells, but the older way to ask what is at a point names them, within about 20 ms.
+pub fn calc(window: usize, x: i32, y: i32, meant: (u32, u32)) -> Option<(Cell, Option<Cell>)> {
+    use windows::Win32::UI::Accessibility::{AccessibleObjectFromWindow, IAccessible};
+    use windows_core::Interface;
+    const CLIENT: u32 = -4i32 as u32;
+    aside(move || unsafe {
+        let itself = VARIANT::from(0i32);
+        let mut found = std::ptr::null_mut();
+        AccessibleObjectFromWindow(HWND(window as _), CLIENT, &IAccessible::IID, &mut found).ok()?;
+        let all = IAccessible::from_raw(found);
+        let cell = |x: i32, y: i32| -> Option<Cell> {
+            let mut at = all.clone();
+            for _ in 0..12 {
+                let Ok(hit) = at.accHitTest(x, y) else { break };
+                let v = &hit.Anonymous.Anonymous;
+                if v.vt != windows::Win32::System::Variant::VT_DISPATCH { break; }
+                let Some(inner) = v.Anonymous.pdispVal.as_ref().and_then(|d| d.cast::<IAccessible>().ok()) else { break };
+                if inner == at { break; }
+                at = inner;
+            }
+            let name = at.get_accName(&itself).ok()?.to_string();
+            crate::cell::address(&name)?;
+            let (mut l, mut t, mut w, mut h) = (0, 0, 0, 0);
+            at.accLocation(&mut l, &mut t, &mut w, &mut h, &itself).ok()?;
+            Some(Cell { name, holds: at.get_accValue(&itself).map(|v| v.to_string()).unwrap_or_default(), at: [l, t, l + w, t + h] })
+        };
+        let here = cell(x, y)?;
+        // From cell to cell towards the one that is meant, as rows and columns differ in size.
+        let mut near = here.clone();
+        for _ in 0..10 {
+            let (column, row) = crate::cell::address(&near.name)?;
+            if (column, row) == meant { break; }
+            let [l, t, r, b] = near.at;
+            let go = |from: u32, to: u32, low: i32, high: i32| (low + high) / 2 + (to as i32 - from as i32).clamp(-200, 200) * (high - low).max(1);
+            let Some(next) = cell(go(column, meant.0, l, r), go(row, meant.1, t, b)).filter(|n| n.name != near.name) else { break };
+            near = next;
+        }
+        if crate::cell::address(&near.name) == Some(meant) { let there = (near != here).then_some(near); return Some((here, there)); }
+        // Perhaps it is a part of a merged one, which goes by the name of its first cell. The cells beside that one tell how far it goes. A
+        // hidden row or column is not reached either, but lies in no other cell.
+        let ([l, t, r, b], (column, row)) = (here.at, crate::cell::address(&here.name)?);
+        let beside = |one: (i32, i32), other: (i32, i32)| [one, other].iter().find_map(|(x, y)| crate::cell::address(&cell(*x, *y)?.name));
+        let low = || meant.1 == row || beside((l - 3, b - 3), (r + 3, b - 3)).is_some_and(|c| c.1 >= meant.1);
+        let far = || meant.0 == column || beside((r - 3, t - 3), (r - 3, b + 3)).is_some_and(|c| c.0 >= meant.0);
+        let inside = meant.0 >= column && meant.1 >= row && low() && far();
+        let there = inside.then(|| here.clone());
+        Some((here, there))
+    })
+}
+/// The same for Excel, which tells it by rows and columns within a few ms. They count from the first one that is shown, and a sheet with
+/// frozen rows or columns has up to four parts that each count for themselves. Looked for by its name, a cell that is not there takes up to
+/// 13 seconds.
+pub fn excel(window: usize, x: i32, y: i32, meant: (u32, u32)) -> Option<(Cell, Option<Cell>)> {
+    let sheet = crate::quiet::cells(window)?;
+    aside(move || unsafe {
+        let uia: IUIAutomation = CoCreateInstance(&CUIAutomation8, None, CLSCTX_INPROC_SERVER).ok()?;
+        let (any, grid) = (uia.CreateTrueCondition().ok()?, uia.CreatePropertyCondition(UIA_AutomationIdPropertyId, &VARIANT::from("Grid")).ok()?);
+        let within = |e: &IUIAutomationElement| e.FindAll(TreeScope_Children, &any).and_then(|l| (0..l.Length()?).map(|n| l.GetElement(n)).collect::<windows::core::Result<Vec<_>>>()).unwrap_or_default();
+        // Level by level, as a search through all would go through thousands of cells first.
+        let mut level = vec![uia.ElementFromHandle(HWND(sheet as _)).ok()?];
+        let mut parts = vec![];
+        for _ in 0..4 {
+            if let Some(e) = level.iter().find(|e| e.FindFirst(TreeScope_Children, &grid).is_ok()) { parts = within(e); break; }
+            level = level.iter().flat_map(within).collect();
+        }
+        let has = |e: &IUIAutomationElement| e.CurrentBoundingRectangle().is_ok_and(|r| x >= r.left && x < r.right && y >= r.top && y < r.bottom);
+        let (grids, over): (Vec<_>, Vec<_>) = parts.into_iter().partition(|e| e.CurrentAutomationId().is_ok_and(|n| n == "Grid"));
+        // A chart or a picture lies over the cells, so none is hit: that one has no name.
+        if over.iter().any(has) { return Some((Cell { name: String::new(), holds: String::new(), at: [0; 4] }, None)); }
+        let rect = |e: &IUIAutomationElement| e.CurrentBoundingRectangle().ok().map(|r| [r.left, r.top, r.right, r.bottom]);
+        let (mut here, mut there) = (None, None);
+        for e in &grids {
+            let Ok(g) = e.GetCurrentPatternAs::<IUIAutomationGridPattern>(UIA_GridPatternId) else { continue };
+            let (rows, columns) = (g.CurrentRowCount().ok()?, g.CurrentColumnCount().ok()?);
+            let cell = |r: i32, c: i32| g.GetItem(r, c).ok();
+            if has(e) {
+                // The first row and column that end behind the point.
+                let first = |most: i32, ends: &dyn Fn(i32) -> Option<bool>| { let (mut a, mut b) = (0, most - 1); while a < b { let m = (a + b) / 2; if ends(m)? { b = m } else { a = m + 1 } } Some(a) };
+                let r = first(rows, &|r| Some(rect(&cell(r, 0)?)?[3] > y))?;
+                let c = first(columns, &|c| Some(rect(&cell(r, c)?)?[2] > x))?;
+                here = cell(r, c);
+            }
+            // From what the part shows first to the one that is meant. A hidden row in between leaves it short of it or beyond.
+            let (mut r, mut c) = (1.min(rows - 1), 1.min(columns - 1));
+            for _ in 0..6 {
+                let Some(e) = cell(r, c) else { break };
+                let Some((column, row)) = e.CurrentName().ok().and_then(|n| crate::cell::address(&n.to_string())) else { break };
+                if spans(&e, (column, row), meant) { there = Some(e); break; }
+                let next = ((r as i64 + meant.1 as i64 - row as i64).clamp(0, rows as i64 - 1) as i32, (c as i64 + meant.0 as i64 - column as i64).clamp(0, columns as i64 - 1) as i32);
+                if next == (r, c) { break; }
+                (r, c) = next;
+            }
+        }
+        let tell = |e: &IUIAutomationElement| { let name = e.CurrentName().ok()?.to_string(); crate::cell::address(&name)?;
+            Some(Cell { name, holds: e.GetCurrentPropertyValue(UIA_ValueValuePropertyId).ok().and_then(|v| words(&v)).unwrap_or_default(), at: rect(e)? }) };
+        Some((tell(&here?)?, there.as_ref().and_then(tell).filter(|c| c.at[2] > c.at[0] && c.at[3] > c.at[1])))
+    })
+}
+/// Whether a cell of Excel is the one with this address, or a merged one that it is a part of.
+unsafe fn spans(e: &IUIAutomationElement, (column, row): (u32, u32), meant: (u32, u32)) -> bool {
+    let (high, wide) = e.GetCurrentPatternAs::<IUIAutomationGridItemPattern>(UIA_GridItemPatternId).and_then(|i| Ok((i.CurrentRowSpan()?, i.CurrentColumnSpan()?))).unwrap_or((1, 1));
+    meant.0 >= column && meant.1 >= row && meant.0 < column + wide.max(1) as u32 && meant.1 < row + high.max(1) as u32
+}
 /// What each field that can be written in holds, also an empty one. None for one that does not tell, such as for a password.
 pub fn fields(window: usize) -> Vec<Option<String>> {
     aside(move || unsafe {

@@ -5,6 +5,7 @@ mod admin;
 mod alone;
 mod attach;
 mod basalt;
+mod cell;
 mod chats;
 mod clip;
 mod closeup;
@@ -108,7 +109,7 @@ fn main() {
             admin::set_admin,
             alone::alone, alone::alone_holds, alone::user_now,
             attach::attach_new, attach::attach_open, attach::attach_part, attach::attach_drop, attach::attach_place,
-            talk::talk_info, talk::talk_get, talk::talk_remove, talk::talk_add, talk::talk_drop, talk::talk_say, talk::talk_hush, talk::talk_warm,
+            talk::talk_info, talk::talk_get, talk::talk_fetch, talk::talk_remove, talk::talk_add, talk::talk_drop, talk::talk_say, talk::talk_hush, talk::talk_warm,
             computer::computer_ready,
             computer::computer_switch,
             computer::computer_spoke,

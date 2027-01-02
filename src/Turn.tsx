@@ -9,7 +9,7 @@ import { UndoButton } from "./Copies";
 import { Markdown } from "./Markdown";
 import { Button } from "@opencode/ui/button";
 import { TextShimmer } from "@opencode/ui/text-shimmer";
-import { Job } from "./Job";
+import { Job, Wishes } from "./Job";
 import { Fold, Tool } from "./parts";
 import { settings } from "./settings";
 import { ago, Copy, enlarge } from "./chat";
@@ -58,14 +58,17 @@ const many = (n: number, one: string) => `${n} ${one}${n === 1 ? "" : "s"}`;
 const clock = (s: number) => (s < 60 ? `${Math.round(s)}s` : `${Math.floor(s / 60)}m ${Math.round(s % 60)}s`);
 
 function Command(p: { item: Item; open?: boolean }) {
+  // A whole script is no name for a row. The row then says what it does, and the script stands inside.
+  const all = () => plainCommand(p.item.command), long = () => all().length > 300 || all().trim().includes("\n");
   return (
     <Fold class="row" start={p.open} head={
       <>
         <span class={`dot ${p.item.status}`} />
-        <code title={p.item.command}>{plainCommand(p.item.command)}</code>
+        <Show when={long()} fallback={<code>{all()}</code>}><span class="what">{describe(all())}</span></Show>
         <Show when={p.item.exitCode}><span class="minus">exit {p.item.exitCode}</span></Show>
       </>
     }>
+      <Show when={long()}><pre class="output">{all()}</pre></Show>
       <div class="with-copy"><pre class="output">{p.item.aggregatedOutput || "No output"}</pre><Show when={p.item.aggregatedOutput}><Copy text={() => p.item.aggregatedOutput} label="Copy output" /></Show></div>
     </Fold>
   );
@@ -73,6 +76,9 @@ function Command(p: { item: Item; open?: boolean }) {
 
 /** A message in one piece, with its files by their names. */
 const added = (i: Item) => { const { words, files } = saidIn(i); return [words, ...files.map((f) => f.name)].filter(Boolean).join(words ? " · " : ", "); };
+
+/** What a thought begins with: its heading or its first sentence. One that goes on for long is no heading. */
+const heading = (s: string) => { const one = s.trim().split("\n")[0].replace(/^#+\s*|\*\*|`/g, "").split(/(?<=[.!?])\s/)[0]; return one.length > 200 ? "" : one; };
 
 function Step(p: { item: Item; open?: boolean }) {
   return (
@@ -82,7 +88,7 @@ function Step(p: { item: Item; open?: boolean }) {
       <Match when={p.item.type === "agentMessage" || p.item.type === "plan"}><Markdown text={p.item.text} /></Match>
       <Match when={p.item.type === "reasoning" && p.item.text && !p.item.text.trim().includes("\n") && p.item.text.trim().length <= 200}><div class="note">{p.item.text.trim()}</div></Match>
       <Match when={p.item.type === "reasoning" && p.item.text}>
-        <Fold class="thought" start={p.open} head={<span class="what">{p.item.text.trim().split("\n")[0].slice(0, 200)}</span>}><div class="text">{p.item.text.trim()}</div></Fold>
+        <Fold class="thought" start={p.open} head={<span class="what">{heading(p.item.text) || "Thought"}</span>}><div class="text">{p.item.text.trim()}</div></Fold>
       </Match>
       <Match when={p.item.type === "commandExecution"}><Command item={p.item} open={p.open} /></Match>
       <Match when={p.item.type === "fileChange"}><For each={p.item.changes}>{(c) => <Diff change={c} open={p.open} />}</For></Match>
@@ -116,13 +122,13 @@ export function feedLines(items: Item[], live: boolean, view: string): [string, 
 function Thought(p: { items: Item[]; open?: boolean }) {
   const [open, setOpen] = createSignal(!!p.open);
   const said = () => p.items.filter((i) => i.text?.trim());
-  const heading = () => said().at(-1)?.text.trim().split("\n")[0].replace(/^#+\s*|\*\*|`/g, "").slice(0, 200);
+  const last = () => heading(said().at(-1)?.text ?? "");
   const secs = () => p.items.reduce((n, i) => n + (i.startedAtMs && i.completedAtMs ? (i.completedAtMs - i.startedAtMs) / 1000 : 0), 0);
   return (
     <Fold class="thought" open={open()} onOpen={setOpen} head={
       <>
         <span class="name">Thought</span>
-        <Show when={!open()}><span class="what faint">{heading()}</span></Show>
+        <Show when={!open()}><span class="what faint">{last()}</span></Show>
         <Show when={secs() >= (open() ? 1 : 10)}><span class="faint">{clock(secs())}</span></Show>
       </>
     }>
@@ -397,7 +403,7 @@ export function Turn(p: { id: string; last: boolean }) {
           <Show when={checks().length && !live()}><Badge checks={checks()} /></Show>
         </div>
       </Show>
-      <Show when={p.last}><Job live={live()} /></Show>
+      <Show when={p.last}><Job live={live()} /><Wishes live={live()} /></Show>
       <Show when={!live()}><UndoButton turns={[...spans().keys()]} /></Show>
       <For each={moves()}>{(m) => <div class="moved" title={`${m.from}\n${m.to}`}>{moveWords(m.from, m.to)}</div>}</For>
     </section>

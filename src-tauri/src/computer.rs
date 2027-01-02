@@ -747,6 +747,8 @@ fn covers(reached: &[String], name: &str) -> bool {
     let name = bare(name);
     !name.is_empty() && !reached.iter().any(|n| bare(n).contains(&name))
 }
+/// Whether it is a sheet of LibreOffice.
+fn calc(window: usize) -> bool { quiet::class(window) == "SALFRAME" && title(window).contains("Calc") }
 /// What a call types, in its order.
 fn types(name: &str, a: &Value) -> Vec<String> {
     let steps = if name == "steps" { a["steps"].as_array().map_or(&[][..], |l| l) } else { std::slice::from_ref(a) };
@@ -784,7 +786,7 @@ fn opens(keys: &[String]) -> bool {
     function || keys.iter().any(|k| ["win", "windows", "cmd", "meta", "super"].contains(&k.as_str())) || keys.iter().any(|k| ["ctrl", "control", "alt"].contains(&k.as_str())) && !WRITING.contains(&last.as_str())
 }
 fn keys(a: &Value) -> Vec<String> {
-    a["keys"].as_str().unwrap_or_default().split('+').map(|k| k.trim().to_lowercase()).filter(|k| !k.is_empty()).collect()
+    quiet::keys_in(a["keys"].as_str().unwrap_or_default())
 }
 /// What a step wants of the sound of this PC. That goes to Windows, so the window it names, if any, does not matter.
 fn sound_of(step: &Value) -> Option<sound::Wish> { (step["do"] == "press").then(|| sound::wish(step["keys"].as_str().unwrap_or_default()))? }
@@ -2372,6 +2374,8 @@ impl Computer {
                 // The same once more, such as ten clicks on a plus, has nothing new to wait for, whatever the model says.
                 let again = done + size > 0 && repeats(&list[done + size - 1], a);
                 if size > 0 && ["click", "press"].iter().any(|d| a["do"] == *d) && (crate::alone::on(&self.folder, self.who.as_ref()) || !again && self.waits_for(a)) { break; }
+                // Each click that names a cell is looked at before it is done: the second of two was a few pixels too high as well.
+                if size > 0 && a["do"] == "click" && crate::cell::named(a["what"].as_str().unwrap_or_default()).is_some() && self.sheet() { break; }
                 if a["do"] == "use" || sound_of(a).is_some() { break; }
                 // What is typed after such keys is meant for the window they open, which takes a moment to come.
                 if size > 0 && ["type", "press"].iter().any(|d| a["do"] == *d) && list[done + size - 1]["do"] == "press" && opens(&keys(&list[done + size - 1])) { break; }
@@ -2487,7 +2491,11 @@ impl Computer {
         if name == "click" && !turned && quiet && crate::alone::commits(a["what"].as_str().unwrap_or_default()) { self.sent = Some((String::new(), (0, 0))); }
         let done = if turned { self.show(UNREAD) } else if !quiet { self.show(TALKING) }
             // Sound shows in no window, so there is no picture to take.
-            else if let Some(wishes) = sounds(name, a) { self.sound(&wishes).map(|said| json!([{ "type": "text", "text": said }])) } else { self.kept(name, a) };
+            else if let Some(wishes) = sounds(name, a) { self.sound(&wishes).map(|said| json!([{ "type": "text", "text": said }])) } else {
+                let own = self.own_names(name, a);
+                let done = self.kept(name, a);
+                match own { Some(names) => by_tool(name, names, done), None => done }
+            };
         let done = self.remind(name, a, turned || !quiet, done);
         self.told = SystemTime::now();
         self.resting = None;
@@ -2585,6 +2593,22 @@ impl Computer {
         let risky = match a["keys"].as_str().filter(|_| a["x"].is_null()) { Some(keys) => draw::risky_keys(keys, what), None => draw::risky(what) };
         risky && self.work.as_ref().is_none_or(|w| !w.game) && pointer::choice(&self.folder).careful
     }
+    /// Whether the model's window is a sheet whose cells the program tells.
+    fn sheet(&self) -> bool { let w = self.mine(); quiet::cells(w).is_some() || calc(w) }
+    /// A click that would hit another cell than the one it names. What is typed next would take the place of what that one holds. Ok(true) if it
+    /// is the right one. Said as often as it happens: the same batch sent again would do the same harm.
+    fn other_cell(&self, what: &str, window: usize, (x, y): (i32, i32)) -> Result<bool, String> {
+        let Some((named, place)) = crate::cell::named(what).and_then(|n| Some((crate::cell::address(&n)?, n))) else { return Ok(false) };
+        if under(window, (x, y)) != window { return Ok(false); }
+        // None if something else is there, such as a button or the head of a row, or if it does not answer.
+        let Some((here, there)) = (if calc(window) { ask::calc(window, x, y, named) } else { ask::excel(window, x, y, named) }) else { return Ok(false) };
+        if here.name.is_empty() || crate::cell::fits(&place, &here.name, &here.holds) || there.as_ref().is_some_and(|c| c.has(x, y)) { return Ok(true); }
+        let Some(s) = &self.seen else { return Ok(false) };
+        let holds = here.holds.trim().chars().take(40).collect::<String>();
+        let to = there.map_or_else(|| format!("{place} is not to be seen where it can be clicked: put it into the Name Box and press enter. "),
+            |c| format!("{place} is at {:.0}, {:.0}. Click there. ", ((c.at[0] + c.at[2]) as f64 / 2.0 - s.x) / s.scale, ((c.at[1] + c.at[3]) as f64 / 2.0 - s.y) / s.scale));
+        Err(format!("It was not clicked: at that point is cell {}{}, and {to}If you do mean {}, say so in what. ", here.name, if holds.is_empty() { String::new() } else { format!(" (\"{holds}\")") }, here.name))
+    }
     /// Shows the user what is about to be clicked and gives them a moment to stop it, by a word or with Esc. Says why if they did.
     /// A click that would hit another thing than the one it names, while that one is elsewhere in the window: "Browse" was meant and "Close"
     /// was hit, which closed the user's workbook. Said once for a point. If the model clicks it again, it means it.
@@ -2593,10 +2617,12 @@ impl Computer {
         if self.work.as_ref().is_some_and(|w| w.game) { return None; }
         let p = self.point(a, "x", "y").ok()?;
         let (x, y) = (p["point"]["x"].as_f64()? as i32, p["point"]["y"].as_f64()? as i32);
-        if self.mixed.take() == Some((x, y)) { return None; }
+        let again = self.mixed.take() == Some((x, y));
         let window = self.work.as_ref().map_or_else(|| root(x, y), |w| w.window);
         // While it is minimized, places in it cannot be told, and it is opened only by the click itself.
         if minimized(window) { return None; }
+        match self.other_cell(&what, window, (x, y)) { Ok(true) => return None, Err(why) => return Some(why), Ok(false) => {} }
+        if again { return None; }
         let found = ask::at(if self.work.is_some() { under(window, (x, y)) } else { window }, x, y)?;
         // The page or a part of the window that holds others is no wrong button.
         if ["document", "pane", "window", "group"].iter().any(|k| found.starts_with(k)) { return None; }
@@ -2779,6 +2805,24 @@ impl Computer {
         Ok(clipped(done, watching, &before.1, &shows))
     }
 
+    /// What a call names or hits in Tephra's own window. None if it goes elsewhere. Looked up before the click, as the window may be another one after it.
+    fn own_names(&self, name: &str, a: &Value) -> Option<Vec<String>> {
+        // A task has no tool for the settings.
+        if self.work.is_some() || !["click", "drag", "press", "use_control", "controls", "steps"].contains(&name) || crate::alone::on(&self.folder, self.who.as_ref()) { return None; }
+        let steps = if name == "steps" { a["steps"].as_array().map_or(&[][..], |l| l) } else { std::slice::from_ref(a) };
+        let (mut names, mut here) = (vec![], false);
+        for s in steps {
+            let does = if name == "steps" { s["do"].as_str().filter(|d| *d != "steps").unwrap_or_default() } else { name };
+            let window = if ["use_control", "use", "controls"].contains(&does) { Some(front()) } else { self.aimed(does, s) };
+            let Some(window) = window.filter(|w| title(*w) == "Tephra" && ours(*w)) else { continue };
+            here = true;
+            names.extend(["what", "name"].iter().filter_map(|k| s[*k].as_str()).map(String::from));
+            let at = if s["x"].is_null() { None } else { self.point(s, "x", "y").ok() };
+            if let Some((x, y)) = at.and_then(|p| p["point"]["x"].as_f64().zip(p["point"]["y"].as_f64())) { names.extend(ask::at(window, x as i32, y as i32).and_then(|t| t.split('"').nth(1).map(String::from))); }
+        }
+        here.then_some(names)
+    }
+
     /// Tells once what is still not done, if the model goes on with something else after a call that was turned down.
     fn remind(&mut self, name: &str, a: &Value, turned: bool, done: Result<Value, String>) -> Result<Value, String> {
         if !["type", "steps", "use_control", "click", "press"].contains(&name) { return done; }
@@ -2932,7 +2976,7 @@ impl Computer {
                     let (at, real) = self.work.as_ref().map_or((None, true), |w| (w.last.filter(|_| w.cursor), w.way == Way::Real && front() == w.window));
                     const SELECT: &str = "Select what is to be replaced, for example with a double click, and type without replace. For all of it press ctrl+a first.";
                     let mine = self.mine();
-                    let sheet = keyed(mine) == mine && match quiet::class(mine).as_str() { "XLMAIN" => true, "SALFRAME" => title(mine).contains("Calc"), _ => false };
+                    let sheet = keyed(mine) == mine && match quiet::class(mine).as_str() { "XLMAIN" => true, _ => calc(mine) };
                     match ask::instead(&self.mine_and_popups(), at, real) {
                         ask::Instead::Selected => replace = false,
                         ask::Instead::Field(p) => if let Some(w) = self.work.as_mut() { (w.last, w.cursor) = (Some(p), true); },
@@ -2977,6 +3021,21 @@ impl Computer {
             _ => Err(format!("There is no tool named {name}.")),
         }
     }
+}
+
+/// Says that the tool for the settings does in one call what the model is at in Tephra's own window. Asked for a louder voice, it typed
+/// into the box in the panel, pressed Enter and looked three times.
+fn by_tool(name: &str, mut names: Vec<String>, done: Result<Value, String>) -> Result<Value, String> {
+    done.map(|mut d| {
+        let Some(t) = d.as_array_mut().and_then(|l| l.iter_mut().find(|i| i["type"] == "text")) else { return d };
+        let said = t["text"].as_str().unwrap_or_default().to_string();
+        // The list tells all names, and a control that was used its whole one. How much the model thinks can always be picked below the
+        // chat, so in a list it says nothing about what is wanted.
+        if name == "controls" { names = said.split('"').filter(|n| crate::own::setting(n) != Some("thinking")).map(String::from).collect(); }
+        if name == "use_control" { names.extend(said.split('"').nth(1).map(String::from)); }
+        t["text"] = json!(crate::own::by_tool(names.iter().map(String::as_str)) + &said);
+        d
+    })
 }
 
 /// Between two presses on the real keyboard. With 60 ms a game that looks at it once in a while took half of them (2026-12-29).
@@ -3345,6 +3404,19 @@ mod tests {
         stamp(&folder.with_file_name("spoke")).unwrap();
         assert!(unread(spoke(&folder), told));
         fs::remove_dir_all(folder.parent().unwrap()).unwrap();
+    }
+    #[test]
+    fn work_in_the_own_window_names_the_setting_that_does_it() {
+        let after = |tool: &str, names: &[&str], said: &str| by_tool(tool, names.iter().map(|n| n.to_string()).collect(), Ok(json!([{ "type": "image" }, { "type": "text", "text": said }]))).unwrap()[1]["text"].as_str().unwrap().to_string();
+        let list = "In Tephra, with the middle of each in the last picture. Use them by name with use_control.\nbutton: \"Reasoning effort Thinking: high\" 500,690";
+        assert_eq!(after("controls", &[], list), list, "that is always there");
+        let volume = after("controls", &["volume"], &format!("{list}\nslider: \"Volume of the voice\" 800,414 = \"100\"\nedit: \"Volume of the voice value\" 869,414 = \"100\""));
+        assert!(volume.starts_with("Unless the user asked you to click here, set \"talk back volume\" with") && volume.contains(list));
+        // Only a part of the name was given, and the answer tells the whole one.
+        assert!(after("use_control", &["volume"], "edit \"Volume of the voice value\" now holds \"200\". Screen 1").contains("\"talk back volume\""));
+        assert!(after("click", &["the switch", "Start by voice"], "Screen 1").contains("\"start by voice\""));
+        for names in [&["large microphone button", "Talk hands-free"][..], &["Close panel"], &["Share my mouse"]] { assert_eq!(after("click", names, "Screen 1"), "Screen 1"); }
+        assert_eq!(by_tool("click", vec!["Talk back".into()], Err("It was not clicked".into())), Err("It was not clicked".into()));
     }
     #[test]
     fn a_window_of_any_size_fills_the_same_picture() {

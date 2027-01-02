@@ -17,13 +17,15 @@ export const voiceNames = () => voices().map((v) => v.name);
 
 /** Tephra's own voices. They are there once their model was fetched. */
 export type Talker = { name: string; own: boolean };
-export const [talkers, setTalkers] = createSignal<{ ready: boolean; voices: Talker[]; new?: string[] }>({ ready: false, voices: [] });
+/** `voices` are on this PC. `list` is what Tephra knows, with the name of the file if it is here. */
+export type Talkers = { ready: boolean; voices: Talker[]; list?: { name: string; who: string; first: boolean; voice: string | null }[] };
+export const [talkers, setTalkers] = createSignal<Talkers>({ ready: false, voices: [] });
 /** How a voice of Tephra's own is written in the settings, beside the names of Windows. */
 export const OWN = "tephra:";
-export const refreshTalkers = () => (WEB ? Promise.resolve() : invoke<{ ready: boolean; voices: Talker[]; new?: string[] }>("talk_info").then((i) => { setTalkers(i); }).catch((e) => console.warn(e)));
+export const refreshTalkers = () => (WEB ? Promise.resolve() : invoke<Talkers>("talk_info").then((i) => { setTalkers(i); }).catch((e) => console.warn(e)));
 /** The voice of Tephra's own that is used now: the one picked, or the first one if nothing was picked. */
-export const ownVoice = (): string | undefined => {
-  const { ready, voices: all } = talkers(), want = settings.speak.voice;
+export const ownVoice = (want = settings.speak.voice): string | undefined => {
+  const { ready, voices: all } = talkers();
   if (!ready || (want && !want.startsWith(OWN))) return;
   return (all.find((v) => OWN + v.name === want) ?? all[0])?.name;
 };
@@ -33,18 +35,18 @@ export const warm = () => { const v = settings.speak.on && ownVoice(); if (v) in
 const RATE = 24_000;
 let player: AudioContext | null = null, loud: GainNode | null = null;
 /** Plays pieces of sound one after the other as they come. */
-function play(words: string, voice: string, over: (played: number, whole: boolean) => void) {
+function play(words: string, voice: string, over: (played: number, whole: boolean, wrong?: string) => void) {
   const ctx = (player ??= new AudioContext({ sampleRate: RATE })), gain = (loud ??= (() => { const g = ctx.createGain(), top = ctx.createDynamicsCompressor(); top.threshold.value = -4; top.ratio.value = 20; top.attack.value = 0.002; g.connect(top); top.connect(ctx.destination); return g; })()); // Louder than it was made, its peaks are held down instead of crackling.
   gain.gain.value = settings.speak.volume / 100;
   ctx.resume();
   let from = 0, until = 0, made = false, gone = false, left = 0;
   const nodes = new Set<AudioBufferSourceNode>();
-  const end = (whole: boolean) => {
+  const end = (whole: boolean, wrong?: string) => {
     if (gone) return;
     gone = true;
     for (const n of nodes) { n.onended = null; try { n.stop(); } catch {} }
     if (!whole) invoke("talk_hush").catch(() => {});
-    over(from ? Math.max(0, Math.min(until, ctx.currentTime) - from) : 0, whole);
+    over(from ? Math.max(0, Math.min(until, ctx.currentTime) - from) : 0, whole, wrong);
   };
   const channel = new Channel<ArrayBuffer>();
   channel.onmessage = (piece) => {
@@ -58,7 +60,7 @@ function play(words: string, voice: string, over: (played: number, whole: boolea
     n.onended = () => { nodes.delete(n); if (!--left && made) end(true); };
     n.start(at);
   };
-  invoke("talk_say", { words, voice, sound: channel }).then(() => { made = true; if (!left) end(true); }).catch((e) => { console.warn(e); end(false); });
+  invoke("talk_say", { words, voice, sound: channel }).then(() => { made = true; if (!left) end(true); }).catch((e) => { console.warn(e); end(false, String(e)); });
   return { stop: () => end(false) };
 }
 let playing: { stop(): void } | null = null;
@@ -69,34 +71,35 @@ export const goOn = () => { if (playing) player?.resume(); else synth?.resume();
 export const setVolume = (v: number) => { if (loud) loud.gain.value = v / 100; };
 
 /** What was read, and when it ended, which is never while it is being read. */
-let said: { words: string; until: number }[] = [], next = "", now: SpeechSynthesisUtterance | null = null, heard = false;
+let said: { words: string; until: number }[] = [], next: { text: string; voice?: string; done?: (wrong?: string) => void } | null = null, now: SpeechSynthesisUtterance | null = null, heard = false;
 export const talking = () => said.some((s) => s.until === Infinity);
 /** What a microphone that has been hearing a voice since then may have got from Tephra. The sound arrives there a little late. */
 export const spoken = (since: number) => said.filter((s) => s.until + 500 > since).map((s) => s.words).join(" ");
 
-export function hush() { next = ""; playing?.stop(); synth?.cancel(); }
+export function hush() { const n = next; next = null; n?.done?.(); playing?.stop(); synth?.cancel(); }
 /** Whether the user is saying something. Nothing is read then, and what comes in the meantime is not made up for. */
 export function userTalks(on: boolean) { heard = on; if (on) hush(); }
 
-export function say(text: string) {
-  const words = aloud(text);
-  if (!words || heard) return;
+/** Reads this aloud, in the voice that is used or in another one. `done` is told when it is over, and what went wrong. */
+export function say(text: string, other?: string, done?: (wrong?: string) => void) {
+  const words = aloud(text), want = other ?? settings.speak.voice;
+  if (!words || heard) return done?.();
   // While one is being read, only the newest waits. Older ones have been overtaken by then.
-  if (talking()) { next = words; return; }
+  if (talking()) { next?.done?.(); next = { text, voice: other, done }; return; }
   const upTo = (n: number) => words.slice(0, n).concat(words.slice(n).match(/^\S*(?:\s+\S+)?/)![0]), mark = { words, until: Infinity };
-  const over = (read: string) => { if (mark.until !== Infinity) return; mark.words = read; mark.until = Date.now(); playing = now = null; const n = next; next = ""; if (n) say(n); };
+  const over = (read: string, wrong?: string) => { if (mark.until !== Infinity) return; mark.words = read; mark.until = Date.now(); playing = now = null; done?.(wrong); const n = next; next = null; if (n) say(n.text, n.voice, n.done); };
   const begin = () => { said = [...said.filter((s) => s.until > Date.now() - 600_000), mark]; };
-  const own = ownVoice();
+  const own = ownVoice(want);
   if (own) {
     begin();
     // It tells no words, so the place is taken from the time. These voices say about 14 letters in a second, and never 18.
-    playing = play(words, own, (played, whole) => over(whole ? words : upTo(Math.round(played * 18))));
+    playing = play(words, own, (played, whole, wrong) => over(whole ? words : upTo(Math.round(played * 18)), wrong));
     return;
   }
-  if (!synth) return;
+  if (!synth) return done?.();
   const tongue = navigator.language.split("-")[0], mine = voices();
-  const voice = mine.find((v) => v.name === settings.speak.voice) ?? mine.find((v) => v.lang.startsWith(tongue)) ?? mine[0];
-  if (!voice && synth.getVoices().length) return;
+  const voice = mine.find((v) => v.name === want) ?? mine.find((v) => v.lang.startsWith(tongue)) ?? mine[0];
+  if (!voice && synth.getVoices().length) return done?.();
   const u = new SpeechSynthesisUtterance(words);
   u.voice = voice ?? null;
   u.rate = settings.speak.rate / 100;

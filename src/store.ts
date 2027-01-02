@@ -16,6 +16,7 @@ import { heardDone } from "./lessons";
 import { kept, refreshKept } from "./kept";
 import { change, compactLimit, settings } from "./settings";
 import { say } from "./speak";
+import { keepWishes, openAfter, readWishes, wishesIn } from "./wish";
 
 export type Mode = "ask" | "auto" | "full";
 /** A new user starts with Auto. Whoever used Tephra before it was the default and never chose keeps Ask first. */
@@ -36,6 +37,8 @@ export type Session = {
   job?: string;
   /** Basalt or Codex broke off the work on the list, not the user. And that it goes on by itself in a moment (jobs.ts). */
   broke?: boolean; goesOn?: boolean;
+  /** What the user wants later, until it is done or forgotten (wish.ts). */
+  wishes?: string[];
   /** Its folder is gone, and where that is now, if it only got another name. */
   missing?: { now: string | null } | null;
 };
@@ -138,6 +141,23 @@ function putItem(thread: string, raw: Item) {
   }));
 }
 
+export const setWishes = (id: string, wishes: string[]) => { set("sessions", id, "wishes", wishes); keepWishes(localStorage, id, wishes); };
+/** Takes note of what the user wants later, once the model has the message. A task that runs while nobody is there has no such wishes. */
+function noteWishes(id: string, item: Item, turn: string) {
+  if (item.type !== "userMessage" || isAlone(id) || isFix(item)) return;
+  const s = state.sessions[id], during = s.items.some((i) => isPrompt(i) && i.turnId === turn && i.id !== item.id), old = s.wishes ?? [];
+  const more = wishesIn(saidIn(item).words, during).filter((w) => !old.includes(w));
+  if (more.length) setWishes(id, [...old, ...more]);
+}
+/** Lets go of the wishes that a turn has settled. */
+function settleWishes(id: string, turn: string, completed: boolean) {
+  const { wishes = [], items, plan } = state.sessions[id];
+  if (!wishes.length) return;
+  const steps = items.filter((i) => i.turnId === turn).map((i) => ({ type: i.type, text: isPrompt(i) ? saidIn(i).words : i.text ?? "" }));
+  const left = openAfter(wishes, steps, completed, plan.filter((q) => q.status === "completed").map((q) => q.step));
+  if (left.length < wishes.length) setWishes(id, left);
+}
+
 /** What a session is without its engine. A job that was cut off is not one that the user stopped. */
 const cutOff = (s: Session) => ({ turn: null, loaded: false, ...(s.turn && isOpen(s.plan) ? { broke: true } : {}) });
 
@@ -185,6 +205,7 @@ function onEvent(method: string, p: any, id?: number | string) {
       if (p.turn.status === "interrupted") set("sessions", t, "items", (i) => i.turnId === p.turn.id, "stopped", true);
       // What was added to the work but not read before it ended never reached the model.
       if (p.turn.status !== "completed") set("sessions", t, "items", (i) => !!i.local && !!i.steers, { local: false, failed: true });
+      settleWishes(t, p.turn.id, p.turn.status === "completed");
       if (compacting.delete(t)) return drain(t);
       if (p.turn.status === "failed" && isOpen(state.sessions[t].plan)) set("sessions", t, "broke", true);
       if (p.turn.status !== "completed" && compactLater.delete(t)) compactNowHere(t);
@@ -202,7 +223,8 @@ function onEvent(method: string, p: any, id?: number | string) {
       if (p.item.type === "agentMessage" && settings.speak.on && t === state.active && handsFree()) say(p.item.text ?? "");
     // falls through
     case "item/started":
-      return putItem(t, { ...p.item, turnId: p.turnId });
+      putItem(t, { ...p.item, turnId: p.turnId });
+      return noteWishes(t, p.item, p.turnId);
     case "item/agentMessage/delta":
     case "item/plan/delta":
     case "item/reasoning/textDelta":
@@ -460,7 +482,7 @@ async function loadSessions() {
   batch(() => {
     for (const t of data)
       if (!state.sessions[t.id])
-        set("sessions", t.id, { ...blank(t.id, settings.moved[t.id] ?? t.cwd), title: t.name || titleOf(t.preview ?? "") || "New chat", updated: t.updatedAt, ...jobs[t.id] });
+        set("sessions", t.id, { ...blank(t.id, settings.moved[t.id] ?? t.cwd), title: t.name || titleOf(t.preview ?? "") || "New chat", updated: t.updatedAt, ...jobs[t.id], wishes: readWishes(localStorage, t.id) });
   });
 }
 
@@ -618,6 +640,9 @@ async function copyOf(id: string, part: { lastTurnId?: string; beforeTurnId?: st
   // A whole copy goes on with the same list. One that ends earlier does not, as the list may tell of what came later.
   const list = whole && isOpen(old.plan) ? { plan: old.plan.map((q) => ({ ...q })), job: old.job } : {};
   set("sessions", r.thread.id, { ...blank(r.thread.id, r.cwd ?? old.cwd), title, items: withChecks(r.thread.id, items), loaded: true, ...list });
+  // A wish goes along if the message it was said in does.
+  const told = items.filter(isPrompt).flatMap((i) => wishesIn(saidIn(i).words, true)), wishes = old.wishes?.filter((w) => told.includes(w)) ?? [];
+  if (wishes.length) setWishes(r.thread.id, wishes);
   if (list.plan) invoke("job_keep", { id: r.thread.id, job: list.job ?? "", plan: list.plan }).catch(() => {});
   engine.request("thread/name/set", { threadId: r.thread.id, name: title }).catch(() => {});
   set("active", r.thread.id);
@@ -746,6 +771,7 @@ async function removeHere(id: string, shared = Object.values(state.sessions).som
   invoke("job_keep", { id, job: "", plan: [] }).catch((e) => console.warn(e));
   localStorage.removeItem(`checks/${id}`);
   localStorage.removeItem(`moves/${id}`);
+  keepWishes(localStorage, id, []);
   mark("pinned", id, false);
   mark("archived", id, false);
   mark("order", id, false);

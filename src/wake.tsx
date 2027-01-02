@@ -38,16 +38,18 @@ const open = () => wake.state === "waiting" || voice.stage === "listening";
  *  the window comes back from beside the clock. */
 const others = async () => (await invoke<string[]>("mic_users", { sign: untrack(open) }).catch(() => [])).filter((name) => !settings.wake.beside.includes(name));
 
-/** What the small model wrote last. */
-let said = "";
+/** What the small model wrote last, and the large one, if it was asked. */
+let said = "", sure = "";
 /** Both models have to hear the name: the small one is quick and mistakes words for it, the large one is sure. In a loud room only the large
  *  one is asked. */
 async function isCall(sound: Float32Array[], sofar: () => Float32Array[], loud: boolean): Promise<boolean> {
   const first = joined(sound);
   if (first.length < RATE / 3) return false;
+  sure = "";
   said = loud ? "" : await invoke<string>("wake_text", first.buffer);
   if (!loud && !worth(said)) return false;
-  return called(await invoke<string>("voice_text", joined(sofar()).buffer, { headers: { language: navigator.language.split("-")[0] } })) >= 0;
+  sure = await invoke<string>("voice_text", joined(sofar()).buffer, { headers: { language: navigator.language.split("-")[0] } });
+  return called(sure) >= 0;
 }
 
 /** Listens until it is told to stop or somebody calls. The microphone then goes on to hands-free without a gap. */
@@ -63,7 +65,7 @@ function wait(start: (head: Head) => void): () => void {
     const read = async (sound: Float32Array[]) => {
       const yes = await isCall(sound, () => ear.parts, voiced.loud).catch((e) => { set("problem", sentence(e)); return false; });
       // A call that began in another program since the last look goes first.
-      if (!yes || (await others()).length || !on || mic !== own || voice.stage) return ear.no(!yes && greets(said));
+      if (!yes || (await others()).length || !on || mic !== own || voice.stage) return ear.no(!yes && greets(said, sure));
       const head: Head = { mic: own, parts: [...ear.parts], voiced, others };
       own.hear = (piece) => { voiced.take(piece); head.parts.push(piece); };
       mic = null;

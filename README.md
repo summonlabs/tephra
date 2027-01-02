@@ -127,6 +127,10 @@ Beside the chat, **What Tephra did** tells in plain words what was done for your
 
 <img src="docs/did.png" width="820" alt="A chat with the panel What Tephra did beside it">
 
+## Say what can wait
+
+Say "when you have some time, can you ..." in the middle of a job, and it is not forgotten. Once the work is done, it stands below the chat with **Do it now** and **Forget it**, also after a restart. Nothing starts by itself.
+
 ## See every change
 
 Each request lists the files it changed. Pages that you are building open in a preview beside the chat.
@@ -173,7 +177,7 @@ By default Tephra downloads [Cohere Transcribe 2](https://huggingface.co/CohereL
 
 Names the speech model does not know, such as those of your windows and of what the chat is about, are put right by their sound.
 
-With **Settings → Voice → Talk back**, Tephra reads its answers aloud while you talk hands-free, and stops as soon as you say something; over its voice, speak a little louder than it does. It is off at first. **Get them** fetches five natural English voices once (66 MB): Imogen, Easton, Zoey, Toby and Edwin. They were chosen from 25 by measuring pitch, pace and sound, and then by ear. They are made by [Phonon](https://huggingface.co/gradium/phonon-31m-en) on the processor of your PC, and nothing is sent anywhere. They have a volume of their own, and while Tephra talks, "turn it up a bit" means that voice, and **Add a file** takes any other [voice made for Phonon](https://huggingface.co/gradium/phonon-voices). Without them, Tephra uses a voice Windows already has.
+With **Settings → Voice → Talk back**, Tephra reads its answers aloud while you talk hands-free, and stops as soon as you say something; over its voice, speak a little louder than it does. It is off at first. **Get them** fetches five natural English voices once (66 MB): Imogen, Easton, Zoey, Toby and Edwin. They were chosen from 25 by measuring pitch, pace and sound, and then by ear. **Voice** opens the whole list: these five, and behind **More voices** 20 more and those of Windows. **Listen** lets one speak, and pressing its name uses it; one that is not on your PC yet is fetched by that (0.3 MB). They are made by [Phonon](https://huggingface.co/gradium/phonon-31m-en) on the processor of your PC, and nothing is sent anywhere. They have a volume of their own, and while Tephra talks, "turn it up a bit" means that voice, and **Add a file** takes any other [voice made for Phonon](https://huggingface.co/gradium/phonon-voices). Without them, Tephra uses a voice Windows already has.
 
 Say "turn up the PC", "set the volume to 30 percent", "mute" or "pause the music", and it is done in one step.
 

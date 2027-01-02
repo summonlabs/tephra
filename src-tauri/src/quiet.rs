@@ -243,6 +243,14 @@ fn is_called(item: &str, name: &str) -> bool {
     let first = |s: &str| bare(s.split('\t').next().unwrap_or_default());
     bare(item).is_empty() || first(item) == first(name) || bare(item) == bare(name)
 }
+/// Whether the item that is selected in a menu has a menu of its own.
+pub fn opens(menu: usize) -> bool {
+    let mut items = 0;
+    unsafe {
+        SendMessageTimeoutW(menu as _, 0x1E1, 0, 0, SMTO_ABORTIFHUNG, 1000, &mut items); // MN_GETHMENU
+        items != 0 && (0..GetMenuItemCount(items as _)).any(|n| GetMenuState(items as _, n as u32, MF_BYPOSITION) & MF_HILITE != 0 && !GetSubMenu(items as _, n).is_null())
+    }
+}
 /// Chooses the item at a point of a menu, and only if it is the one of this name.
 pub fn pick(menu: usize, at: (i32, i32), name: &str) -> Result<(), String> { choose(menu, at, true, Some(name)) }
 /// A menu of Windows itself listens only to the real mouse, but it can be told which item is meant, and takes Enter for it.
@@ -269,6 +277,7 @@ fn choose(menu: usize, at: (i32, i32), take: bool, name: Option<&str>) -> Result
         if began.elapsed() > Duration::from_secs(1) { return Err("Nothing was pressed: the menu did not take that item. Look at it again.".into()); }
         sleep(Duration::from_millis(2));
     }
+    if unsafe { GetSubMenu(items as _, item) }.is_null() { crate::veil::away(menu); }
     post(menu, WM_KEYDOWN, VK_RETURN as usize, 1)?;
     // The menu may be gone by now, which is what it was chosen for.
     let _ = post(menu, WM_KEYUP, VK_RETURN as usize, 0xC000_0001);
@@ -646,6 +655,30 @@ fn taken(target: usize, enough: &dyn Fn() -> bool) {
         sleep(Duration::from_millis(3));
     }
 }
+/// Waits until a program has worked on so many messages that were put in its queue. It answers a question before the next of them, so one answer
+/// does not say that they are done, but there is at least one of them between two answers.
+fn settle(target: usize, sent: usize) {
+    for _ in 0..=sent.min(300) {
+        let mut r = 0usize;
+        if unsafe { SendMessageTimeoutW(target as _, WM_NULL, 0, 0, SMTO_ABORTIFHUNG, 1000, &mut r) } == 0 { return; }
+        sleep(Duration::from_millis(1));
+    }
+}
+/// While this lives, no key is held in the keyboard state of a program's thread. A thread begins with what the user holds at that moment, and gets it
+/// again whenever another that was joined to it leaves, but behind other windows it never hears that they let go. With Ctrl down there Word
+/// made no new lines and a page took no letters (2027-01-01). The real keyboard is not touched.
+struct Free { target: usize, me: u32, it: u32, sent: usize }
+impl Free {
+    fn of(target: usize) -> Option<Self> { unsafe {
+        let (me, it) = (GetCurrentThreadId(), GetWindowThreadProcessId(target as _, std::ptr::null_mut()));
+        if me == it || AttachThreadInput(me, it, 1) == 0 { return None; }
+        let mut was = [0u8; 256];
+        GetKeyboardState(was.as_mut_ptr());
+        SetKeyboardState(only(was, &[]).as_ptr());
+        Some(Self { target, me, it, sent: 2 })
+    } }
+}
+impl Drop for Free { fn drop(&mut self) { settle(self.target, self.sent); unsafe { AttachThreadInput(self.me, self.it, 0); } } }
 /// Types text into the part that was used last. If `enough` ends it early, says how many letters were typed.
 pub fn text(target: usize, words: &str, gap: Duration, enough: &dyn Fn() -> bool) -> Result<Option<usize>, String> {
     let editor = in_cell(target);
@@ -668,7 +701,9 @@ pub fn text(target: usize, words: &str, gap: Duration, enough: &dyn Fn() -> bool
         }
         return Ok(None);
     }
+    let mut free = Free::of(target);
     for (n, c) in words.replace("\r\n", "\n").chars().enumerate() {
+        if let Some(f) = &mut free { f.sent += 1; }
         if enough() { return Ok(Some(n)); }
         // The first letter opens the cell for writing, which can be seen. Without that it was lost, and it is typed again.
         if let (0, Some(editor), false) = (n, editor, c.is_control()) { if unsafe { IsWindowVisible(editor as _) } == 0 {
@@ -685,7 +720,7 @@ pub fn text(target: usize, words: &str, gap: Duration, enough: &dyn Fn() -> bool
             continue;
         } }
         // A page takes the sign for a new line only with its key. With Shift, as Enter alone sends the message in most chats.
-        if c == '\n' && web { press(target, &["shift".to_string(), "enter".to_string()], Duration::from_millis(12), &|| false)?; sleep(Duration::from_millis(12)); continue; }
+        if c == '\n' && web { drop(free.take()); press(target, &["shift".to_string(), "enter".to_string()], Duration::from_millis(12), &|| false)?; free = Free::of(target); sleep(Duration::from_millis(12)); continue; }
         for unit in if c == '\n' { '\r' } else { c }.encode_utf16(&mut [0; 2]) { post(target, WM_CHAR, *unit as usize, 1)?; }
         sleep(if c == '\n' { gap.max(Duration::from_millis(12)) } else { gap });
     }
@@ -721,18 +756,38 @@ fn code(key: &str) -> Option<(u16, bool)> {
     // One that needs Shift is typed, not pressed.
     (c.is_ascii() && found >= 0 && found >> 8 == 0).then_some((found as u16 & 0xff, false))
 }
+/// The keys in "ctrl+shift++". The last plus is a key of its own: it was lost, only ctrl and shift went to Excel, and nobody was told. A sign
+/// that needs Shift, together with others, is the key it is on, with Shift: that one is ctrl, shift and = on an American keyboard.
+pub fn keys_in(text: &str) -> Vec<String> {
+    let text = text.trim().to_lowercase();
+    let (rest, plus) = match text.strip_suffix('+') { Some(rest) if rest.is_empty() || rest.trim_end().ends_with('+') => (rest, true), _ => (text.as_str(), false) };
+    let mut all: Vec<String> = rest.split('+').map(|k| match k.trim() { "plus" => "+", "minus" => "-", k => k }.to_string()).filter(|k| !k.is_empty()).collect();
+    if plus { all.push("+".into()); }
+    let sign = all.last().filter(|_| all.len() > 1).and_then(|k| { let mut c = k.chars(); c.next().filter(|_| c.next().is_none()) }).filter(|c| c.is_ascii() && !c.is_alphanumeric());
+    if let Some(found) = sign.map(|c| unsafe { VkKeyScanW(c as u16) }).filter(|f| *f >= 0 && f >> 8 == 1) {
+        if let Some(c) = char::from_u32(unsafe { MapVirtualKeyW(found as u32 & 0xff, MAPVK_VK_TO_CHAR) } & 0xffff).filter(|c| c.is_ascii_graphic()) {
+            all.pop();
+            if !all.iter().any(|k| k == "shift") { all.push("shift".into()); }
+            all.push(c.to_ascii_lowercase().to_string());
+        }
+    }
+    all
+}
 /// Presses one key, or keys together.
 /// Held longer, it repeats as a real one does. `enough` ends it early.
 pub fn press(target: usize, keys: &[String], hold: Duration, enough: &dyn Fn() -> bool) -> Result<(), String> {
     /// How long a keyboard waits before a key repeats, and how often it then does.
     const REPEATS: (Duration, Duration) = (Duration::from_millis(400), Duration::from_millis(33));
     let [key] = keys else { return chord(target, keys, hold) };
+    let _away = crate::veil::Away::before(target, keys);
     if ["win", "windows", "cmd", "meta"].contains(&key.as_str()) {
         return Err("The Windows key belongs to the user. The tool window opens, moves and sizes windows.".into());
     }
     let (key, extra) = code(key).ok_or(format!("There is no key named {key}."))?;
     let (down, up, with) = if key == VK_MENU { (WM_SYSKEYDOWN, WM_SYSKEYUP, 1isize << 29) } else { (WM_KEYDOWN, WM_KEYUP, 0) };
     let about = 1 | (unsafe { MapVirtualKeyW(key as u32, MAPVK_VK_TO_VSC) } as isize & 0xff) << 16 | (extra as isize) << 24 | with;
+    // A key that is held for long steers a game, which looks at the real keyboard or at the message alone.
+    let _free = (hold < REPEATS.0).then(|| Free::of(target)).flatten();
     post(target, down, key as usize, about)?;
     let began = Instant::now();
     let mut next = REPEATS.0;
@@ -789,8 +844,6 @@ fn chord(target: usize, keys: &[String], hold: Duration) -> Result<(), String> {
     let system = alt && !ctrl;
     let (down, up, with) = if system { (WM_SYSKEYDOWN, WM_SYSKEYUP, 1isize << 29) } else { (WM_KEYDOWN, WM_KEYUP, 0) };
     let about = |k: u16, extra: bool| 1 | scan(k) | (extra as isize) << 24 | with;
-    // Whether the program has taken everything that was sent to it so far.
-    let taken = || { let mut r = 0usize; unsafe { SendMessageTimeoutW(target as _, WM_NULL, 0, 0, SMTO_ABORTIFHUNG, 1000, &mut r); } };
     unsafe {
         let (me, it) = (GetCurrentThreadId(), GetWindowThreadProcessId(target as _, std::ptr::null_mut()));
         if me == it || AttachThreadInput(me, it, 1) == 0 { return Err("That program does not take keys together in a window of your own.".into()); }
@@ -802,14 +855,14 @@ fn chord(target: usize, keys: &[String], hold: Duration) -> Result<(), String> {
         for (m, _) in &mods { done = done.and_then(|_| post(target, down, *m as usize, about(*m, false))); }
         done = done.and_then(|_| post(target, down, key as usize, about(key, extra)));
         sleep(hold);
-        taken();
+        settle(target, mods.len() + 1);
         // It is let go whatever happened. If the key closed the window, that succeeded.
         let mut end = post(target, up, key as usize, about(key, extra) | 0xC000_0000);
         if done.is_ok() && end.is_err() && IsWindow(target as _) == 0 { end = Ok(()); }
-        taken();
+        settle(target, 2);
         SetKeyboardState(was.as_ptr());
         for (m, _) in mods.iter().rev() { let _ = post(target, if system { WM_SYSKEYUP } else { WM_KEYUP }, *m as usize, 1 | scan(*m) | 0xC000_0000); }
-        taken();
+        settle(target, mods.len());
         AttachThreadInput(me, it, 0);
         done.and(end)
     }
@@ -1002,6 +1055,60 @@ mod tests {
         let down: Vec<usize> = (0..256).filter(|k| now[*k] & 0x80 != 0).collect();
         assert_eq!(down, [VK_CONTROL as usize, VK_LCONTROL as usize]);
         assert_eq!(now[VK_CAPITAL as usize], 1, "what is switched on stays on");
+    }
+    /// The letters and keys that came, each with what the program found held at that moment.
+    static HELD: Mutex<Vec<(usize, Vec<u16>)>> = Mutex::new(Vec::new());
+    /// A window that writes them down. Told WM_APP it takes Shift, Ctrl and Alt for held, told the one after it, it is busy for a while.
+    fn holder() -> usize {
+        unsafe extern "system" fn note(w: HWND, m: u32, a: WPARAM, l: LPARAM) -> LRESULT {
+            const ALL: [u16; 3] = [VK_SHIFT, VK_CONTROL, VK_MENU];
+            if matches!(m, WM_CHAR | WM_KEYDOWN) && !ALL.contains(&(a as u16)) { HELD.lock().unwrap().push((a, ALL.into_iter().filter(|k| GetKeyState(*k as i32) < 0).collect())); }
+            if m == WM_APP { let mut s = [0u8; 256]; for k in ALL { s[k as usize] = 0x80; } SetKeyboardState(s.as_ptr()); return 0; }
+            if m == WM_APP + 1 { sleep(Duration::from_millis(300)); return 0; }
+            DefWindowProcW(w, m, a, l)
+        }
+        let (tell, told) = mpsc::channel();
+        std::thread::spawn(move || unsafe {
+            let name: Vec<u16> = "tephra held test\0".encode_utf16().collect();
+            let mut c: WNDCLASSW = std::mem::zeroed();
+            c.lpfnWndProc = Some(note);
+            c.lpszClassName = name.as_ptr();
+            RegisterClassW(&c);
+            let w = CreateWindowExW(WS_EX_NOACTIVATE, name.as_ptr(), name.as_ptr(), WS_POPUP, -3000, 100, 40, 30, std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null());
+            tell.send(w as usize).unwrap();
+            let mut m = std::mem::zeroed();
+            while GetMessageW(&mut m, std::ptr::null_mut(), 0, 0) > 0 { DispatchMessageW(&m); }
+        });
+        told.recv().unwrap()
+    }
+    fn held() -> Vec<(usize, Vec<u16>)> { sleep(Duration::from_millis(80)); std::mem::take(&mut *HELD.lock().unwrap()) }
+    /// A program that is started while the user holds Ctrl has it down in its own state, and never hears that they let go. Word then made no new
+    /// lines, and Ctrl+S with Shift is "Save as".
+    #[test]
+    fn a_key_that_stayed_down_in_a_program_changes_nothing_of_ours() {
+        let _turn = crate::windows_of_a_test();
+        let w = holder();
+        let stuck = || unsafe { SendMessageW(w as _, WM_APP, 0, 0); };
+        stuck();
+        text(w, "a\n", Duration::from_millis(1), &|| false).unwrap();
+        assert_eq!(held(), [(97, vec![]), (13, vec![])], "text");
+        stuck();
+        press(w, &["enter".into()], Duration::from_millis(5), &|| false).unwrap();
+        assert_eq!(held(), [(13, vec![])], "a key alone");
+        stuck();
+        press(w, &["ctrl".into(), "s".into()], Duration::from_millis(5), &|| false).unwrap();
+        assert_eq!(held(), [(83, vec![VK_CONTROL])], "a shortcut");
+    }
+    /// A program answers a question before it gets to the keys in its queue, and then the keys that belong to the shortcut were up again too early.
+    #[test]
+    fn a_busy_program_finds_the_keys_of_a_shortcut_down() {
+        let _turn = crate::windows_of_a_test();
+        let w = holder();
+        for _ in 0..3 {
+            post(w, WM_APP + 1, 0, 0).unwrap();
+            press(w, &["ctrl".into(), "shift".into(), "s".into()], Duration::from_millis(5), &|| false).unwrap();
+            assert_eq!(held(), [(83, vec![VK_SHIFT, VK_CONTROL])]);
+        }
     }
     /// As Excel does it: it takes the letter that belongs to a key out of the queue itself. If it is slow, the next one is a letter of ours.
     #[test]
@@ -1227,6 +1334,17 @@ mod tests {
     fn each_way_has_a_name_and_a_next() {
         for w in [Way::Plain, Way::Held, Way::Real] { assert_eq!(Way::named(w.name()), Some(w)); }
         assert_eq!((Way::Plain.next(), Way::Held.next(), Way::Real.next()), (Some(Way::Held), Some(Way::Real), None));
+    }
+    #[test]
+    fn a_plus_at_the_end_is_a_key() {
+        let k = |s: &str| keys_in(s).join(" ");
+        for (s, keys) in [("ctrl+s", "ctrl s"), ("Ctrl + Shift + S", "ctrl shift s"), ("enter", "enter"), ("+", "+"), ("plus", "+"), ("ctrl+-", "ctrl -"), ("ctrl+minus", "ctrl -"), ("", ""), ("ctrl+", "ctrl"), ("?", "?")] { assert_eq!(k(s), keys, "{s}"); }
+        for s in ["ctrl+shift++", "ctrl++", "ctrl + shift + +", "ctrl+plus"] {
+            let all = keys_in(s);
+            // On a keyboard that has it without Shift it stays what it is.
+            assert!(all.len() >= 2 && all[0] == "ctrl" && known(all.last().unwrap()) && !["ctrl", "shift"].contains(&all.last().unwrap().as_str()), "{s}: {all:?}");
+        }
+        assert!(keys_in("ctrl+shift+%").iter().all(|k| known(k)) && keys_in("ctrl+shift+%").len() == 3);
     }
     #[test]
     fn standalone_modifier_keys_and_win_guard() {

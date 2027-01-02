@@ -38,7 +38,7 @@ export function Group(p: { name: string; now?: string; children: JSX.Element }) 
   return (
     <section class="group-row" classList={{ open: open() }}>
       <h3><button aria-expanded={open()} onClick={() => setOpened((o) => (open() ? o.filter((x) => x !== p.name) : [...o, p.name]))}>
-        <b>{p.name}</b><Show when={p.now}><small>{p.now}</small></Show><Icon name="chevron-down" />
+        <span class="says"><b>{p.name}</b><Show when={p.now}><small>{p.now}</small></Show></span><Icon name="chevron-down" />
       </button></h3>
       <Show when={open()}><div class="inside">{p.children}</div></Show>
     </section>

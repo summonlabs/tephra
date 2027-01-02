@@ -62,6 +62,9 @@ export function Composer() {
   }
   const [files, setFiles] = createSignal<string[] | null>(null);
   const [at, setAt] = createSignal(0);
+  /** The list above the box is as high as there is room, and the keys scroll it along. */
+  const room = (e: HTMLElement) => queueMicrotask(() => { if (e.isConnected) e.style.setProperty("--room", `${e.parentElement!.getBoundingClientRect().top - e.closest("main")!.getBoundingClientRect().top - 14}px`); });
+  const go = (n: number) => { setAt(n); document.querySelector(".files-found .at")?.scrollIntoView({ block: "nearest" }); };
   let box!: HTMLTextAreaElement;
   let search = 0;
 
@@ -210,13 +213,13 @@ export function Composer() {
     const list = files(), found = slash();
     if (found.length) {
       const step = e.key === "ArrowDown" ? 1 : e.key === "ArrowUp" ? -1 : 0;
-      if (step) { e.preventDefault(); return void setAt((at() + step + found.length) % found.length); }
+      if (step) { e.preventDefault(); return void go((at() + step + found.length) % found.length); }
       if (e.key === "Escape") { e.preventDefault(); return void setShut(true); }
       if ((e.key === "Enter" && !e.shiftKey) || e.key === "Tab") { e.preventDefault(); return take(found[at()] ?? found[0]); }
     }
     if (list?.length) {
       const step = e.key === "ArrowDown" ? 1 : e.key === "ArrowUp" ? -1 : 0;
-      if (step) { e.preventDefault(); return void setAt((at() + step + list.length) % list.length); }
+      if (step) { e.preventDefault(); return void go((at() + step + list.length) % list.length); }
       if (e.key === "Enter" || e.key === "Tab") { e.preventDefault(); return pick(list[at()]); }
     }
     if (!e.shiftKey && !e.ctrlKey && !e.altKey && !speaking() && box.selectionStart === box.selectionEnd) {
@@ -262,7 +265,7 @@ export function Composer() {
   return (
     <div class="composer" classList={{ over: over() }}>
       <Show when={slash().length}>
-        <div class="files-found commands" role="listbox" aria-label="Commands">
+        <div ref={room} class="files-found commands" role="listbox" aria-label="Commands">
           <For each={slash()}>{(o, i) => (
             <div role="option" aria-selected={i() === at()} classList={{ at: i() === at() }} onPointerEnter={() => setAt(i())} onPointerDown={(e) => { e.preventDefault(); take(o); }}>
               <span>{o.title}</span><small>{o.hint}</small>
@@ -271,7 +274,7 @@ export function Composer() {
         </div>
       </Show>
       <Show when={files()}>
-        <div class="files-found" role="listbox" aria-label="Files">
+        <div ref={room} class="files-found" role="listbox" aria-label="Files">
           <For each={files()} fallback={<div class="dim">{mention()?.[1] ? "No matching files" : "Type part of a file name"}</div>}>{(path, i) => (
             <div role="option" aria-selected={i() === at()} classList={{ at: i() === at() }} onPointerEnter={() => setAt(i())} onPointerDown={(e) => { e.preventDefault(); pick(path); }}>
               <span>{fileName(path)}</span><small>{path}</small>

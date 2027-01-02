@@ -39,7 +39,7 @@ test("what was not undone is always said", () => {
 });
 test("a question names the files, or how many there are", () => {
   const some = told(report({ asks: [["C:\\a.txt", "meanwhile"], ["C:\\b.txt", "meanwhile"]] }));
-  assert.ok(some.line.includes("A.txt and b.txt changed while a command ran") || some.line.includes("a.txt and b.txt changed while a command ran"), some.line);
+  assert.ok(some.line.includes("A.txt and b.txt changed while a command was running") || some.line.includes("a.txt and b.txt changed while a command was running"), some.line);
   const many = told(report({ asks: Array.from({ length: 50 }, (_, n) => [`C:\\${n}.txt`, "meanwhile"]) }));
   assert.ok(many.line.includes("50 files, such as 0.txt, 1.txt, 2.txt") && !many.line.includes("more"), many.line);
   assert.ok(many.full.includes("and 10 more, which the user sees under the request"));

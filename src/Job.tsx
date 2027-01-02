@@ -1,9 +1,10 @@
 // The list of a long job under the last message, and what can be done with it once the work has stopped.
 import { For, Show } from "solid-js";
 import { Button } from "@opencode/ui/button";
-import { dropJob, notNow, takeUp } from "./jobs";
+import { doWish, dropJob, dropWish, notNow, takeUp } from "./jobs";
 import { doneIn, isOpen } from "./plan";
 import { current, state } from "./store";
+import { isReminder } from "./wish";
 
 export function Job(p: { live: boolean }) {
   const plan = () => current()?.plan ?? [];
@@ -21,6 +22,25 @@ export function Job(p: { live: boolean }) {
           </span>
         </div>
       </Show>
+    </Show>
+  );
+}
+
+/** What the user wanted later, once nothing is under way or waiting to be. Nothing here happens by itself. */
+export function Wishes(p: { live: boolean }) {
+  return (
+    <Show when={!p.live && !current()?.goesOn && !current()?.queue.length}>
+      <For each={current()?.wishes}>{(w) => (
+        <div class="went-back wish" role="status">
+          <span>You wanted this later: <q>{w}</q></span>
+          <span class="sure">
+            <Show when={!isReminder(w)} fallback={<Button size="small" title="Takes this reminder away" onClick={() => dropWish(w)}>Got it</Button>}>
+              <Button size="small" variant="contrast" disabled={state.phase !== "ready"} title="Sends this to the model now" onClick={() => doWish(w)}>Do it now</Button>
+              <Button size="small" title="Takes this away. Nothing is done" onClick={() => dropWish(w)}>Forget it</Button>
+            </Show>
+          </span>
+        </div>
+      )}</For>
     </Show>
   );
 }

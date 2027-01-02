@@ -1,35 +1,44 @@
 //! Reads answers aloud with a voice of its own, on the processor of this PC: Phonon (gradium-ai/xn-ptts), English. The window plays the sound.
-//! A voice is one small file. Tephra brings five, and the user may add others.
+//! A voice is one small file. The first five of voices.json come with the model, the others when the user presses them, and the user may add
+//! files of their own.
 
 use crate::{engines::download, voice::voice_dir};
 use ptts::{checkpoint::{Checkpoint, ResolveOptions}, preprocess::Lang, synth::{DeviceKind, Quant, SpeechOptions, Synth}};
 use serde::Serialize;
-use sha2::Sha256;
-use std::{fs, path::{Path, PathBuf}, sync::{atomic::{AtomicU64, Ordering}, Arc, Mutex}, time::{Duration, Instant}};
+use sha2::{Digest, Sha256};
+use std::{collections::HashMap, fs, path::{Path, PathBuf}, sync::{atomic::{AtomicU64, Ordering}, Arc, Mutex, Once, OnceLock}, time::{Duration, Instant, SystemTime}};
 use tauri::{ipc::{Channel, InvokeResponseBody}, AppHandle};
 
 const MODEL: &str = "https://huggingface.co/gradium/phonon-31m-en/resolve/a924866d9e6e2ad91fc3c797d3ef28587f021026/";
 const VOICES: &str = "https://huggingface.co/gradium/phonon-voices/resolve/6eb682034a8b7ddf8b0cc14664975b93f1bcb403/voices/";
-/// The name here, where it comes from, and its checksum. The large one is last, so that little is lost if the connection breaks early.
-const FILES: [(&str, &str, &str, &str); 8] = [
-    ("config.json", MODEL, "config.json", "b5d0f88353638370d94035b7d73d7d6577c0554d78f8d7ecfd40490aae39ae85"),
-    ("tokenizer.json", MODEL, "tokenizer.json", "691a00068fa7b989f2f3e5ae5daa2d1a5bb319f2d5360deafcfb19a8bb6e7936"),
-    ("voices/Imogen.safetensors", VOICES, "gDT1nz7Ie36ZhL-C.safetensors", "1980ab3c35fa98a25b5f3b5e643fd852e14ca8a12a4a26b06aaf1abf2a8c68b1"),
-    ("voices/Easton.safetensors", VOICES, "LMDIYE0Oa377Qh6Z.safetensors", "45c582673cb20edb04ddcca2b5a8865ddfb0a82599efadb269021e87d20fbdd4"),
-    ("voices/Zoey.safetensors", VOICES, "NbpkqMVS3CJeq2j8.safetensors", "97c7f8c253413574406ab80dd23f49c3ebb2517163b00a9bf86b9c4cf43e7e23"),
-    ("voices/Toby.safetensors", VOICES, "dME3IWyZBvmh1n1q.safetensors", "09ab315c7f4b72b4d71e66cb756184cedfb1f14d222d096e115bf95bfe7b29dc"),
-    ("voices/Edwin.safetensors", VOICES, "zUCxzrOrugTSis03.safetensors", "ff1d0735b8b45710462b1d1f846da040f970c6eb62c7c2f36dbfb8e5bde74f1e"),
-    ("model.q8.gguf", MODEL, "model.q8.gguf", "a7d9aad2cd6dc66473f24a08bc6d2939030ef4d751ef82349361fbef3272dbae"),
+/// The model: the name here and there, and the checksum. The large one is last, so that little is lost if the connection breaks early.
+const FILES: [(&str, &str); 3] = [
+    ("config.json", "b5d0f88353638370d94035b7d73d7d6577c0554d78f8d7ecfd40490aae39ae85"),
+    ("tokenizer.json", "691a00068fa7b989f2f3e5ae5daa2d1a5bb319f2d5360deafcfb19a8bb6e7936"),
+    ("model.q8.gguf", "a7d9aad2cd6dc66473f24a08bc6d2939030ef4d751ef82349361fbef3272dbae"),
 ];
+/// A voice that Tephra knows. voices.json is the only list of them, in the order in which they are shown. The page gets it from here.
+#[derive(serde::Deserialize)]
+struct Known { name: String, file: String, sha256: String, who: String }
+/// So many of them are recommended, and come with the model.
+const FIRST: usize = 5;
+fn known() -> &'static [Known] {
+    static ALL: OnceLock<Vec<Known>> = OnceLock::new();
+    ALL.get_or_init(|| serde_json::from_str(include_str!("voices.json")).expect("voices.json"))
+}
 /// The model and its voices are forgotten after so long without a word.
 const IDLE: Duration = Duration::from_secs(300);
 /// A voice file is 250 KB. Anything much larger is something else.
 const LARGEST: u64 = 2_000_000;
 
+/// A voice that is on this PC, by the name of its file.
 #[derive(Serialize)]
 pub struct Talker { name: String, own: bool }
+/// One of voices.json, and the name of its file if it is here.
 #[derive(Serialize)]
-pub struct TalkInfo { ready: bool, voices: Vec<Talker>, new: Vec<&'static str> }
+pub struct Listed { name: &'static str, who: &'static str, first: bool, voice: Option<String> }
+#[derive(Serialize)]
+pub struct TalkInfo { ready: bool, voices: Vec<Talker>, list: Vec<Listed> }
 
 struct Loaded { synth: Arc<Synth>, used: Instant }
 static LOADED: Mutex<Option<Loaded>> = Mutex::new(None);
@@ -37,20 +46,63 @@ static LOADED: Mutex<Option<Loaded>> = Mutex::new(None);
 static TURN: AtomicU64 = AtomicU64::new(0);
 
 fn dir(app: &AppHandle) -> Result<PathBuf, String> { Ok(voice_dir(app)?.join("talk")) }
-fn brought(name: &str) -> bool { FILES.iter().any(|f| f.0.strip_prefix("voices/").and_then(|f| f.strip_suffix(".safetensors")) == Some(name)) }
 
-fn info(dir: &Path) -> TalkInfo {
-    let mut voices: Vec<Talker> = fs::read_dir(dir.join("voices")).into_iter().flatten().flatten().filter_map(|e| {
-        let p = e.path();
-        (p.extension()? == "safetensors").then(|| p.file_stem().map(|s| s.to_string_lossy().into_owned())).flatten()
-    }).map(|name| Talker { own: !brought(&name), name }).collect();
-    // Who fetched them before a voice was added here goes on with the ones they have, and is offered the new one.
-    let ready = !voices.is_empty() && FILES.iter().filter(|f| !f.0.starts_with("voices/")).all(|f| dir.join(f.0).is_file());
-    let new = FILES.iter().filter(|f| ready && !dir.join(f.0).is_file()).filter_map(|f| f.0.strip_prefix("voices/")?.strip_suffix(".safetensors")).collect();
-    // Tephra's own in their order, then the user's own by name.
-    let place = |t: &Talker| FILES.iter().position(|f| f.0.contains(&format!("/{}.", t.name))).filter(|_| !t.own).unwrap_or(FILES.len());
-    voices.sort_by(|a, b| place(a).cmp(&place(b)).then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase())));
-    TalkInfo { ready, voices, new }
+/// The checksum of a file, which is worked out again only when the file is another one.
+fn sum(path: &Path) -> Option<String> {
+    static KNOWN: Mutex<Option<HashMap<PathBuf, (u64, SystemTime, String)>>> = Mutex::new(None);
+    let about = fs::metadata(path).ok().filter(|m| m.len() <= LARGEST)?;
+    let (long, at) = (about.len(), about.modified().ok()?);
+    let mut all = KNOWN.lock().unwrap_or_else(|e| e.into_inner());
+    let all = all.get_or_insert_default();
+    if let Some((_, _, sum)) = all.get(path).filter(|k| (k.0, k.1) == (long, at)) { return Some(sum.clone()); }
+    let sum = hex(&Sha256::digest(fs::read(path).ok()?));
+    all.insert(path.into(), (long, at, sum.clone()));
+    Some(sum)
+}
+fn hex(b: &[u8]) -> String { b.iter().map(|x| format!("{x:02x}")).collect() }
+
+/// Which file each of these voices is, and the files that are the user's own. The name alone does not tell: the user may have added a Freya
+/// before Tephra had one. So a voice is what it is by its checksum, and where its name is taken its file is called "Freya 2".
+fn sorted(dir: &Path, list: &[Known]) -> (Vec<Option<String>>, Vec<String>) {
+    let (mut here, mut own) = (vec![None; list.len()], vec![]);
+    for path in fs::read_dir(dir.join("voices")).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x == "safetensors")) {
+        let Some(name) = path.file_stem().map(|s| s.to_string_lossy().into_owned()) else { continue };
+        let called = |k: &Known| name.strip_prefix(&k.name).is_some_and(|rest| rest.is_empty() || rest.strip_prefix(' ').is_some_and(|n| n.parse::<u32>().is_ok()));
+        match list.iter().position(|k| called(k) && sum(&path).is_some_and(|s| s == k.sha256)) { Some(n) if here[n].is_none() => here[n] = Some(name), _ => own.push(name) }
+    }
+    own.sort_by_key(|n| n.to_lowercase());
+    (here, own)
+}
+fn info(dir: &Path, list: &'static [Known]) -> TalkInfo {
+    let (here, own) = sorted(dir, list);
+    // Who fetched them before others were added here goes on with the ones they have.
+    let voices: Vec<Talker> = here.iter().flatten().map(|n| Talker { name: n.clone(), own: false }).chain(own.into_iter().map(|name| Talker { name, own: true })).collect();
+    let ready = !voices.is_empty() && FILES.iter().all(|f| dir.join(f.0).is_file());
+    TalkInfo { ready, voices, list: list.iter().zip(here).enumerate().map(|(n, (k, voice))| Listed { name: &k.name, who: &k.who, first: n < FIRST, voice }).collect() }
+}
+
+/// Fetches a file under a name that nobody else uses, and lets it stand only if it is the right one.
+fn bring(dir: &Path, url: &str, want: &str, progress: &Channel<[u64; 2]>) -> Result<PathBuf, String> {
+    static PARTS: AtomicU64 = AtomicU64::new(0);
+    let part = dir.join(format!("part-{}", PARTS.fetch_add(1, Ordering::Relaxed)));
+    let got = download::<Sha256>(url, &part, progress).and_then(|sum| if hex(&sum) == want { Ok(()) } else { Err("the download was damaged, so it was thrown away".into()) });
+    if got.is_err() { let _ = fs::remove_file(&part); }
+    got.map(|_| part)
+}
+/// Fetches one voice, if it is not here, and tells the name of its file. Two at once do not get in each other's way.
+fn bring_voice(dir: &Path, from: &str, list: &[Known], n: usize, progress: &Channel<[u64; 2]>) -> Result<String, String> {
+    static STORE: Mutex<()> = Mutex::new(());
+    let here = || sorted(dir, list).0[n].clone();
+    if let Some(name) = here() { return Ok(name); }
+    let voices = dir.join("voices");
+    fs::create_dir_all(&voices).map_err(|e| e.to_string())?;
+    let part = bring(dir, &format!("{from}{}", list[n].file), &list[n].sha256, progress)?;
+    let _one = STORE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(name) = here() { let _ = fs::remove_file(part); return Ok(name); }
+    let file = |name: &str| voices.join(format!("{name}.safetensors"));
+    let name = free(&list[n].name, |n| file(n).exists());
+    fs::rename(&part, file(&name)).map_err(|e| { let _ = fs::remove_file(&part); e.to_string() })?;
+    Ok(name)
 }
 
 /// Whether these bytes are a voice of this model: one table of the right size with plain numbers in it.
@@ -70,8 +122,9 @@ fn named(path: &Path, taken: impl Fn(&str) -> bool) -> String {
     let plain: String = path.file_stem().unwrap_or_default().to_string_lossy().chars().map(|c| if c.is_alphanumeric() || " -_'".contains(c) { c } else { ' ' }).collect();
     let words = plain.split_whitespace().collect::<Vec<_>>().join(" ");
     let first: String = if words.is_empty() { "My voice".into() } else { words.chars().take(40).collect::<String>().trim().into() };
-    (1..).map(|n| if n == 1 { first.clone() } else { format!("{first} {n}") }).find(|n| !taken(n)).unwrap_or(first)
+    free(&first, taken)
 }
+fn free(first: &str, taken: impl Fn(&str) -> bool) -> String { (1..).map(|n| if n == 1 { first.to_string() } else { format!("{first} {n}") }).find(|n| !taken(n)).unwrap_or_default() }
 
 fn forget() { *LOADED.lock().unwrap_or_else(|e| e.into_inner()) = None; }
 fn synth(dir: &Path) -> Result<Arc<Synth>, String> {
@@ -83,7 +136,7 @@ fn synth(dir: &Path) -> Result<Arc<Synth>, String> {
     let _ = rayon::ThreadPoolBuilder::new().num_threads(4).thread_name(|n| format!("voice {n}")).build_global();
     let c = Checkpoint::resolve(dir, ResolveOptions { quant: Quant::Q80, weights: None }).map_err(bad)?;
     let mut synth = c.builder(Lang::En).device(DeviceKind::Cpu).build().map_err(bad)?;
-    for v in info(dir).voices { if let Err(e) = synth.add_voice_file(&v.name, &dir.join("voices").join(format!("{}.safetensors", v.name))) { eprintln!("voice {}: {e}", v.name); } }
+    for v in info(dir, known()).voices { if let Err(e) = synth.add_voice_file(&v.name, &dir.join("voices").join(format!("{}.safetensors", v.name))) { eprintln!("voice {}: {e}", v.name); } }
     let synth = Arc::new(synth);
     *held = Some(Loaded { synth: synth.clone(), used: Instant::now() });
     std::thread::spawn(|| loop {
@@ -144,34 +197,51 @@ fn sentences(text: &str) -> Vec<String> {
 }
 
 #[tauri::command(async)]
-pub fn talk_info(app: AppHandle) -> Result<TalkInfo, String> { Ok(info(&dir(&app)?)) }
+pub fn talk_info(app: AppHandle) -> Result<TalkInfo, String> {
+    static SWEPT: Once = Once::new();
+    let dir = dir(&app)?;
+    // What was half fetched when Tephra was closed. The page asks for this first, so nothing is on its way yet.
+    SWEPT.call_once(|| for e in fs::read_dir(&dir).into_iter().flatten().flatten() { if e.file_name().to_string_lossy().starts_with("part") { let _ = fs::remove_file(e.path()); } });
+    Ok(info(&dir, known()))
+}
 
+/// The model with the recommended voices, which is needed once.
 #[tauri::command(async)]
 pub fn talk_get(app: AppHandle, progress: Channel<[u64; 2]>) -> Result<TalkInfo, String> {
     let dir = dir(&app)?;
     fs::create_dir_all(dir.join("voices")).map_err(|e| e.to_string())?;
-    for (name, from, there, want) in FILES {
+    for n in 0..FIRST { bring_voice(&dir, VOICES, known(), n, &progress)?; }
+    for (name, want) in FILES {
         let file = dir.join(name);
-        if file.is_file() { continue; }
-        let part = dir.join("part");
-        let got = download::<Sha256>(&format!("{from}{there}"), &part, &progress).and_then(|sum| {
-            if sum.iter().map(|x| format!("{x:02x}")).collect::<String>() != want { return Err("the download was damaged, so it was thrown away".into()); }
-            fs::rename(&part, &file).map_err(|e| e.to_string())
-        });
-        if got.is_err() { let _ = fs::remove_file(&part); got?; }
+        if !file.is_file() { fs::rename(bring(&dir, &format!("{MODEL}{name}"), want, &progress)?, &file).map_err(|e| e.to_string())?; }
     }
     forget();
-    Ok(info(&dir))
+    Ok(info(&dir, known()))
 }
 
-/// Takes the model and its voices off the disk. The user's own stay.
+/// One voice of the list, for listening to it or choosing it. Tells the name of its file, and how things stand now.
+#[tauri::command(async)]
+pub fn talk_fetch(app: AppHandle, name: String) -> Result<(String, TalkInfo), String> {
+    let dir = dir(&app)?;
+    let n = known().iter().position(|k| k.name == name).ok_or("There is no such voice.")?;
+    let voice = bring_voice(&dir, VOICES, known(), n, &Channel::new(|_| Ok(())))?;
+    // The model that is loaded learns it, as loading it again would take a second. While it speaks it cannot, and is loaded again then.
+    let mut held = LOADED.lock().unwrap_or_else(|e| e.into_inner());
+    let learnt = held.as_mut().is_none_or(|l| Arc::get_mut(&mut l.synth).is_some_and(|s| s.add_voice_file(&voice, &dir.join("voices").join(format!("{voice}.safetensors"))).is_ok()));
+    if !learnt { *held = None; }
+    drop(held);
+    Ok((voice, info(&dir, known())))
+}
+
+/// Takes the model and all voices that were fetched off the disk. The user's own stay.
 #[tauri::command(async)]
 pub fn talk_remove(app: AppHandle) -> Result<TalkInfo, String> {
     let dir = dir(&app)?;
     TURN.fetch_add(1, Ordering::Relaxed);
     forget();
-    for (name, ..) in FILES { match fs::remove_file(dir.join(name)) { Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.to_string()), _ => {} } }
-    Ok(info(&dir))
+    let voices = sorted(&dir, known()).0.into_iter().flatten().map(|n| format!("voices/{n}.safetensors"));
+    for name in voices.chain(FILES.iter().map(|f| f.0.to_string())) { match fs::remove_file(dir.join(name)) { Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.to_string()), _ => {} } }
+    Ok(info(&dir, known()))
 }
 
 #[tauri::command(async)]
@@ -182,7 +252,7 @@ pub fn talk_add(app: AppHandle, path: PathBuf) -> Result<String, String> {
     if !fits(&b) { return Err(OTHER.into()); }
     let voices = dir(&app)?.join("voices");
     fs::create_dir_all(&voices).map_err(|e| e.to_string())?;
-    let name = named(&path, |n| brought(n) || voices.join(format!("{n}.safetensors")).exists());
+    let name = named(&path, |n| known().iter().any(|k| k.name.eq_ignore_ascii_case(n)) || voices.join(format!("{n}.safetensors")).exists());
     fs::write(voices.join(format!("{name}.safetensors")), b).map_err(|e| e.to_string())?;
     forget();
     Ok(name)
@@ -192,10 +262,10 @@ pub fn talk_add(app: AppHandle, path: PathBuf) -> Result<String, String> {
 #[tauri::command(async)]
 pub fn talk_drop(app: AppHandle, name: String) -> Result<TalkInfo, String> {
     let dir = dir(&app)?;
-    if !info(&dir).voices.iter().any(|v| v.own && v.name == name) { return Err("There is no such voice.".into()); }
+    if !sorted(&dir, known()).1.contains(&name) { return Err("There is no such voice.".into()); }
     fs::remove_file(dir.join("voices").join(format!("{name}.safetensors"))).map_err(|e| e.to_string())?;
     forget();
-    Ok(info(&dir))
+    Ok(info(&dir, known()))
 }
 
 /// Says this, and nothing that was begun before. Ends when all of the sound is made, which is long before it is played.
@@ -210,7 +280,7 @@ pub fn talk_hush() { TURN.fetch_add(1, Ordering::Relaxed); }
 #[tauri::command(async)]
 pub fn talk_warm(app: AppHandle, voice: String) -> Result<(), String> {
     let (dir, turn) = (dir(&app)?, TURN.load(Ordering::Relaxed));
-    if info(&dir).ready { speak(&dir, "Yes.", &voice, turn, |_| false) } else { Ok(()) }
+    if info(&dir, known()).ready { speak(&dir, "Yes.", &voice, turn, |_| false) } else { Ok(()) }
 }
 
 #[cfg(test)]
@@ -223,21 +293,91 @@ mod tests {
         for _ in 0..numbers { b.extend(x.to_le_bytes()); }
         b
     }
+    /// A folder of its own, and a list of six made-up voices whose files say their name.
+    fn made_up(what: &str) -> (PathBuf, &'static [Known]) {
+        let d = std::env::temp_dir().join(format!("tephra-voices-{what}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(d.join("voices")).unwrap();
+        for f in FILES { fs::write(d.join(f.0), b"x").unwrap(); }
+        let list = ["Ann", "Ben", "Cleo", "Dan", "Eve", "Freya"].map(|n| Known { name: n.into(), file: format!("{n}.bin"), sha256: hex(&Sha256::digest(n)), who: "British woman".into() });
+        (d, Vec::from(list).leak())
+    }
+    fn files(d: &Path) -> Vec<String> {
+        let mut all: Vec<String> = [d.to_path_buf(), d.join("voices")].iter().flat_map(|d| fs::read_dir(d).unwrap().flatten()).filter(|e| e.path().is_file()).map(|e| e.file_name().to_string_lossy().into_owned()).filter(|n| !FILES.iter().any(|f| f.0 == n)).collect();
+        all.sort();
+        all
+    }
+    #[test]
+    fn the_list_has_25_voices_and_each_only_once() {
+        let all = known();
+        assert_eq!(all.len(), 25);
+        for (n, k) in all.iter().enumerate() {
+            assert!(k.sha256.len() == 64 && k.file.ends_with(".safetensors") && k.who.contains(' '), "{}", k.name);
+            assert!(all[..n].iter().all(|o| o.name != k.name && o.file != k.file && o.sha256 != k.sha256), "{}", k.name);
+        }
+    }
     #[test]
     fn a_voice_added_later_does_not_take_the_others_away() {
-        let d = std::env::temp_dir().join(format!("tephra-voices-{}", std::process::id()));
-        fs::create_dir_all(d.join("voices")).unwrap();
-        for f in FILES.iter().filter(|f| !f.0.contains("Edwin")) { fs::write(d.join(f.0), b"x").unwrap(); }
-        let i = info(&d);
-        let (ready, voices, new) = (i.ready, i.voices.len(), i.new);
-        fs::write(d.join("voices/Edwin.safetensors"), b"x").unwrap();
-        let all = info(&d);
+        let (d, list) = made_up("later");
+        for k in &list[..4] { fs::write(d.join(format!("voices/{}.safetensors", k.name)), &k.name).unwrap(); }
+        let i = info(&d, list);
         fs::remove_file(d.join("model.q8.gguf")).unwrap();
-        let none = info(&d);
+        let none = info(&d, list);
         fs::remove_dir_all(&d).unwrap();
-        assert_eq!((ready, voices, new), (true, 4, vec!["Edwin"]));
-        assert!(all.ready && all.new.is_empty() && all.voices.last().is_some_and(|v| v.name == "Edwin" && !v.own));
-        assert!(!none.ready && none.new.is_empty());
+        assert!(i.ready && i.voices.len() == 4 && i.voices.iter().all(|v| !v.own));
+        assert_eq!(i.list.iter().map(|l| (l.voice.is_some(), l.first)).collect::<Vec<_>>(), [(true, true), (true, true), (true, true), (true, true), (false, true), (false, false)]);
+        assert!(!none.ready && none.voices.len() == 4);
+    }
+    #[test]
+    fn a_file_of_the_user_that_is_called_like_a_voice_of_the_list_stays_theirs() {
+        let (d, list) = made_up("same-name");
+        fs::write(d.join("voices/Freya.safetensors"), b"my own Freya").unwrap();
+        let from = serve(vec![("/Freya.bin", b"Freya".to_vec(), 5)]);
+        let before = sorted(&d, list);
+        let name = bring_voice(&d, &from, list, 5, &Channel::new(|_| Ok(()))).unwrap();
+        let (here, own) = sorted(&d, list);
+        let mine = fs::read(d.join("voices/Freya.safetensors")).unwrap();
+        fs::remove_dir_all(&d).unwrap();
+        assert_eq!((before.0[5].clone(), before.1), (None, vec!["Freya".to_string()]));
+        assert_eq!((name.as_str(), here[5].as_deref(), own, mine.as_slice()), ("Freya 2", Some("Freya 2"), vec!["Freya".to_string()], b"my own Freya".as_slice()));
+    }
+    /// Answers each address once or more, with so many bytes announced. Any other is "not found".
+    fn serve(pages: Vec<(&'static str, Vec<u8>, usize)>) -> String {
+        use std::io::{Read, Write};
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let at = format!("http://{}/", l.local_addr().unwrap());
+        std::thread::spawn(move || for s in l.incoming().flatten() {
+            let (mut s, mut b) = (s, [0u8; 2048]);
+            let n = s.read(&mut b).unwrap_or(0);
+            let asked = String::from_utf8_lossy(&b[..n]).split(' ').nth(1).unwrap_or("").to_string();
+            let _ = match pages.iter().find(|p| p.0 == asked) {
+                Some((_, body, long)) => s.write_all(format!("HTTP/1.1 200 OK\r\ncontent-length: {long}\r\nconnection: close\r\n\r\n").as_bytes()).and_then(|_| s.write_all(body)),
+                None => s.write_all(b"HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"),
+            };
+        });
+        at
+    }
+    #[test]
+    fn a_voice_is_fetched_whole_or_not_at_all() {
+        let (d, list) = made_up("fetch");
+        let none = Channel::new(|_| Ok(()));
+        let good = serve(vec![("/Ann.bin", b"Ann".to_vec(), 3), ("/Ben.bin", b"Bad".to_vec(), 3), ("/Cleo.bin", b"Cl".to_vec(), 4)]);
+        let damaged = bring_voice(&d, &good, list, 1, &none).unwrap_err();
+        let broken = bring_voice(&d, &good, list, 2, &none).unwrap_err();
+        let missing = bring_voice(&d, &good, list, 3, &none).unwrap_err();
+        // Nobody answers there.
+        let closed = "http://127.0.0.1:1/".to_string();
+        let nobody = bring_voice(&d, &closed, list, 0, &none).unwrap_err();
+        let left = files(&d);
+        // The same once more, twice at the same time, and then without asking anybody.
+        let both: Vec<_> = std::thread::scope(|s| [0, 1].map(|_| s.spawn(|| bring_voice(&d, &good, list, 0, &Channel::new(|_| Ok(()))))).map(|t| t.join().unwrap()).into());
+        let again = bring_voice(&d, &closed, list, 0, &none);
+        let now = files(&d);
+        fs::remove_dir_all(&d).unwrap();
+        assert!(damaged.contains("damaged") && broken.contains("stopped") && missing.contains("404") && nobody.contains("failed"), "{damaged} | {broken} | {missing} | {nobody}");
+        assert!(left.is_empty(), "{left:?}");
+        assert_eq!((both, again), (vec![Ok("Ann".to_string()), Ok("Ann".to_string())], Ok("Ann".to_string())));
+        assert_eq!(now, ["Ann.safetensors"]);
     }
     #[test]
     fn it_reads_sentence_by_sentence() {
@@ -273,14 +413,33 @@ mod tests {
         assert_eq!(named(Path::new("C:/x/..&a%b.safetensors"), |_| false), "a b");
         assert_eq!(named(Path::new("C:/x/Imogen.safetensors"), |n| n == "Imogen"), "Imogen 2");
         assert_eq!(named(Path::new("C:/x/%%.safetensors"), |_| false), "My voice");
-        assert!(brought("Imogen") && !brought("Imogen 2") && !brought("config"));
+        assert!(known().iter().any(|k| k.name == "Imogen") && !known().iter().any(|k| k.name == "Imogen 2"));
+    }
+    /// With the real files and the internet: TALK names a folder with the model, which gets all voices. HALF is 0 or 1.
+    #[test]
+    #[ignore]
+    fn every_voice_of_the_list_is_fetched_and_speaks() {
+        let (dir, half) = (PathBuf::from(std::env::var("TALK").unwrap()), std::env::var("HALF").unwrap().parse::<usize>().unwrap());
+        let mut wrong = vec![];
+        for (n, k) in known().iter().enumerate().filter(|(n, _)| n % 2 == half) {
+            let t = Instant::now();
+            let name = match bring_voice(&dir, VOICES, known(), n, &Channel::new(|_| Ok(()))) { Ok(name) => name, Err(e) => { wrong.push(format!("{}: {e}", k.name)); continue; } };
+            let fetched = t.elapsed();
+            forget();
+            let (turn, mut long, mut loud) = (TURN.fetch_add(1, Ordering::Relaxed) + 1, 0, 0i16);
+            let said = speak(&dir, "Hot mantle rises, cools as it reaches the top, sinks back down, and heats up again. 2. Partial melting.", &name, turn, |b| { long += b.len() / 2; loud = b.chunks_exact(2).map(|x| i16::from_le_bytes([x[0], x[1]]).saturating_abs()).max().unwrap_or(0).max(loud); true });
+            let secs = long as f32 / 24000.0;
+            println!("VOICE {name}: fetched in {fetched:.1?}, {secs:.1} s, loudest {loud}");
+            if said.is_err() || !(5.5..12.0).contains(&secs) || loud < 3000 { wrong.push(format!("{name}: {said:?} {secs:.1} s, loudest {loud}")); }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
     }
     /// With the real files: TALK names their folder.
     #[test]
     #[ignore]
     fn it_speaks_and_stops() {
         let dir = PathBuf::from(std::env::var("TALK").unwrap());
-        let i = info(&dir);
+        let i = info(&dir, known());
         assert_eq!((i.ready, i.voices.iter().filter(|v| !v.own).map(|v| v.name.as_str()).collect::<Vec<_>>()), (true, vec!["Imogen", "Easton", "Zoey", "Toby", "Edwin"]));
         for v in ["Imogen", "Easton", "Zoey", "Toby", "Edwin", "Imogen"] {
             let (t, mut first, mut n) = (Instant::now(), None, 0);
