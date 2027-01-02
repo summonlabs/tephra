@@ -89,6 +89,12 @@ export function halted(heard: string, said: string): string {
 /** An address as it is said: the name of the site. */
 const site = (url: string) => url.replace(/^(?:https?:\/\/)?(?:www\.)?([^/\s?#:]+).*$/i, "$1");
 
+/** Of what the model says between two steps only what is done by then. "Opening Settings", "First I'll focus that field" and the like are its way
+ *  of working, and made the voice too long (the user, 2027-01-01). */
+export const outcome = (text: string) => text.replace(/\s+/g, " ").split(/(?<=[.!?])\s+|\s+[—–]\s+/)
+  .filter((s) => s.length < 160 && (/^\W*(?:done|sent|saved|deleted|finished|written|stopped)\b/i.test(s) || /\b(?:is|are) (?:now|done|set|ready|finished|complete)\b/i.test(s)) && !/\b(?:i'll|i will|let me|i'm going|next|first|before|once|until|if)\b/i.test(s.replace(/’/g, "'")))
+  .map((s) => (/[.!?]$/.test(s) ? s : `${s}.`)).join(" ");
+
 /** An answer as it is read aloud: without marks, code and tables, links and files by their names. All of it is read, as the user can stop it
  *  with a word: cut after 320 letters, a talk about a sheet ended with its title. Only something endless is cut. */
 export function aloud(text: string, most = 6000): string {

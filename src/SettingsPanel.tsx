@@ -335,7 +335,7 @@ function Voice() {
         </Show>
         <Show when={wake.problem}><p class="error">{wake.problem}</p></Show>
         <Show when={SPEAKS}>
-          <Toggle name="Talk back" hint="Hands-free, reads all answers aloud. It waits while you talk. Say “stop” to end it." on={settings.speak.on} set={(v) => { change("speak", "on", v); if (v) say("I will read my answers to you like this."); else hush(); }} />
+          <Toggle name="Talk back" hint="Hands-free, reads the answers aloud, without the steps in between. It stops as soon as you talk." on={settings.speak.on} set={(v) => { change("speak", "on", v); if (v) say("I will read my answers to you like this."); else hush(); }} />
           <Show when={settings.speak.on}><Voices /></Show>
         </Show>
         <Show when={error()}><p class="error">{error()}</p></Show>

@@ -53,6 +53,29 @@ pub fn answers(window: usize) -> bool {
     SILENT.store(if does { 0 } else { window }, Ordering::Relaxed);
     does
 }
+/// The first part of a window that holds a point, such as the ribbon of Excel without its sheet, or the window itself.
+pub fn part_at(window: usize, x: i32, y: i32) -> usize { match inner(window, x, y) { 0 => window, part => part } }
+/// Waits until a program that was started a moment ago has nothing more to do, 10 seconds at most. LibreOffice takes keys while it still loads,
+/// but works on them and shows them seconds later. A model then types all of it again.
+pub fn started(window: usize) {
+    use windows_sys::Win32::{Foundation::{CloseHandle, FILETIME}, System::{SystemInformation::GetSystemTimeAsFileTime, Threading::{GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION}}};
+    let mut id = 0;
+    unsafe { GetWindowThreadProcessId(window as _, &mut id) };
+    let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, id) };
+    if process.is_null() { return; }
+    let all = |f: FILETIME| (f.dwHighDateTime as u64) << 32 | f.dwLowDateTime as u64;
+    // When it began, and how long it has worked, in parts of 100 nanoseconds.
+    let times = || unsafe { let mut t: [FILETIME; 4] = std::mem::zeroed(); let [a, b, c, d] = &mut t; if GetProcessTimes(process, a, b, c, d) == 0 { (0, 0) } else { (all(t[0]), all(t[2]) + all(t[3])) } };
+    let now = || unsafe { let mut f: FILETIME = std::mem::zeroed(); GetSystemTimeAsFileTime(&mut f); all(f) };
+    let (began, mut calm, (born, mut worked)) = (Instant::now(), 0, times());
+    while calm < 3 && began.elapsed() < Duration::from_secs(10) && now().saturating_sub(born) < 30 * 10_000_000 {
+        sleep(Duration::from_millis(250));
+        let more = times().1;
+        calm = if more.saturating_sub(worked) < 400_000 { calm + 1 } else { 0 };
+        worked = more;
+    }
+    unsafe { CloseHandle(process); }
+}
 /// What a window shows, also behind others, as rows of blue, green, red and nothing, with its width and height on the screen.
 /// A minimized window shows nothing.
 pub fn picture(window: usize) -> Result<(Vec<u8>, i32, i32), String> {
@@ -702,9 +725,19 @@ pub fn text(target: usize, words: &str, gap: Duration, enough: &dyn Fn() -> bool
         return Ok(None);
     }
     let mut free = Free::of(target);
+    // A table as one text: a tab goes to the next cell and a new line to the next row, as when it is pasted. As letters both were lost, and
+    // twelve cells stood in one without a word.
+    let sheet = class(target) == "EXCEL7" || class(target) == "SALFRAME" && words.contains('\t');
     for (n, c) in words.replace("\r\n", "\n").chars().enumerate() {
         if let Some(f) = &mut free { f.sent += 1; }
         if enough() { return Ok(Some(n)); }
+        if sheet && (c == '\t' || c == '\n') {
+            drop(free.take());
+            press(target, &[if c == '\t' { "tab" } else { "enter" }.to_string()], Duration::from_millis(12), &|| false)?;
+            taken(target, enough);
+            free = Free::of(target);
+            continue;
+        }
         // The first letter opens the cell for writing, which can be seen. Without that it was lost, and it is typed again.
         if let (0, Some(editor), false) = (n, editor, c.is_control()) { if unsafe { IsWindowVisible(editor as _) } == 0 {
             for _ in 0..2 {

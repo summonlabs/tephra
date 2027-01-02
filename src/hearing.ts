@@ -24,6 +24,12 @@ export const broken = (words: string, voices = Infinity) => {
   if (!all.length || /\d/.test(words) || all.every((w) => WHOLE.has(w))) return false;
   return voices <= 2 || (all.length === 1 && (SYLLABLE.test(all[0]) || OPEN.test(all[0])));
 };
+/** One word on its own that is neither an answer nor an order, such as the "Only." of "Only ... one number per cell". On 2027-01-01 it went out by
+ *  itself, and the rest of the sentence came as another message. */
+const DO = /^(?:undo|redo|save|send|cancel|continue|resume|delete|close|open|enter|copy|paste|play|next|skip|again|repeat|start|begin|print|refresh|reload|maximize|minimize|exit|finish|submit|click|scroll|faster|slower|louder|quieter|perfect|great|nice|awesome|cool|exactly|correct|wrong|never|always|tephra|sorry|welcome|goodbye|goodnight)$/;
+export const lone = (words: string) => { const all = words.toLowerCase().match(/[\p{L}\p{N}']+/gu) ?? []; return all.length === 1 && !/\d/.test(words) && !WHOLE.has(all[0]) && !DO.test(all[0]); };
+/** So few words that stop in the middle are the start of a sentence somebody still thinks about: "You can ... delete this file". */
+export const begun = (words: string) => unfinished(words) && (words.match(/[\p{L}\p{N}']+/gu) ?? []).length <= 3;
 /** The one word that cannot wait. */
 export const halts = (words: string) => /^(?:(?:no|please|ok|okay)[\s,.]+)?stop(?:[\s,.]+(?:it|that|now|please|stop))*[\s.,!]*$/i.test(words.trim());
 
@@ -51,6 +57,19 @@ export function above(by = 1.05) {
   };
 }
 
+/** Notices at once that somebody talks over Tephra's own voice: for 0.2 seconds clearly louder than that voice has been in the microphone. What
+ *  was learned about that stays from one answer to the next. A voice that is not louder is noticed by its words, a moment later. */
+export function barge(by = 1.6) {
+  let own = 0, heard = 0, run = 0;
+  return (sound: Float32Array, talking: boolean): boolean => {
+    if (!talking) { run = 0; return false; }
+    const loud = loudness(sound);
+    if (++heard > 8 && loud > Math.max(own * by, 0.004)) { if (++run < 3) return false; run = 0; return true; }
+    run = 0;
+    own = Math.max(loud, own * 0.998);
+    return false;
+  };
+}
 /** `over` is how many times louder than the room a voice has to be, and `dips` whether its start may sink below that for a moment in a loud
  *  room, as the "ph" of "Tephra" does over a fan.
  *  How loud each piece is between this room's silence and this voice at its loudest, how many pieces ago somebody last spoke, and how many pieces held a voice. */

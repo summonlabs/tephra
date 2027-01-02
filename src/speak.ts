@@ -102,8 +102,8 @@ export const spoken = (since: number) => said.filter((s) => s.until + 500 > sinc
 export function hush() { const all = queue; queue = []; playing?.stop(); for (const t of all) t.done?.(); }
 /** Ends what was asked for in the settings to hear a voice. The answers stay. */
 export function endSample() { const all = queue.filter((t) => t.done); queue = queue.filter((t) => !t.done); if (sampled) playing?.stop(); for (const t of all) t.done?.(); }
-/** Whether the user is saying something. It waits for that and then goes on where it was. Who has Talk back on wants to hear all of it: on
- *  2027-01-01 it fell silent at every sound and threw away what came meanwhile, and was hardly heard at all. */
+/** Whether the user is saying something. It is still for that. If it was no message after all, such as a cough, it goes on where it was: on
+ *  2027-01-01 it fell silent at every sound and was hardly heard at all. A message ends it (voice.ts). */
 export function userTalks(on: boolean) {
   if (heard === on) return;
   heard = on;

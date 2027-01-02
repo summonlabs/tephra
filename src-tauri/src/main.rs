@@ -44,6 +44,8 @@ mod tray;
 mod notify;
 mod own;
 mod patch;
+mod aimed;
+mod doubt;
 mod veil;
 mod windows;
 /// Tests that open windows take turns, as one looks at which window lies right behind another. On the desktop that somebody works on they

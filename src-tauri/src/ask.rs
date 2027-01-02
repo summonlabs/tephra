@@ -134,6 +134,8 @@ pub fn wake(window: usize, x: i32, y: i32) {
 }
 /// What is there, in words, or nothing if the program does not say.
 pub fn at(window: usize, x: i32, y: i32) -> Option<String> {
+    // The general way goes through all the cells of Excel until its time is up, twice for each click.
+    if let Some((c, _)) = excel(window, x, y, (1, 1)).filter(|(c, _)| !c.name.is_empty()) { return Some(format!("item \"{}\"{}", c.name, if c.holds.is_empty() { String::new() } else { format!(", value \"{}\"", c.holds.chars().take(300).collect::<String>()) })); }
     aside(move || {
         let ask = || unsafe { look(window, x, y) }.ok().flatten();
         // Edge and Chrome get their page ready only once somebody asks, and answer with a bare kind until then.
@@ -300,6 +302,46 @@ unsafe fn gather(windows: &[usize]) -> windows::core::Result<Vec<(Control, IUIAu
     }
     Ok(all)
 }
+/// What is around a point of these windows, and all that stands in the rows there, as wide as the window.
+pub fn around(windows: &[usize], y: i32, reach: i32) -> Vec<crate::aimed::Thing> {
+    let list = windows.to_vec();
+    aside(move || {
+        let ask = || unsafe {
+            let uia: IUIAutomation = CoCreateInstance(&CUIAutomation8, None, CLSCTX_INPROC_SERVER).ok()?;
+            if let Ok(two) = windows_core::Interface::cast::<IUIAutomation2>(&uia) { let _ = two.SetAutoSetFocus(false); }
+            let wants = uia.CreateCacheRequest().ok()?;
+            for p in NEEDED { wants.AddProperty(p).ok()?; }
+            let any = uia.ControlViewCondition().ok()?;
+            let (mut out, mut all): (Vec<crate::aimed::Thing>, usize) = (vec![], 0);
+            for w in list.iter().flat_map(|w| crate::quiet::parts(*w)) {
+                let Ok(found) = uia.ElementFromHandle(HWND(w as _)).and_then(|root| root.FindAllBuildCache(TreeScope_Descendants, &any, &wants)) else { continue };
+                for n in 0..found.Length().unwrap_or(0) {
+                    let Ok(e) = found.GetElement(n) else { continue };
+                    all += 1;
+                    let Ok(r) = e.CachedBoundingRectangle() else { continue };
+                    if r.right - r.left < 3 || r.bottom - r.top < 3 || r.top > y + reach || r.bottom < y - reach || e.CachedIsOffscreen().is_ok_and(|o| o.as_bool()) { continue; }
+                    let text = |p| e.GetCachedPropertyValue(p).ok().and_then(|v| words(&v)).map(|s| s.split_whitespace().collect::<Vec<_>>().join(" ")).filter(|s| !s.is_empty());
+                    let (named, kind) = (text(UIA_NamePropertyId).or_else(|| text(UIA_HelpTextPropertyId)), e.CachedControlType().unwrap_or_default());
+                    // What has no name can still be told by its neighbour.
+                    if named.is_none() && !ways(&e).any() { continue; }
+                    let name = named.unwrap_or_default();
+                    // A page, a group or a list is where things are, and no thing to click.
+                    let holder = [UIA_DocumentControlTypeId, UIA_PaneControlTypeId, UIA_GroupControlTypeId, UIA_WindowControlTypeId, UIA_ListControlTypeId, UIA_TableControlTypeId, UIA_DataGridControlTypeId, UIA_TreeControlTypeId, UIA_ToolBarControlTypeId, UIA_MenuBarControlTypeId, UIA_TabControlTypeId, UIA_TitleBarControlTypeId].contains(&kind)
+                        // Pages make links of such groups.
+                        && !(kind == UIA_GroupControlTypeId && ways(&e).press);
+                    out.push(crate::aimed::Thing { name, kind: text(UIA_LocalizedControlTypePropertyId).unwrap_or_default(), at: [r.left, r.top, r.right, r.bottom], usable: !holder && ways(&e).any(), off: !e.CachedIsEnabled().is_ok_and(|o| o.as_bool()) });
+                }
+            }
+            Some((out, all))
+        };
+        let mut got = ask()?;
+        // A browser shows only its own buttons until its page is ready.
+        for _ in 0..4 { if got.1 > 60 { break; } std::thread::sleep(Duration::from_millis(60)); let more = ask()?; if more.1 == got.1 { break; } got = more; }
+        Some(got.0)
+    }).unwrap_or_default()
+}
+/// Puts the text cursor into what is at a point. Keys after a field was filled by its name would otherwise go where the cursor was before.
+pub fn focus(window: usize, x: i32, y: i32) -> bool { aside(move || unsafe { sure(window, x, y)?.0.SetFocus().ok().map(|_| true) }).unwrap_or(false) }
 /// The switch or check box nearest to a point, and whether it is on now, so that a click on it can be told apart from one beside it.
 pub fn switched(windows: &[usize], at: (i32, i32)) -> Option<(String, bool)> {
     let list = windows.to_vec();

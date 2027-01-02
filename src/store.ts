@@ -15,7 +15,10 @@ import { wentOf } from "./did";
 import { heardDone } from "./lessons";
 import { kept, refreshKept } from "./kept";
 import { change, compactLimit, settings } from "./settings";
+import { outcome } from "./echo";
 import { say } from "./speak";
+import { hint, unhinted } from "./hints";
+import { forgetWork, keepWork, readTrail, reminder, unreminded, whereIn } from "./trail";
 import { keepWishes, openAfter, readWishes, wishesIn } from "./wish";
 
 export type Mode = "ask" | "auto" | "full";
@@ -149,6 +152,13 @@ function noteWishes(id: string, item: Item, turn: string) {
   const more = wishesIn(saidIn(item).words, during).filter((w) => !old.includes(w));
   if (more.length) setWishes(id, [...old, ...more]);
 }
+/** Writes down what was done in a window, so that it can be taken up again (trail.ts). A task that runs while nobody is there is not among it. */
+function noteWork(id: string, turn: string, whole: boolean) {
+  const s = state.sessions[id], mine = s.items.filter((i) => i.turnId === turn), ask = mine.filter((i) => isPrompt(i) && !isFix(i)).map((i) => saidIn(i).words).filter(Boolean).join(" / ");
+  const where = mine.flatMap((i) => (i.type === "mcpToolCall" && i.server === "computer" && i.status === "completed" ? [whereIn(JSON.stringify(i.result?.content ?? ""))] : [])).findLast((w) => w && w !== "Tephra");
+  if (!ask || !where || isAlone(id)) return;
+  keepWork(localStorage, { chat: id, title: s.title, at: Date.now(), ask, where, last: String(mine.findLast((i) => i.type === "agentMessage")?.text ?? ""), left: s.plan.filter((q) => q.status !== "completed").map((q) => q.step), whole: whole && !isOpen(s.plan) });
+}
 /** Lets go of the wishes that a turn has settled. */
 function settleWishes(id: string, turn: string, completed: boolean) {
   const { wishes = [], items, plan } = state.sessions[id];
@@ -201,11 +211,13 @@ function onEvent(method: string, p: any, id?: number | string) {
       return set("sessions", t, (s) => ({ turn: p.turn.id, error: "", plan: isOpen(s.plan) ? s.plan : [], broke: false, goesOn: false, began: Date.now() }));
     case "turn/completed":
       flush();
+      if (told.has(t)) { aloudHere(t, told.get(t)!); told.delete(t); }
       set("sessions", t, { turn: null, updated: Date.now() / 1000, error: p.turn.error ? sentence(p.turn.error) : "" });
       if (p.turn.status === "interrupted") set("sessions", t, "items", (i) => i.turnId === p.turn.id, "stopped", true);
       // What was added to the work but not read before it ended never reached the model.
       if (p.turn.status !== "completed") set("sessions", t, "items", (i) => !!i.local && !!i.steers, { local: false, failed: true });
       settleWishes(t, p.turn.id, p.turn.status === "completed");
+      noteWork(t, p.turn.id, p.turn.status === "completed");
       if (compacting.delete(t)) return drain(t);
       if (p.turn.status === "failed" && isOpen(state.sessions[t].plan)) set("sessions", t, "broke", true);
       if (p.turn.status !== "completed" && compactLater.delete(t)) compactNowHere(t);
@@ -219,10 +231,11 @@ function onEvent(method: string, p: any, id?: number | string) {
     case "turn/diff/updated":
       return void diffs.set(t, p.diff);
     case "item/completed":
-      // Only the chat that is open is heard, and only while the user talks as well.
-      if (p.item.type === "agentMessage" && settings.speak.on && t === state.active && handsFree()) say(p.item.text ?? "");
+      if (p.item.type === "agentMessage") { const before = told.get(t); if (before) aloudHere(t, before); told.set(t, p.item.text ?? ""); }
     // falls through
     case "item/started":
+      // What was said before a step was no answer yet.
+      if (!["agentMessage", "reasoning"].includes(p.item.type) && told.has(t)) { aloudHere(t, outcome(told.get(t)!)); told.delete(t); }
       putItem(t, { ...p.item, turnId: p.turnId });
       return noteWishes(t, p.item, p.turnId);
     case "item/agentMessage/delta":
@@ -246,6 +259,10 @@ function onEvent(method: string, p: any, id?: number | string) {
   }
 }
 
+/** The last words of the model in each chat that are not read yet: an answer if nothing comes after them. */
+const told = new Map<string, string>();
+/** Only the chat that is open is heard, and only while the user talks as well. */
+function aloudHere(id: string, words: string) { if (words && settings.speak.on && id === state.active && handsFree()) say(words); }
 function finished(id: string) {
   // The schedule tells how a task of its own went.
   if (isAlone(id)) return;
@@ -516,7 +533,7 @@ const changedSomething = (items: Item[]) =>
 const isPrompt = (i: Item) => i.type === "userMessage";
 export const textOf = (i: Item) => i.content.map((c: any) => c.text ?? "").join("\n");
 /** A message as the user wrote it, and the files that went with it. */
-export const saidIn = (i: Item) => parted(i.content.map((c: any) => c.text ?? "").filter(Boolean).join("\n"));
+export const saidIn = (i: Item) => parted(unhinted(unreminded(i.content.map((c: any) => c.text ?? "").filter(Boolean).join("\n"))));
 export const isFix = (i: Item) => isPrompt(i) && textOf(i).startsWith(fixPrompt([]).split("\n")[0]);
 
 /** True once the work is settled, so a queued message may start. */
@@ -733,7 +750,7 @@ async function openHere(id: string) {
 
 const firstLine = (text: string) => text.trim().split("\n")[0].slice(0, 80);
 /** The first line of a message, or the name of its file if it has no words. */
-const titleOf = (text: string) => { const { words, files } = parted(text); return firstLine(words) || (files[0]?.name ?? ""); };
+const titleOf = (text: string) => { const { words, files } = parted(unhinted(unreminded(text))); return firstLine(words) || (files[0]?.name ?? ""); };
 
 async function renameHere(id: string, title: string) {
   const old = state.sessions[id].title;
@@ -772,6 +789,7 @@ async function removeHere(id: string, shared = Object.values(state.sessions).som
   localStorage.removeItem(`checks/${id}`);
   localStorage.removeItem(`moves/${id}`);
   keepWishes(localStorage, id, []);
+  forgetWork(localStorage, id);
   mark("pinned", id, false);
   mark("archived", id, false);
   mark("order", id, false);
@@ -923,7 +941,7 @@ async function leaveOut() {
 
 async function send(id: string, text: string, images: string[] = [], shown = false, files: Attached[] = []) {
   const s = state.sessions[id];
-  const input = inputOf(withFiles(text, files), images);
+  const input = inputOf(withFiles(text, files) + hint(text) + (isAlone(id) ? "" : reminder(text, readTrail(localStorage), id, Date.now())), images);
   if (!shown) showSent(id, text, images, files);
   // Deleting many files needs a yes of the user, and this is where it is looked for. What a scheduled task says is none.
   if (tools && !isAlone(id)) await invoke("computer_said", { words: text }).catch(() => {});
