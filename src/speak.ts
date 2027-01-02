@@ -5,6 +5,7 @@ import { createSignal } from "solid-js";
 import { invoke, WEB } from "./bridge";
 import { aloud } from "./echo";
 import { settings } from "./settings";
+import { stretcher } from "./stretch";
 
 const synth: SpeechSynthesis | undefined = globalThis.speechSynthesis;
 export const SPEAKS = !!synth || !WEB;
@@ -33,6 +34,10 @@ export const ownVoice = (want = settings.speak.voice): string | undefined => {
 export const warm = () => { const v = settings.speak.on && ownVoice(); if (v) invoke("talk_warm", { voice: v }).catch((e) => console.warn(e)); };
 
 const RATE = 24_000;
+/** The model writes faster than anybody talks: in twelve minutes of work the voice was up to 64 seconds behind. While answers wait, it goes a
+ *  little faster. Seconds of sound that are handed over ahead, so that the pace can still change. */
+const QUICK = 1.25, AHEAD = 1;
+const pace = () => (queue.some((t) => !t.done) ? QUICK : 1);
 let calm: Promise<void> = Promise.resolve(), player: AudioContext | null = null, loud: GainNode | null = null;
 /** What is being read now. `read` is how far it has come. */
 type Voice = { stop(): void; pause(): void; goOn(): void; read(): string };
@@ -43,7 +48,7 @@ function play(words: string, voice: string, over: (read: string, wrong?: string)
   const ctx = (player ??= new AudioContext({ sampleRate: RATE })), gain = (loud ??= (() => { const g = ctx.createGain(), top = ctx.createDynamicsCompressor(); top.threshold.value = -4; top.ratio.value = 20; top.attack.value = 0.002; g.connect(top); top.connect(ctx.destination); return g; })()); // Louder than it was made, its peaks are held down instead of crackling.
   gain.gain.value = settings.speak.volume / 100;
   ctx.resume();
-  let from = 0, until = 0, made = false, gone = false, left = 0;
+  let from = 0, until = 0, made = false, gone = false, left = 0, quick = false;
   const nodes = new Set<AudioBufferSourceNode>();
   const end = (whole: boolean, wrong?: string) => {
     if (gone) return;
@@ -52,22 +57,34 @@ function play(words: string, voice: string, over: (read: string, wrong?: string)
     if (!whole) calm = invoke("talk_hush").then(() => {}, () => {});
     over(whole ? words : voice_.read(), wrong);
   };
-  const channel = new Channel<ArrayBuffer>();
-  channel.onmessage = (piece) => {
-    const s = new Int16Array(piece);
-    if (gone || !s.length) return;
-    const b = ctx.createBuffer(1, s.length, RATE), to = b.getChannelData(0), n = ctx.createBufferSource();
-    for (let i = 0; i < s.length; i++) to[i] = s[i] / 32768;
+  const channel = new Channel<ArrayBuffer>(), waits: Float32Array[] = [], pull = stretcher();
+  const put = (to: Float32Array) => {
+    if (!to.length) return;
+    const b = ctx.createBuffer(1, to.length, RATE), n = ctx.createBufferSource();
+    b.getChannelData(0).set(to);
     n.buffer = b; n.connect(gain);
     const at = Math.max(ctx.currentTime + 0.03, until);
     from ||= at; until = at + b.duration; left++; nodes.add(n);
-    n.onended = () => { nodes.delete(n); if (!--left && made) end(true); };
+    n.onended = () => { nodes.delete(n); left--; feed(); };
     n.start(at);
   };
+  /** Hands over what is due. The end of each piece asks for the next. */
+  const feed = () => {
+    while (!gone && waits.length && until - ctx.currentTime < AHEAD) { const by = pace(); quick ||= by > 1; put(pull.take(waits.shift()!, by)); }
+    if (gone || waits.length || !made) return;
+    put(pull.rest());
+    if (!left) end(true);
+  };
+  channel.onmessage = (piece) => {
+    const s = new Int16Array(piece);
+    if (gone || !s.length) return;
+    waits.push(Float32Array.from(s, (x) => x / 32768));
+    feed();
+  };
   // Not before the last one was told to stop, or that order would end this one.
-  calm.then(() => (gone ? undefined : invoke("talk_say", { words, voice, sound: channel }))).then(() => { made = true; if (!left) end(true); }).catch((e) => { console.warn(e); end(false, String(e)); });
-  // It tells no words, so the place is taken from the time. These voices say about 14 letters in a second, and never 18.
-  const voice_: Voice = { stop: () => end(false), pause: () => void ctx.suspend(), goOn: () => void ctx.resume(), read: () => upTo(words, Math.round((from ? Math.max(0, Math.min(until, ctx.currentTime) - from) : 0) * 18)) };
+  calm.then(() => (gone ? undefined : invoke("talk_say", { words, voice, sound: channel }))).then(() => { made = true; feed(); }).catch((e) => { console.warn(e); end(false, String(e)); });
+  // It tells no words, so the place is taken from the time. These voices say about 14 letters in a second, and never 18, or 23 while they catch up.
+  const voice_: Voice = { stop: () => end(false), pause: () => void ctx.suspend(), goOn: () => void ctx.resume(), read: () => upTo(words, Math.round((from ? Math.max(0, Math.min(until, ctx.currentTime) - from) : 0) * (quick ? 23 : 18))) };
   return voice_;
 }
 /** The volume takes effect while it talks. */
@@ -115,7 +132,7 @@ function next() {
   if (!synth || (!voice && synth.getVoices().length)) { done?.(); return next(); }
   const u = new SpeechSynthesisUtterance(words);
   u.voice = voice ?? null;
-  u.rate = settings.speak.rate / 100;
+  u.rate = (settings.speak.rate / 100) * pace();
   u.volume = Math.min(1, settings.speak.volume / 100);
   // How far it is: to the word the voice has told of, or to where it can be by now.
   let at = 0, ran = 0, since = Date.now();
